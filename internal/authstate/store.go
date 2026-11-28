@@ -25,7 +25,9 @@ var (
 )
 
 // Source must serialize one object's read/write set, roll back every callback
-// error, and confirm the exact commit token's durability. Its native probe must
+// error, and confirm the exact commit token's durability. Sealed audit
+// segments are immutable receipts of the same object, so receipts must commit
+// atomically with the state that drops their rows. Its native probe must
 // attest the operational implementation, including credential/audit atomicity.
 // Wrapping a file fixture or memory store cannot create that qualification.
 type Source interface {
@@ -33,12 +35,16 @@ type Source interface {
 	dependency.ProductionProbe
 }
 
+// Config bounds one tenant object. AuditSegmentEntries is the number of audit
+// rows sealed together into one immutable segment receipt (default 128, at
+// most 512); it applies when the object is first written and is persisted, so
+// later configuration changes do not re-segment an existing chain.
 type Config struct {
 	Source              dependency.Verified[Source]
 	TenantID            string
 	Now                 func() time.Time
 	MaximumRecords      int
-	MaximumAuditEntries int
+	AuditSegmentEntries int
 	MaximumStateBytes   int
 }
 
@@ -99,7 +105,7 @@ func (store *PATStore) CreatePAT(ctx context.Context, record auth.PATRecord, eve
 		event.Kind != auth.PATAuditIssued || event.Scope != "" || !event.At.Equal(record.IssuedAt) {
 		return auth.ErrInvalidCredential
 	}
-	return store.transact(ctx, func(state *durableState, now time.Time) (bool, error) {
+	return store.transact(ctx, true, func(state *durableState, now time.Time) (bool, error) {
 		if !validNow(now) || now.Before(event.At) || !now.Before(record.ExpiresAt) {
 			return false, auth.ErrInvalidCredential
 		}
@@ -112,7 +118,7 @@ func (store *PATStore) CreatePAT(ctx context.Context, record auth.PATRecord, eve
 			return false, ErrCapacity
 		}
 		state.records = append(state.records, record)
-		if err := state.appendAudit(event, record.Version, now, store.limits); err != nil {
+		if err := state.appendAudit(event, record.Version, now); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -138,7 +144,7 @@ func (store *PATStore) load(ctx context.Context, match func(auth.PATRecord) bool
 		return auth.PATRecord{}, err
 	}
 	var result auth.PATRecord
-	err := store.transact(ctx, func(state *durableState, _ time.Time) (bool, error) {
+	err := store.transact(ctx, false, func(state *durableState, _ time.Time) (bool, error) {
 		result = auth.PATRecord{}
 		for _, record := range state.records {
 			if match(record) {
@@ -166,7 +172,7 @@ func (store *PATStore) CommitPAT(ctx context.Context, id string, expectedVersion
 		!validRecord(next, store.tenantID) || next.ID != id || !matchesEvent(next, event) {
 		return auth.ErrInvalidCredential
 	}
-	return store.transact(ctx, func(state *durableState, now time.Time) (bool, error) {
+	return store.transact(ctx, false, func(state *durableState, now time.Time) (bool, error) {
 		for index, current := range state.records {
 			if current.ID != id {
 				continue
@@ -178,13 +184,68 @@ func (store *PATStore) CommitPAT(ctx context.Context, id string, expectedVersion
 				return false, auth.ErrInvalidCredential
 			}
 			state.records[index] = next
-			if err := state.appendAudit(event, next.Version, now, store.limits); err != nil {
+			if err := state.appendAudit(event, next.Version, now); err != nil {
 				return false, err
 			}
 			return true, nil
 		}
 		return false, auth.ErrPATNotFound
 	})
+}
+
+// revokeAttempts bounds RevokePAT's retries of a whole transaction. Revocation
+// is idempotent, so retrying an unavailable or ambiguous commit is safe.
+const revokeAttempts = 8
+
+// RevokePAT applies auth.ApplyPATRevocation to the CURRENT record inside one
+// transaction, so neither concurrent use nor a stale caller version can make
+// revocation lose. It never checks the growth reserve: revocation must
+// succeed while record creation is refused for capacity.
+func (store *PATStore) RevokePAT(ctx context.Context, id string, at time.Time) (auth.PATRecord, error) {
+	if err := store.ready(ctx); err != nil {
+		return auth.PATRecord{}, err
+	}
+	if !validPATID(id) || !validNow(at) {
+		return auth.PATRecord{}, auth.ErrInvalidCredential
+	}
+	var result auth.PATRecord
+	var err error
+	for range revokeAttempts {
+		err = store.transact(ctx, false, func(state *durableState, now time.Time) (bool, error) {
+			result = auth.PATRecord{}
+			for index, current := range state.records {
+				if current.ID != id {
+					continue
+				}
+				if current.RevokedAt != nil {
+					result = cloneRecord(current)
+					return false, nil
+				}
+				next, err := auth.ApplyPATRevocation(current, at)
+				if err != nil {
+					return false, auth.ErrInvalidCredential
+				}
+				event := auth.PATAuditEvent{At: *next.RevokedAt, Kind: auth.PATAuditRevoked, PATID: current.ID, TenantID: current.TenantID, UserID: current.UserID}
+				if !validRecord(next, store.tenantID) || !validTransition(current, next, event, now) {
+					return false, auth.ErrInvalidCredential
+				}
+				state.records[index] = next
+				if err := state.appendAudit(event, next.Version, now); err != nil {
+					return false, err
+				}
+				result = cloneRecord(next)
+				return true, nil
+			}
+			return false, auth.ErrPATNotFound
+		})
+		if !errors.Is(err, ErrUnavailable) || ctx.Err() != nil {
+			break
+		}
+	}
+	if err != nil {
+		return auth.PATRecord{}, err
+	}
+	return result, nil
 }
 
 // AuditEntry is both the immutable hash-chain row and the durable outbox row.
@@ -202,15 +263,20 @@ type AuditEntry struct {
 func (AuditEntry) String() string   { return "authstate-audit-entry<redacted>" }
 func (AuditEntry) GoString() string { return "authstate-audit-entry<redacted>" }
 
+// AuditPage is one bounded read of the retained chain. A page never spans a
+// sealed segment boundary, so it may hold fewer than the requested entries;
+// callers continue from the last returned Sequence until HeadSequence.
 type AuditPage struct {
 	TenantID     string
 	ObjectID     string
-	StateDigest  [32]byte
 	Entries      []AuditEntry
 	HeadSequence uint64
 	HeadDigest   string
+	Retained     AuditAnchor
 }
 
+// ReadAudit returns rows after afterSequence. afterSequence below the
+// retention floor fails with ErrAuditTruncated.
 func (store *PATStore) ReadAudit(ctx context.Context, afterSequence uint64, limit uint32) (AuditPage, error) {
 	if err := store.ready(ctx); err != nil {
 		return AuditPage{}, err
@@ -219,14 +285,36 @@ func (store *PATStore) ReadAudit(ctx context.Context, afterSequence uint64, limi
 		return AuditPage{}, ErrInvalidRequest
 	}
 	var result AuditPage
-	err := store.transact(ctx, func(state *durableState, _ time.Time) (bool, error) {
-		if afterSequence > uint64(len(state.audit)) {
+	err := store.transactWith(ctx, false, func(tx celld.Transaction, state *durableState, _ time.Time) (bool, error) {
+		chain := state.chain
+		if afterSequence > chain.headSequence {
 			return false, ErrInvalidRequest
 		}
-		end := min(uint64(len(state.audit)), afterSequence+uint64(limit))
-		result = AuditPage{TenantID: store.tenantID, ObjectID: store.objectID, StateDigest: state.rawDigest,
-			Entries:      append([]AuditEntry(nil), state.audit[afterSequence:end]...),
-			HeadSequence: uint64(len(state.audit)), HeadDigest: state.headDigest()}
+		if afterSequence < chain.retainedSequence {
+			return false, ErrAuditTruncated
+		}
+		result = AuditPage{TenantID: store.tenantID, ObjectID: store.objectID, HeadSequence: chain.headSequence, HeadDigest: chain.headDigest,
+			Retained: AuditAnchor{Sequence: chain.retainedSequence, Digest: chain.retainedDigest}}
+		if afterSequence >= chain.sealedSequence {
+			start := afterSequence - chain.sealedSequence
+			end := min(uint64(len(state.audit)), start+uint64(limit))
+			result.Entries = append([]AuditEntry(nil), state.audit[start:end]...)
+			return false, nil
+		}
+		index := afterSequence / chain.segmentEntries
+		segment, err := chain.readSegment(tx, store.objectID, store.tenantID, patAuditDomain, index)
+		if err != nil {
+			return false, err
+		}
+		start := afterSequence - index*chain.segmentEntries
+		end := min(chain.segmentEntries, start+uint64(limit))
+		for _, raw := range segment.entries[start:end] {
+			entry, err := parseAudit(raw)
+			if err != nil {
+				return false, err
+			}
+			result.Entries = append(result.Entries, entry)
+		}
 		return false, nil
 	})
 	if err != nil {
@@ -251,7 +339,17 @@ func (store *PATStore) ready(ctx context.Context) error {
 	return nil
 }
 
-func (store *PATStore) transact(ctx context.Context, apply func(*durableState, time.Time) (bool, error)) error {
+func (store *PATStore) transact(ctx context.Context, growth bool, apply func(*durableState, time.Time) (bool, error)) error {
+	return store.transactWith(ctx, growth, func(_ celld.Transaction, state *durableState, now time.Time) (bool, error) {
+		return apply(state, now)
+	})
+}
+
+// transactWith runs apply on the decoded object. A changed state seals a full
+// audit tail into its segment receipt in the same transaction. A growth
+// operation (record creation) must leave growthReserve free, so use and
+// revocation of existing records can never be refused for state capacity.
+func (store *PATStore) transactWith(ctx context.Context, growth bool, apply func(celld.Transaction, *durableState, time.Time) (bool, error)) error {
 	started, completed := 0, 0
 	token, err := store.source.Transaction(ctx, store.objectID, func(transaction celld.Transaction) error {
 		started++
@@ -269,7 +367,7 @@ func (store *PATStore) transact(ctx context.Context, apply func(*durableState, t
 		if err != nil {
 			return err
 		}
-		changed, err := apply(state, store.now().UTC())
+		changed, err := apply(transaction, state, store.now().UTC())
 		if err != nil {
 			return err
 		}
@@ -277,9 +375,15 @@ func (store *PATStore) transact(ctx context.Context, apply func(*durableState, t
 			return err
 		}
 		if changed {
+			if err := state.sealIfFull(transaction, store.objectID); err != nil {
+				return safeError(ctx, err)
+			}
 			bytes, err := encodeState(state, store.limits)
 			if err != nil {
 				return err
+			}
+			if growth && len(bytes)+growthReserve(store.limits, len(state.records)) > store.limits.stateBytes {
+				return ErrCapacity
 			}
 			if err := transaction.WriteState(bytes); err != nil {
 				return safeError(ctx, err)
@@ -310,7 +414,7 @@ func safeError(ctx context.Context, err error) error {
 	// Return the sentinel, never an arbitrary backend error wrapping that
 	// sentinel with native diagnostics, bearer material or credential digests.
 	for _, safe := range []error{auth.ErrInvalidCredential, auth.ErrPATConflict, auth.ErrPATNotFound,
-		auth.ErrPATVersionConflict, ErrCorruptState, ErrCapacity, ErrInvalidRequest} {
+		auth.ErrPATVersionConflict, ErrCorruptState, ErrCapacity, ErrInvalidRequest, ErrAuditTruncated, ErrUnsupportedSchema} {
 		if errors.Is(err, safe) {
 			return safe
 		}

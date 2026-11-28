@@ -134,21 +134,23 @@ func TestConcreteCredentialAuditAndACLAdaptersComposeWithPublicHTTP(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if page.HeadSequence != 3 || len(page.Entries) != 3 || page.HeadDigest != page.Entries[2].Digest || page.Entries[2].PreviousDigest != page.Entries[1].Digest {
+	// The replayed POST falls inside the use audit interval of the first one:
+	// it is verified against the reconstructed record but writes nothing.
+	if page.HeadSequence != 2 || len(page.Entries) != 2 || page.HeadDigest != page.Entries[1].Digest || page.Entries[1].PreviousDigest != page.Entries[0].Digest {
 		t.Fatal("credential audit did not survive reconstruction")
 	}
 	loaded, err := reopened.LoadPATByID(context.Background(), record.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.UseCount != 2 || loaded.Version != 3 {
+	if loaded.UseCount != 1 || loaded.Version != 2 {
 		t.Fatal("public requests bypassed concrete credential CAS")
 	}
 	pat, err = auth.NewPATService(auth.PATServiceConfig{Store: reopened, Now: f.config.Now, MaximumCASRetries: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = pat.Revoke(context.Background(), loaded.ID, loaded.Version); err != nil {
+	if _, err = pat.Revoke(context.Background(), loaded.ID); err != nil {
 		t.Fatal(err)
 	}
 	if response := post(graph, f.state.sessionID, token); response.Code != http.StatusUnauthorized || len(f.state.admissions) != 2 {

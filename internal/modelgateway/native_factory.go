@@ -15,7 +15,9 @@ import (
 )
 
 // NativeQuotaLimit caps the sum of outstanding reservations for one exact
-// tenant/user. No inferred default budget or unbounded quota is permitted.
+// tenant/user. A reservation stops being outstanding once its Session
+// projection releases or consumes it; the limit is not a cumulative budget.
+// No inferred default budget or unbounded quota is permitted.
 type NativeQuotaLimit struct {
 	TenantID      identity.ID
 	UserID        identity.ID
@@ -38,6 +40,9 @@ type NativeFactoryConfig struct {
 	QuotaLimits       []NativeQuotaLimit
 	TokenCounter      TokenCounter
 	Providers         map[string]NativeProviderConfig
+	// SettledRetention is how long a settled reservation stays inspectable
+	// after its last grant expired. Zero selects one hour; at most seven days.
+	SettledRetention time.Duration
 }
 
 func (NativeFactoryConfig) String() string   { return "native-model-factory-config<redacted>" }
@@ -65,6 +70,7 @@ type NativeFactory struct {
 	configuration  Configuration
 	quotaLimits    []NativeQuotaLimit
 	policyDigest   Digest
+	retention      time.Duration
 	now            func() time.Time
 	authority      *nativeAuthority
 	quota          *nativeQuota
@@ -85,8 +91,13 @@ func NewNativeFactory(config NativeFactoryConfig) (*NativeFactory, error) {
 		!identifierPattern.MatchString(config.ObjectID) || config.MaximumRecords < 1 || config.MaximumRecords > 16_384 ||
 		config.MaximumStateBytes < 1024 || config.MaximumStateBytes > celldbridge.MaximumStateBytes ||
 		len(config.Providers) == 0 || len(config.Providers) > config.MaximumRecords || len(config.Configuration.Grants) > config.MaximumRecords ||
-		len(config.QuotaLimits) == 0 || len(config.QuotaLimits) > config.MaximumRecords {
+		len(config.QuotaLimits) == 0 || len(config.QuotaLimits) > config.MaximumRecords ||
+		config.SettledRetention < 0 || config.SettledRetention > maximumNativeSettledRetention {
 		return nil, ErrInvalidConfiguration
+	}
+	retention := config.SettledRetention
+	if retention == 0 {
+		retention = defaultNativeSettledRetention
 	}
 	if !nativeNil(config.TokenCounter) {
 		return nil, ErrProviderUnavailable
@@ -111,7 +122,7 @@ func NewNativeFactory(config NativeFactoryConfig) (*NativeFactory, error) {
 		_, _, err := config.Storage.Open()
 		return err
 	}, objectID: config.ObjectID, maximumRecords: config.MaximumRecords, maximumBytes: config.MaximumStateBytes,
-		configuration: configuration, quotaLimits: limits, now: time.Now, providers: make(map[string]*nativeModelUnavailableProvider)}
+		configuration: configuration, quotaLimits: limits, retention: retention, now: time.Now, providers: make(map[string]*nativeModelUnavailableProvider)}
 	factory.authority, factory.quota = &nativeAuthority{factory}, &nativeQuota{factory}
 	factory.dispatches, factory.counter = &nativeDispatchUnavailable{factory}, &nativeCounterUnavailable{factory}
 	providers := make(map[string]Provider, len(config.Providers))

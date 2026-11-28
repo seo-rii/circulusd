@@ -10,8 +10,9 @@
 //
 // Persistence is behind AccountStore and PATStore. A store must commit each
 // state change atomically with its audit event, and updates are
-// compare-and-swap on the record version. Package authstate implements both
-// stores.
+// compare-and-swap on the record version, except revocation, which the store
+// applies to the current record. PAT use is made durable at most once per
+// PATServiceConfig.UseAuditInterval. Package authstate implements both stores.
 package auth
 
 import (

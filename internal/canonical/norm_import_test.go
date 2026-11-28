@@ -18,10 +18,6 @@ var normImportAllowedPackages = []string{
 	"internal/canonical",
 	// generate-unicode15-stream-safe-table.go measures x/text NFC itself.
 	"scripts",
-	// Owned by separate in-flight changes; they move to IsCanonicalText and
-	// NormalizeNFC there and then leave this list.
-	"internal/authstate",
-	"internal/modelgateway",
 }
 
 // TestOnlyCanonicalImportsXTextNorm keeps production code on the pinned NFC

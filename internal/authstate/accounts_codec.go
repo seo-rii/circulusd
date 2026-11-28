@@ -1,7 +1,6 @@
 package authstate
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"sort"
@@ -10,46 +9,54 @@ import (
 
 	"github.com/hancomac/circulusd/internal/auth"
 	"github.com/hancomac/circulusd/internal/canonical"
+	"github.com/hancomac/circulusd/internal/celld"
 	"github.com/hancomac/circulusd/internal/identity"
 )
 
+// accountState is one decoded account object: every account and the open
+// audit tail. Attempts against unknown usernames are not part of this object.
 type accountState struct {
 	tenantID      string
 	accounts      []auth.Account
+	chain         auditChain
 	audit         []AccountAuditEntry
-	rawDigest     [32]byte
-	creationTimes map[string]time.Time
+	creationTimes map[string]time.Time // accounts whose creation row is still open
 }
 
-func (state *accountState) headDigest() string {
-	if len(state.audit) == 0 {
-		return zeroDigest
-	}
-	return state.audit[len(state.audit)-1].Digest
-}
-
-func (state *accountState) appendAudit(kind string, event auth.LoginAuditEvent, account *auth.Account, now time.Time, bound limits) error {
-	if len(state.audit) >= bound.auditEntries {
+func (state *accountState) appendAudit(kind string, event auth.LoginAuditEvent, account auth.Account, now time.Time) error {
+	if state.chain.headSequence >= maximumInteger || state.chain.tailLength() >= state.chain.segmentEntries {
 		return ErrCapacity
 	}
-	if !validNow(now) || now.Before(event.At) || (len(state.audit) > 0 && now.Before(state.audit[len(state.audit)-1].CommittedAt)) {
+	if !validNow(now) || now.Before(event.At) || (state.chain.headSequence > 0 && now.Before(state.chain.headCommittedAt)) {
 		return auth.ErrAuthenticationClock
 	}
-	entry := AccountAuditEntry{Sequence: uint64(len(state.audit) + 1), PreviousDigest: state.headDigest(), Kind: kind, Event: event, CommittedAt: now, AccountDigest: zeroDigest}
-	if account != nil {
-		entry.AccountVersion = account.Version
-		digest, err := accountDigest(*account)
-		if err != nil {
-			return ErrInvalidRequest
-		}
-		entry.AccountDigest = digest
-	}
-	digest, err := canonical.StructuredDigest("circulusd.auth.account-audit-entry", 1, accountAuditValue(entry, false))
+	entry := AccountAuditEntry{Sequence: state.chain.headSequence + 1, PreviousDigest: state.chain.headDigest, Kind: kind, Event: event,
+		CommittedAt: now, AccountVersion: account.Version}
+	digest, err := accountDigest(account)
 	if err != nil {
 		return ErrInvalidRequest
 	}
-	entry.Digest = digest
+	entry.AccountDigest = digest
+	if entry.Digest, err = canonical.StructuredDigest(accountAuditDomain, 1, accountAuditValue(entry, false)); err != nil {
+		return ErrInvalidRequest
+	}
 	state.audit = append(state.audit, entry)
+	state.chain.headSequence, state.chain.headDigest, state.chain.headCommittedAt = entry.Sequence, entry.Digest, now
+	return nil
+}
+
+func (state *accountState) sealIfFull(tx celld.Transaction, objectID string) error {
+	if state.chain.tailLength() < state.chain.segmentEntries {
+		return nil
+	}
+	entries := make(canonical.Array, len(state.audit))
+	for i, entry := range state.audit {
+		entries[i] = accountAuditValue(entry, true)
+	}
+	if err := state.chain.sealSegment(tx, objectID, state.tenantID, entries, state.audit[len(state.audit)-1].Digest); err != nil {
+		return err
+	}
+	state.audit = nil
 	return nil
 }
 
@@ -66,8 +73,8 @@ func (store *AccountStore) encodeState(state *accountState) ([]byte, error) {
 	for i, entry := range state.audit {
 		audit[i] = accountAuditValue(entry, true)
 	}
-	bytes, err := canonical.Encode(canonical.Map{"version": int64(1), "tenantId": state.tenantID, "policy": store.policyValue(),
-		"accounts": accounts, "audit": audit, "headSequence": uint64(len(state.audit)), "headDigest": state.headDigest()}, stateOptions(store.limits))
+	bytes, err := canonical.Encode(canonical.Map{"version": stateSchemaVersion, "tenantId": state.tenantID, "policy": store.policyValue(),
+		"accounts": accounts, "chain": state.chain.value(), "audit": audit}, stateOptions(store.limits))
 	if err != nil {
 		return nil, ErrCapacity
 	}
@@ -76,7 +83,7 @@ func (store *AccountStore) encodeState(state *accountState) ([]byte, error) {
 
 func (store *AccountStore) decodeState(bytes []byte) (*accountState, error) {
 	if len(bytes) == 0 {
-		return &accountState{tenantID: store.tenantID, rawDigest: sha256.Sum256(bytes)}, nil
+		return &accountState{tenantID: store.tenantID, chain: newChain(store.limits.segmentEntries), creationTimes: map[string]time.Time{}}, nil
 	}
 	if len(bytes) > store.limits.stateBytes {
 		return nil, ErrCapacity
@@ -85,19 +92,26 @@ func (store *AccountStore) decodeState(bytes []byte) (*accountState, error) {
 	if err != nil {
 		return nil, ErrCorruptState
 	}
-	m, ok := exactMap(value, "version", "tenantId", "policy", "accounts", "audit", "headSequence", "headDigest")
-	if !ok || m["version"] != int64(1) || m["tenantId"] != store.tenantID || !store.matchesPolicy(m["policy"]) {
+	if m, ok := value.(canonical.Map); ok && m["tenantId"] == store.tenantID && m["version"] != stateSchemaVersion {
+		return nil, ErrUnsupportedSchema
+	}
+	m, ok := exactMap(value, "version", "tenantId", "policy", "accounts", "chain", "audit")
+	if !ok || m["version"] != stateSchemaVersion || m["tenantId"] != store.tenantID || !store.matchesPolicy(m["policy"]) {
 		return nil, ErrCorruptState
+	}
+	chain, err := parseChain(m["chain"])
+	if err != nil {
+		return nil, err
 	}
 	accounts, ok := m["accounts"].(canonical.Array)
 	if !ok || len(accounts) > store.limits.records {
 		return nil, ErrCorruptState
 	}
 	audit, ok := m["audit"].(canonical.Array)
-	if !ok || len(audit) > store.limits.auditEntries {
+	if !ok || uint64(len(audit)) != chain.tailLength() {
 		return nil, ErrCorruptState
 	}
-	state := &accountState{tenantID: store.tenantID, accounts: make([]auth.Account, len(accounts)), audit: make([]AccountAuditEntry, len(audit)), rawDigest: sha256.Sum256(bytes)}
+	state := &accountState{tenantID: store.tenantID, chain: chain, accounts: make([]auth.Account, len(accounts)), audit: make([]AccountAuditEntry, len(audit))}
 	for i, value := range accounts {
 		account, err := parseAccount(value)
 		if err != nil {
@@ -112,19 +126,21 @@ func (store *AccountStore) decodeState(bytes []byte) (*accountState, error) {
 		}
 		state.audit[i] = entry
 	}
-	sequence, ok := integer(m["headSequence"])
-	if !ok || sequence != uint64(len(state.audit)) || m["headDigest"] != state.headDigest() {
-		return nil, ErrCorruptState
-	}
 	if err := store.validateState(state); err != nil {
 		return nil, err
 	}
 	return state, nil
 }
 
+// validateState checks every account and the open audit tail. Each account's
+// latest open row must bind its exact current state; sealed rows are verified
+// when read.
 func (store *AccountStore) validateState(state *accountState) error {
-	if state.tenantID != store.tenantID || len(state.accounts) > store.limits.records || len(state.audit) > store.limits.auditEntries {
+	if state.tenantID != store.tenantID || len(state.accounts) > store.limits.records {
 		return ErrCapacity
+	}
+	if !state.chain.valid() || uint64(len(state.audit)) != state.chain.tailLength() {
+		return ErrCorruptState
 	}
 	accounts := make(map[string]auth.Account, len(state.accounts))
 	users := make(map[string]bool, len(state.accounts))
@@ -134,61 +150,69 @@ func (store *AccountStore) validateState(state *accountState) error {
 		}
 		accounts[account.Username], users[account.UserID] = account, true
 	}
-	history := make(map[string]auth.Account, len(accounts))
-	creationTimes := make(map[string]time.Time, len(accounts))
-	previous := zeroDigest
+	latest := make(map[string]AccountAuditEntry, len(accounts))
+	creationTimes := make(map[string]time.Time)
+	previous := state.chain.sealedDigest
 	var committed time.Time
 	for i, entry := range state.audit {
-		if entry.Sequence != uint64(i+1) || entry.PreviousDigest != previous || !validDigest(entry.Digest) ||
+		account, exists := accounts[entry.Event.Username]
+		if !exists || entry.Sequence != state.chain.sealedSequence+uint64(i+1) || entry.PreviousDigest != previous || !validDigest(entry.Digest) ||
 			!validNow(entry.CommittedAt) || !validNow(entry.Event.At) || entry.CommittedAt.Before(entry.Event.At) ||
-			(!committed.IsZero() && entry.CommittedAt.Before(committed)) || !usernamePattern.MatchString(entry.Event.Username) {
+			(!committed.IsZero() && entry.CommittedAt.Before(committed)) || entry.Event.TenantID != store.tenantID ||
+			entry.Event.UserID != account.UserID || !validDigest(entry.AccountDigest) || entry.AccountVersion < 1 || entry.AccountVersion > account.Version {
 			return ErrCorruptState
 		}
-		digest, err := canonical.StructuredDigest("circulusd.auth.account-audit-entry", 1, accountAuditValue(entry, false))
+		digest, err := canonical.StructuredDigest(accountAuditDomain, 1, accountAuditValue(entry, false))
 		if err != nil || digest != entry.Digest {
 			return ErrCorruptState
 		}
-		account, exists := accounts[entry.Event.Username]
-		current, created := history[entry.Event.Username]
+		prior, seen := latest[entry.Event.Username]
 		switch entry.Kind {
 		case "created":
-			if !exists || created || entry.AccountVersion != 1 || entry.Event.Status != "" ||
-				entry.Event.TenantID != store.tenantID || entry.Event.UserID != account.UserID {
+			if seen || entry.AccountVersion != 1 || entry.Event.Status != "" {
 				return ErrCorruptState
 			}
-			current = account
-			current.Version, current.FailedAttempts, current.LockedUntil, current.LastAuthenticatedAt = 1, 0, time.Time{}, time.Time{}
-			history[entry.Event.Username] = current
 			creationTimes[entry.Event.Username] = entry.Event.At
 		case "login":
-			if entry.Event.TenantID == "" && entry.Event.UserID == "" {
-				if created || entry.Event.Status != auth.LoginInvalidCredentials || entry.AccountVersion != 0 || entry.AccountDigest != zeroDigest {
+			if created, ok := creationTimes[entry.Event.Username]; ok && entry.Event.At.Before(created) {
+				return ErrCorruptState
+			}
+			advance := uint64(0)
+			if seen {
+				advance = entry.AccountVersion - min(entry.AccountVersion, prior.AccountVersion)
+				if entry.AccountVersion < prior.AccountVersion {
 					return ErrCorruptState
 				}
-				previous, committed = entry.Digest, entry.CommittedAt
-				continue
 			}
-			if !exists || !created || entry.Event.TenantID != store.tenantID || entry.Event.UserID != account.UserID || entry.Event.At.Before(creationTimes[entry.Event.Username]) {
+			switch entry.Event.Status {
+			case auth.LoginAuthenticated, auth.LoginInvalidCredentials:
+				if (seen && advance != 1) || entry.AccountVersion < 2 {
+					return ErrCorruptState
+				}
+			case auth.LoginLocked:
+				if seen && advance > 1 {
+					return ErrCorruptState
+				}
+			case auth.LoginDisabled:
+				if seen && advance != 0 {
+					return ErrCorruptState
+				}
+			default:
 				return ErrCorruptState
 			}
-			next, status, err := auth.ApplyLoginAttempt(current, entry.Event.At, entry.Event.Status == auth.LoginAuthenticated, store.policy)
-			if err != nil || status != entry.Event.Status {
-				return ErrCorruptState
-			}
-			current = next
-			history[entry.Event.Username] = current
 		default:
 			return ErrCorruptState
 		}
-		stateDigest, err := accountDigest(current)
-		if err != nil || stateDigest != entry.AccountDigest || current.Version != entry.AccountVersion {
-			return ErrCorruptState
-		}
+		latest[entry.Event.Username] = entry
 		previous, committed = entry.Digest, entry.CommittedAt
 	}
-	for username, account := range accounts {
-		current, found := history[username]
-		if !found || !sameAccount(current, account) {
+	if len(state.audit) > 0 && (previous != state.chain.headDigest || !committed.Equal(state.chain.headCommittedAt)) {
+		return ErrCorruptState
+	}
+	for username, entry := range latest {
+		account := accounts[username]
+		digest, err := accountDigest(account)
+		if err != nil || digest != entry.AccountDigest || account.Version != entry.AccountVersion {
 			return ErrCorruptState
 		}
 	}
