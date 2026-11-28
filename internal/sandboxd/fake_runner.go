@@ -69,6 +69,7 @@ type FakeProcess struct {
 
 	completeOnce sync.Once
 	result       chan RunResult
+	releases     atomic.Int64
 }
 
 func (process *FakeProcess) Stdin() ProcessStdin {
@@ -95,6 +96,15 @@ func (process *FakeProcess) SignalGroup(signal ProcessSignal) error {
 
 func (process *FakeProcess) Wait() RunResult {
 	return <-process.result
+}
+
+func (process *FakeProcess) Release() {
+	process.releases.Add(1)
+}
+
+// Releases reports how many times the supervisor released the process.
+func (process *FakeProcess) Releases() int64 {
+	return process.releases.Load()
 }
 
 func (process *FakeProcess) EmitStdout(data []byte) error {

@@ -55,11 +55,28 @@ func TestAttachmentWatcherPreservesBackpressureResult(t *testing.T) {
 			record.mu.Lock()
 			subscriber := record.subscribers[record.nextSubscriberID]
 			record.mu.Unlock()
-			for _, value := range []byte("abcd") {
-				if err := process.EmitStdout([]byte{value}); err != nil {
-					t.Fatal(err)
+			emitted := make(chan struct{})
+			go func() {
+				defer close(emitted)
+				for _, value := range []byte("abcdef") {
+					if process.EmitStdout([]byte{value}) != nil {
+						return
+					}
 				}
+			}()
+			// The unread attachment pauses the producer. Canceling the process
+			// bounds its output drain, after which the lagging attachment is
+			// disconnected with an explicit backpressure error.
+			waitForSupervisorCondition(t, func() bool { return record.outputPaused.Load() > 0 })
+			if err := supervisor.Signal(context.Background(), created.Handle, SignalCancel); err != nil {
+				t.Fatal(err)
 			}
+			waitForSupervisorCondition(t, func() bool {
+				record.mu.Lock()
+				defer record.mu.Unlock()
+				return subscriber.finished
+			})
+			<-emitted
 			for range attachment.Events {
 			}
 			// Completion retains the queued-replay capacity until its owner
@@ -89,5 +106,15 @@ func TestAttachmentWatcherPreservesBackpressureResult(t *testing.T) {
 				t.Fatal("attachment result channel did not close after its one error")
 			}
 		})
+	}
+}
+
+func waitForSupervisorCondition(t *testing.T, condition func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !condition(); {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for supervisor condition")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

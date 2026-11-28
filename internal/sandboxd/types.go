@@ -30,6 +30,10 @@ var (
 	ErrAttachmentLimit    = errors.New("sandbox process attachment capacity exhausted")
 	ErrInvalidSignal      = errors.New("invalid process signal")
 	ErrInvalidGeneration  = errors.New("generation must increase monotonically")
+	// ErrProcessCgroupUnavailable reports that per-process cgroup v2
+	// containment was requested but the host cannot provide it. The runner
+	// fails closed instead of falling back to process-group signals.
+	ErrProcessCgroupUnavailable = errors.New("per-process cgroup v2 containment is unavailable")
 )
 
 // ErrProcessExpired reports a handle this supervisor issued whose terminal
@@ -241,8 +245,12 @@ type SpawnResult struct {
 	Reused bool
 }
 
-// Attachment is a bounded event stream. A slow client is disconnected with
-// ErrOutputBackpressure on Done and can reconnect using its last sequence.
+// Attachment is a bounded event stream. A client that stops reading pauses
+// the process output: the supervisor stops reading the process pipes, so the
+// process blocks in its next write, until the client reads, closes, or its
+// context ends. Only when the output of a terminated process must be cut off
+// while the client still lags is it disconnected with ErrOutputBackpressure
+// on Done; it can then reconnect using its last sequence.
 // Call Close even after Events ends to release the attachment's capacity.
 // Close discards any unread events; retained process history can be replayed.
 type Attachment struct {
@@ -267,6 +275,10 @@ type RunSpec struct {
 	Arguments        []string
 	WorkingDirectory string
 	StdinMode        StdinMode
+	// Environment holds trusted NAME=value entries that override, by name,
+	// the fixed ToolBaseEnvironment. Nothing else reaches the process: the
+	// supervisor's own environment is never inherited.
+	Environment []string
 }
 
 // ProcessStdin is the runner-owned input pipe. WriteContext must return promptly
@@ -285,6 +297,10 @@ type RunningProcess interface {
 	Stderr() io.ReadCloser
 	SignalGroup(ProcessSignal) error
 	Wait() RunResult
+	// Release ends every descendant still running and frees the runner's
+	// per-process resources. The supervisor calls it once, after Wait has
+	// returned and the output streams have finished.
+	Release()
 }
 
 // Runner starts a process from a trusted, fully resolved RunSpec.

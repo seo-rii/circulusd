@@ -91,6 +91,12 @@ type processRecord struct {
 
 	outputBytes int64
 	outputLimit int64
+	// outputPaused counts output streams waiting for subscriber room.
+	outputPaused atomic.Int32
+	// roomChanged is closed and replaced, under mu, when subscriber room may
+	// have appeared other than by a subscriber reading: a subscriber left or
+	// the output streams were detached.
+	roomChanged chan struct{}
 
 	terminationReason ExitReason
 	terminationSignal ProcessSignal
@@ -395,7 +401,10 @@ func (supervisor *Supervisor) Spawn(
 		_ = running.SignalGroup(SignalKill)
 		_ = running.Stdout().Close()
 		_ = running.Stderr().Close()
-		go running.Wait()
+		go func() {
+			running.Wait()
+			running.Release()
+		}()
 		return SpawnResult{}, ErrSandboxFenced
 	}
 	supervisor.nextRecordID++
@@ -414,6 +423,7 @@ func (supervisor *Supervisor) Spawn(
 		stdinMode:   request.StdinMode,
 		outputLimit: request.OutputLimitBytes,
 		subscribers: make(map[uint64]*eventSubscriber),
+		roomChanged: make(chan struct{}),
 		done:        make(chan struct{}),
 	}
 	if request.StdinMode == StdinClosed {
@@ -444,24 +454,23 @@ func (supervisor *Supervisor) Spawn(
 	go func() {
 		// Wait for the leader while its output drains. Descendants can hold
 		// the pipes open indefinitely, so draining after exit is bounded:
-		// the process group is killed, as a deadline would, and pipes held
-		// from outside the group (for example after setsid) are detached.
+		// the process is killed, as a deadline would, and pipes held beyond
+		// the kill's reach (for example after setsid without a process
+		// cgroup) are detached.
 		runResult := running.Wait()
-		drain := time.NewTimer(exitedOutputDrainTimeout)
-		select {
-		case <-streamsDone:
-		case <-drain.C:
+		if !supervisor.awaitOutput(record, streamsDone, exitedOutputDrainTimeout) {
 			_ = running.SignalGroup(SignalKill)
-			drain.Reset(killedOutputDrainTimeout)
-			select {
-			case <-streamsDone:
-			case <-drain.C:
+			if !supervisor.awaitOutput(record, streamsDone, killedOutputDrainTimeout) {
 				stdout.detach()
 				stderr.detach()
+				record.mu.Lock()
+				signalRoomLocked(record)
+				record.mu.Unlock()
 				<-streamsDone
 			}
 		}
-		drain.Stop()
+		// No descendant outlives the process once it is reported finished.
+		running.Release()
 
 		record.stdinGate <- struct{}{}
 		if !record.stdinClosed {
@@ -586,7 +595,7 @@ func (supervisor *Supervisor) Attach(
 	record.nextSubscriberID++
 	subscriber := &eventSubscriber{
 		id:     record.nextSubscriberID,
-		events: make(chan ProcessEvent, len(replay)+supervisor.subscriberBuffer),
+		events: make(chan ProcessEvent, len(replay)+supervisor.subscriberBuffer+reservedControlEvents),
 		done:   make(chan error, 1),
 		closed: make(chan struct{}),
 	}
@@ -846,7 +855,7 @@ func (supervisor *Supervisor) evictTerminalLocked() {
 
 func (supervisor *Supervisor) consumeStream(
 	record *processRecord,
-	stream io.ReadCloser,
+	stream *detachableStream,
 	eventType EventType,
 ) {
 	defer stream.Close()
@@ -865,12 +874,16 @@ func (supervisor *Supervisor) consumeStream(
 			}
 			record.outputBytes += accepted
 			record.mu.Unlock()
+			if accepted < int64(count) {
+				// Kill before a slow reader can delay it; the accepted prefix
+				// is still delivered ahead of the exit.
+				_ = supervisor.terminate(record, ExitReasonOutputLimit, SignalKill)
+			}
 			if accepted > 0 {
 				data := append([]byte(nil), buffer[:accepted]...)
-				supervisor.publish(record, ProcessEvent{Type: eventType, Data: data})
+				supervisor.publishOutput(record, stream, ProcessEvent{Type: eventType, Data: data})
 			}
 			if accepted < int64(count) {
-				_ = supervisor.terminate(record, ExitReasonOutputLimit, SignalKill)
 				return
 			}
 		}
@@ -884,13 +897,113 @@ func (supervisor *Supervisor) consumeStream(
 }
 
 // exitedOutputDrainTimeout bounds how long output may keep arriving after the
-// leader exits. Pipes still open by then are held by descendants; those in the
-// process group are killed and get killedOutputDrainTimeout to release them.
-// Holders outside the group are beyond any supervisor signal.
+// leader exits. Pipes still open by then are held by descendants; they are
+// killed and get killedOutputDrainTimeout to release them. Without a process
+// cgroup, holders outside the process group are beyond any supervisor signal.
 const (
 	exitedOutputDrainTimeout = 2 * time.Second
 	killedOutputDrainTimeout = 500 * time.Millisecond
 )
+
+// Output paused for a slow subscriber polls for room with this backoff, and
+// wakes at once when a subscriber leaves or the streams are detached.
+const (
+	minimumOutputPausePoll = time.Millisecond
+	maximumOutputPausePoll = 50 * time.Millisecond
+)
+
+// reservedControlEvents keeps subscriber queue slots for the events that
+// follow output and are never paused: one error per output stream and the
+// exit.
+const reservedControlEvents = 3
+
+// awaitOutput waits up to timeout for both output streams to finish. Time
+// spent paused for a slow subscriber does not count, unless the process was
+// terminated (deadline, cancel, output limit, or fence), so a slow reader
+// still receives everything a process wrote before it exited.
+func (supervisor *Supervisor) awaitOutput(
+	record *processRecord,
+	streamsDone <-chan struct{},
+	timeout time.Duration,
+) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-streamsDone:
+			return true
+		case <-timer.C:
+			record.mu.Lock()
+			terminated := record.terminationReason != ""
+			record.mu.Unlock()
+			if terminated || record.outputPaused.Load() == 0 {
+				return false
+			}
+			timer.Reset(timeout)
+		}
+	}
+}
+
+// publishOutput publishes an output event once every attached subscriber can
+// queue it. Until then the stream is not read, so a subscriber that does not
+// drain pauses the process at its next pipe write instead of losing output.
+// A detached stream publishes at once, disconnecting lagging subscribers with
+// ErrOutputBackpressure; they can resume from the retained replay.
+func (supervisor *Supervisor) publishOutput(record *processRecord, stream *detachableStream, event ProcessEvent) {
+	paused := false
+	defer func() {
+		if paused {
+			record.outputPaused.Add(-1)
+		}
+	}()
+	delay := minimumOutputPausePoll
+	for {
+		record.mu.Lock()
+		if stream.detached.Load() || subscribersHaveOutputRoomLocked(record) {
+			supervisor.publishLocked(record, event)
+			record.mu.Unlock()
+			return
+		}
+		changed := record.roomChanged
+		record.mu.Unlock()
+		if !paused {
+			paused = true
+			record.outputPaused.Add(1)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-changed:
+		case <-timer.C:
+		}
+		timer.Stop()
+		delay = min(2*delay, maximumOutputPausePoll)
+	}
+}
+
+func subscribersHaveOutputRoomLocked(record *processRecord) bool {
+	for _, subscriber := range record.subscribers {
+		if !subscriberHasRoom(subscriber, EventStdout) {
+			return false
+		}
+	}
+	return true
+}
+
+// subscriberHasRoom reports whether the subscriber can queue an event of the
+// type. Output leaves the reserved control slots free. Only the subscriber's
+// reader changes the queue length concurrently, and only downward.
+func subscriberHasRoom(subscriber *eventSubscriber, eventType EventType) bool {
+	free := cap(subscriber.events) - len(subscriber.events)
+	if eventType == EventStdout || eventType == EventStderr {
+		return free > reservedControlEvents
+	}
+	return free > 0
+}
+
+func signalRoomLocked(record *processRecord) {
+	close(record.roomChanged)
+	record.roomChanged = make(chan struct{})
+}
 
 // detachableStream ends with io.EOF once the supervisor stops draining it.
 type detachableStream struct {
@@ -982,11 +1095,11 @@ func (supervisor *Supervisor) publishLocked(record *processRecord, event Process
 		record.replay = record.replay[1:]
 	}
 	for _, subscriber := range record.subscribers {
-		select {
-		case subscriber.events <- cloneProcessEvent(event):
-		default:
+		if !subscriberHasRoom(subscriber, event.Type) {
 			supervisor.finishSubscriber(record, subscriber, ErrOutputBackpressure)
+			continue
 		}
+		subscriber.events <- cloneProcessEvent(event)
 	}
 	if event.Type == EventExit {
 		for _, subscriber := range record.subscribers {
@@ -1009,7 +1122,10 @@ func (supervisor *Supervisor) finishSubscriber(
 		return
 	}
 	subscriber.finished = true
-	delete(record.subscribers, subscriber.id)
+	if _, live := record.subscribers[subscriber.id]; live {
+		delete(record.subscribers, subscriber.id)
+		signalRoomLocked(record)
+	}
 	close(subscriber.events)
 	if err != nil {
 		subscriber.done <- err

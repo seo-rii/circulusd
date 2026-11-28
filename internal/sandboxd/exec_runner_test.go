@@ -2,7 +2,9 @@ package sandboxd_test
 
 import (
 	"context"
+	"io"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 
@@ -142,4 +144,97 @@ func TestDevelopmentExecRunnerDoesNotInheritSupervisorEnvironment(t *testing.T) 
 			t.Fatalf("development child inherited supervisor environment: %q", event.Data)
 		}
 	}
+}
+
+// A tool starts with the documented base environment: never an empty one,
+// and never the supervisor's own.
+func TestDevelopmentExecRunnerProvidesBaseEnvironment(t *testing.T) {
+	const envCommand = "/usr/bin/env"
+	if _, err := os.Stat(envCommand); err != nil {
+		t.Skipf("development env command unavailable: %v", err)
+	}
+	t.Setenv("CIRCULUSD_SANDBOXD_TEST_SECRET", "must-not-cross-process-boundary")
+
+	got := runDevelopmentRunner(t, sandboxd.RunSpec{
+		ExecutablePath:   envCommand,
+		WorkingDirectory: t.TempDir(),
+		StdinMode:        sandboxd.StdinClosed,
+	})
+	want := []string{
+		"HOME=/scratch",
+		"LANG=C.UTF-8",
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"TMPDIR=/tmp",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("tool environment = %q, want %q", got, want)
+	}
+	if base := sandboxd.ToolBaseEnvironment(); strings.Join(base, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("ToolBaseEnvironment() = %q, want %q", base, want)
+	}
+}
+
+func TestDevelopmentExecRunnerAppliesEnvironmentOverrides(t *testing.T) {
+	const envCommand = "/usr/bin/env"
+	if _, err := os.Stat(envCommand); err != nil {
+		t.Skipf("development env command unavailable: %v", err)
+	}
+	got := runDevelopmentRunner(t, sandboxd.RunSpec{
+		ExecutablePath:   envCommand,
+		WorkingDirectory: t.TempDir(),
+		StdinMode:        sandboxd.StdinClosed,
+		Environment:      []string{"HOME=/workspace", "EXTRA=value=with=equals"},
+	})
+	want := []string{
+		"EXTRA=value=with=equals",
+		"HOME=/workspace",
+		"LANG=C.UTF-8",
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"TMPDIR=/tmp",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("tool environment = %q, want %q", got, want)
+	}
+}
+
+func TestDevelopmentExecRunnerRejectsMalformedEnvironment(t *testing.T) {
+	for _, environment := range [][]string{
+		{""}, {"NOVALUE"}, {"=value"}, {"NUL\x00=value"}, {"VALUE=has\x00nul"}, {"A=1", "A=2"},
+	} {
+		process, err := sandboxd.NewDevelopmentExecRunner().Start(context.Background(), sandboxd.RunSpec{
+			ExecutablePath:   "/bin/true",
+			WorkingDirectory: t.TempDir(),
+			StdinMode:        sandboxd.StdinClosed,
+			Environment:      environment,
+		})
+		if err == nil {
+			process.Wait()
+			process.Release()
+			t.Fatalf("Start(environment %q) succeeded, want rejection", environment)
+		}
+	}
+}
+
+// runDevelopmentRunner runs spec to completion and returns its sorted stdout
+// lines.
+func runDevelopmentRunner(t *testing.T, spec sandboxd.RunSpec) []string {
+	t.Helper()
+	process, err := sandboxd.NewDevelopmentExecRunner().Start(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	_ = process.Stdin().Close()
+	stdout, readErr := io.ReadAll(process.Stdout())
+	_, _ = io.Copy(io.Discard, process.Stderr())
+	result := process.Wait()
+	process.Release()
+	if readErr != nil || result.ExitCode != 0 || result.Error != "" {
+		t.Fatalf("process result = %#v, read error %v", result, readErr)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(stdout), "\n"), "\n")
+	if len(stdout) == 0 {
+		lines = nil
+	}
+	sort.Strings(lines)
+	return lines
 }

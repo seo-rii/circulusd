@@ -9,13 +9,15 @@ import (
 	"testing"
 	"time"
 
-	"connectrpc.com/connect"
 	v1 "github.com/hancomac/circulusd/api/generated/circulus/v1alpha"
 	v1connect "github.com/hancomac/circulusd/api/generated/circulus/v1alpha/circulusv1alphaconnect"
 	"github.com/hancomac/circulusd/internal/sandboxd"
 )
 
-func TestSandboxWireAttachmentReportsBackpressureAndReplays(t *testing.T) {
+// A client that stops draining its attachment pauses the process output
+// instead of being disconnected: once the client drains, it receives every
+// byte and the exit on the same stream.
+func TestSandboxWireAttachmentPausesOutputUntilClientDrains(t *testing.T) {
 	t.Parallel()
 	writeEntered := make(chan struct{})
 	releaseWrite := make(chan struct{})
@@ -44,7 +46,7 @@ func TestSandboxWireAttachmentReportsBackpressureAndReplays(t *testing.T) {
 	}
 	process := nextFakeProcess(t, runner)
 	defer process.Complete(sandboxd.RunResult{ExitCode: 0})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	type attachResult struct {
 		stream *ProcessEventStream
@@ -63,20 +65,29 @@ func TestSandboxWireAttachmentReportsBackpressureAndReplays(t *testing.T) {
 		t.Fatal("attachment did not reach the paused response writer")
 	}
 	// The server has consumed the started event and cannot drain any more
-	// events until released. Thirty-two separate writes exceed its seventeen
-	// buffered slots, deterministically producing supervisor backpressure.
-	for range 32 {
-		if err := process.EmitStdout([]byte("x")); err != nil {
-			t.Fatal(err)
+	// events until released. Sixty-four separate writes exceed its buffered
+	// slots, so the supervisor must stop reading the process output.
+	const writes = 64
+	emitted := make(chan error, 1)
+	go func() {
+		for range writes {
+			if err := process.EmitStdout([]byte("x")); err != nil {
+				emitted <- err
+				return
+			}
 		}
-	}
-	process.Complete(sandboxd.RunResult{ExitCode: 0})
-	if _, err := client.Wait(ctx, &v1.WaitProcessRequest{
-		Meta: idempotentMeta("backpressure-wait"), Process: spawned.GetProcess(),
-	}); err != nil {
-		t.Fatal(err)
+		emitted <- nil
+	}()
+	select {
+	case err := <-emitted:
+		t.Fatalf("output was consumed while the client could not drain (error %v)", err)
+	case <-time.After(200 * time.Millisecond):
 	}
 	release()
+	if err := <-emitted; err != nil {
+		t.Fatal(err)
+	}
+	process.Complete(sandboxd.RunResult{ExitCode: 0})
 	var stream *ProcessEventStream
 	select {
 	case result := <-attached:
@@ -88,38 +99,15 @@ func TestSandboxWireAttachmentReportsBackpressureAndReplays(t *testing.T) {
 		t.Fatal("attachment did not return after releasing its response writer")
 	}
 	defer stream.Close()
-	var lastSequence uint64
 	outputBytes := 0
+	exited := false
 	for stream.Receive() {
 		event := stream.Msg()
-		lastSequence = event.GetSequence()
-		outputBytes += len(event.GetStdout().GetData())
-		if event.GetExit() != nil {
-			t.Fatal("backpressured attachment unexpectedly delivered the later exit")
-		}
-	}
-	if err := stream.Err(); connect.CodeOf(err) != connect.CodeResourceExhausted {
-		t.Fatalf("backpressured stream error = %v, want resource exhausted", err)
-	}
-	if lastSequence == 0 {
-		t.Fatal("backpressured stream omitted its accepted events")
-	}
-	replayed, err := client.Attach(ctx, &v1.AttachProcessRequest{
-		Meta: idempotentMeta("backpressure-replay"), Process: spawned.GetProcess(),
-		AfterSequence: lastSequence,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer replayed.Close()
-	exited := false
-	for replayed.Receive() {
-		event := replayed.Msg()
 		outputBytes += len(event.GetStdout().GetData())
 		exited = exited || event.GetExit() != nil
 	}
-	if err := replayed.Err(); err != nil || !exited || outputBytes != 32 {
-		t.Fatalf("replay = (error %v, exited %t, output bytes %d), want successful complete output", err, exited, outputBytes)
+	if err := stream.Err(); err != nil || !exited || outputBytes != writes {
+		t.Fatalf("attachment = (error %v, exited %t, output bytes %d), want successful complete output", err, exited, outputBytes)
 	}
 }
 

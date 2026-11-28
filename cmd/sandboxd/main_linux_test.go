@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -160,6 +161,10 @@ func TestExecuteRejectsInvalidLaunchArgumentsBeforeReadingAuthority(t *testing.T
 		{name: "duplicate UID", arguments: append(append([]string(nil), valid...), "--allow-client-uid", "65534")},
 		{name: "duplicate socket", arguments: append(append([]string(nil), valid...), "--control-socket", "/tmp/other.sock")},
 		{name: "extra argument", arguments: append(append([]string(nil), valid...), "extra")},
+		{name: "relative process cgroup root", arguments: append(append([]string(nil), valid...), "--process-cgroup-root", "sys/fs/cgroup/sandbox")},
+		{name: "noncanonical process cgroup root", arguments: append(append([]string(nil), valid...), "--process-cgroup-root", "/sys/fs/cgroup/../sandbox")},
+		{name: "empty process cgroup root", arguments: append(append([]string(nil), valid...), "--process-cgroup-root", "")},
+		{name: "duplicate process cgroup root", arguments: append(append([]string(nil), valid...), "--process-cgroup-root", "/sys/fs/cgroup/a", "--process-cgroup-root", "/sys/fs/cgroup/b")},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -181,6 +186,85 @@ func TestExecuteRejectsInvalidLaunchArgumentsBeforeReadingAuthority(t *testing.T
 			}
 		})
 	}
+}
+
+func TestExecuteUsesPerProcessCgroupRunnerOrFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	arguments := []string{
+		"--control-socket", "/run/circulusd/control/control.sock",
+		"--sandbox-id", testSandboxID,
+		"--generation", "7",
+		"--backend", "nsjail",
+		"--execution-environment-digest", testExecutionEnvironmentDigest,
+		"--protocol-version", "1",
+		"--command-manifest-owner-uid", "65534",
+		"--allow-client-uid", "65534",
+		"--process-cgroup-root", "/sys/fs/cgroup/sandbox",
+	}
+	base := func(t *testing.T) daemonDependencies {
+		return daemonDependencies{
+			stderr: io.Discard,
+			loadCommands: func(string, uint32) (map[string]string, error) {
+				return map[string]string{"echo": "/usr/bin/echo"}, nil
+			},
+			readNonce: func(context.Context) ([]byte, error) {
+				return bytes.Repeat([]byte{0x5a}, launchNonceBytes), nil
+			},
+			newSupervisor: sandboxd.NewSupervisor,
+			listen: func(sandboxrpc.ServerConfig) (daemonServer, error) {
+				return &recordingServer{}, nil
+			},
+			runner: sandboxd.NewFakeRunner(),
+		}
+	}
+	t.Run("delegated root", func(t *testing.T) {
+		t.Parallel()
+		cgroupRunner := sandboxd.NewFakeRunner()
+		var supervisorConfig sandboxd.Config
+		dependencies := base(t)
+		dependencies.newCgroupRunner = func(root string) (sandboxd.Runner, error) {
+			if root != "/sys/fs/cgroup/sandbox" {
+				t.Fatalf("process cgroup root = %q", root)
+			}
+			return cgroupRunner, nil
+		}
+		dependencies.newSupervisor = func(config sandboxd.Config) (*sandboxd.Supervisor, error) {
+			supervisorConfig = config
+			return sandboxd.NewSupervisor(config)
+		}
+		if exitCode := execute(context.Background(), arguments, dependencies); exitCode != 0 {
+			t.Fatalf("execute() = %d, want 0", exitCode)
+		}
+		if supervisorConfig.Runner != cgroupRunner {
+			t.Fatalf("supervisor runner = %#v, want the per-process cgroup runner", supervisorConfig.Runner)
+		}
+	})
+	t.Run("unavailable root", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		dependencies := base(t)
+		dependencies.stderr = &stderr
+		dependencies.newCgroupRunner = func(string) (sandboxd.Runner, error) {
+			return nil, fmt.Errorf("%w: /sys/fs/cgroup/sandbox is not a cgroup v2 directory", sandboxd.ErrProcessCgroupUnavailable)
+		}
+		dependencies.readNonce = func(context.Context) ([]byte, error) {
+			t.Fatal("unavailable cgroup containment reached launch capability reading")
+			return nil, nil
+		}
+		if exitCode := execute(context.Background(), arguments, dependencies); exitCode != 1 {
+			t.Fatalf("execute() = %d, want 1", exitCode)
+		}
+		if !strings.Contains(stderr.String(), "not a cgroup v2 directory") {
+			t.Fatalf("stderr = %q, want the containment failure", stderr.String())
+		}
+	})
+	t.Run("missing adapter", func(t *testing.T) {
+		t.Parallel()
+		if exitCode := execute(context.Background(), arguments, base(t)); exitCode != 1 {
+			t.Fatalf("execute() = %d, want 1", exitCode)
+		}
+	})
 }
 
 func TestExecuteFailsClosedAndClearsNonceOnStartupErrors(t *testing.T) {
