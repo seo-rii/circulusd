@@ -1,5 +1,5 @@
 import {
-  decodeCanonicalCbor, digestBytes, encodeCanonicalCbor, isDigest, type Digest,
+  decodeCanonicalCbor, digestBytes, encodeCanonicalCbor, isCanonicalText, isDigest, type Digest,
 } from "@circulusd/protocol-types";
 import { HostContractError, type TransactionPort } from "./contracts.ts";
 
@@ -161,7 +161,7 @@ export class SessionHistoryIndex {
   }
 
   async #key(key: string): Promise<string> {
-    if (typeof key !== "string" || key.length === 0 || key.normalize("NFC") !== key ||
+    if (typeof key !== "string" || key.length === 0 || !isCanonicalText(key) ||
       encoder.encode(key).byteLength > 4096) throw new TypeError("invalid Session history index key");
     return (await digestBytes(encoder.encode(`circulusd.session-history.index-key.v1\0${key}`))).slice(7);
   }

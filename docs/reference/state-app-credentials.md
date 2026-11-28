@@ -2,12 +2,13 @@
 
 The state-app Worker accepts signed requests on six ingress paths. Each request
 is authenticated with an HMAC root key that belongs to one of four credential
-roles. This page lists the Worker bindings for those roles and the two host
-policies. It also covers the matching Go configuration, the native preparation
-input, and how to rotate a key.
+roles. This page lists the Worker bindings for those roles, the two host
+policies and the Audit checkpoint signer keys. It also covers the matching Go
+configuration, the native preparation input, and how to rotate a key.
 
 Sources: `workers/state-app/src/host/ingress.ts`, `host/cells.ts`,
-`host/admission.ts`, `session/broker-validation.ts`, `internal/config`,
+`host/admission.ts`, `session/broker-validation.ts`, `control/audit.ts`,
+`control/ed25519-key.ts`, `internal/config`,
 `internal/stateappclient/credential_files_linux.go` and
 `scripts/prepare-native-state-app.mjs`.
 
@@ -22,7 +23,8 @@ Sources: `workers/state-app/src/host/ingress.ts`, `host/cells.ts`,
 
 Each role has four Worker bindings: `<prefix>CURRENT_KEY_ID`,
 `<prefix>CURRENT_KEY`, `<prefix>PREVIOUS_KEY_ID` and `<prefix>PREVIOUS_KEY`.
-Together with the two policies below, that makes 18 bindings.
+Together with the two policies below, that makes 18 bindings. The Audit
+checkpoint signer keys add a 19th, which is optional.
 
 The Go side holds one key per role. The Worker's previous key exists only so
 that a key can be rotated without downtime (see [Rotating a key](#rotating-a-key)).
@@ -81,7 +83,7 @@ openssl rand -hex 32 | tr -d '\n' > /etc/pi-platform/state/read.key
 
 | Binding | Exact shape | Limits |
 |---|---|---|
-| `CIRCULUSD_STATE_ADMISSION_POLICY` | `{"turnLeaseTTLms":120000}` | integer, 1–300000 ms |
+| `CIRCULUSD_STATE_ADMISSION_POLICY` | `{"turnLeaseTTLms":120000}` or `{"turnLeaseTTLms":120000,"maxTurnWallClockMs":7200000}` | `turnLeaseTTLms` integer, 1–300000 ms; optional `maxTurnWallClockMs` (default 7200000) is greater than the TTL and at most 86400000 ms |
 | `CIRCULUSD_STATE_BROKER_POLICY` | `{"engineStepLimits":{"maximumEvents":1,"maximumEphemeralBytes":1048576,"maximumWallClockMs":5000},"preparationTTLms":30000}` | `maximumEvents` must be 1; the others are safe integers ≥ 1 |
 
 Each policy is an object or a JSON string of that object. Both are exact: an
@@ -93,6 +95,41 @@ broker policy (see `docs/unit11-operator.md`).
 - **Malformed policy:** the `SessionCell` constructor throws. Every Session
   request then fails, not only planning or broker calls. Check the JSON before
   deploying.
+
+## Audit checkpoint signer keys
+
+The Audit cell removes a pruned prefix only when a checkpoint signed by a
+pinned key covers it. `CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS` pins those keys:
+
+```json
+{"keys":[{"keyId":"checkpoint-2026-11","publicKeyHex":"<64 lowercase hex characters>"}]}
+```
+
+- **Shape:** an object or a JSON string of it, with exactly the field `keys`
+  holding 1 to 8 entries of exactly `keyId` and `publicKeyHex`.
+- **Key ID:** matches `^[a-z0-9][a-z0-9._-]{0,63}$`. Key IDs must be unique.
+- **Key:** a raw 32-byte Ed25519 public key in lowercase hex. It must be the
+  canonical encoding of a non-identity point in the prime-order subgroup, the
+  rule of `internal/ed25519key`: identity, small-order, mixed-order and
+  non-canonical encodings are rejected. Keys must be unique.
+- **Checkpoints:** `record_audit_checkpoint` names the signer by `keyId` and
+  `publicKey`. Both must match one pinned entry, or the command fails with
+  `PERMISSION_DENIED`; the signature is then checked with the pinned key.
+- **Prunes:** `prune_audit_prefix` re-checks the covering checkpoint against
+  the keys pinned now. A checkpoint whose key was removed from the binding no
+  longer authorizes a prune.
+- **Signed message:** the raw 32-byte SHA-256 digest of the claims
+  `{tenantId, throughSequence, throughHash, keyId}` in the
+  `circulusd.state-app.audit-checkpoint` domain. That is a different domain
+  from the credential-audit checkpoints of `internal/auditcheckpoint`, so one
+  key may be pinned for both without a signature for one stream being valid
+  for the other.
+- **Missing binding:** checkpoint and prune commands fail with
+  `FAILED_PRECONDITION`. Appends and reads still work.
+- **Malformed binding:** the `AuditCell` constructor throws, and every Audit
+  request fails, as with a malformed host policy.
+- **Rotating:** add the new key next to the old one, sign new checkpoints with
+  it, then remove the old key once no prune still needs a checkpoint it signed.
 
 ## Native celld preparation
 
@@ -123,6 +160,9 @@ fields and no others (placeholders in angle brackets):
     "engineStepLimits": { "maximumEvents": 1, "maximumEphemeralBytes": 1048576, "maximumWallClockMs": 5000 },
     "preparationTTLms": 30000
   },
+  "auditCheckpointKeys": {
+    "keys": [{ "keyId": "checkpoint-2026-11", "publicKeyHex": "<64 hex characters>" }]
+  },
   "nativeStorage": {
     "keyId": "storage-2026-10",
     "rootKeyHex": "<exactly 64 hex characters>",
@@ -146,14 +186,18 @@ fields and no others (placeholders in angle brackets):
   bytes.
 - **Bounds:** each bound is an integer from 1 up to the value shown above, and
   `timeoutMs` is at most 30000.
+- **Audit checkpoint keys:** `auditCheckpointKeys` is optional and follows
+  [Audit checkpoint signer keys](#audit-checkpoint-signer-keys). Leave it out
+  to disable Audit checkpoints and prunes.
 - **Output:** the output directory must not exist yet, and its parent must be
   owned by the caller and not group- or world-writable. The script creates it
   with mode `0700` and writes `native-state-app.mjs`, `wrangler.json` and
   `manifest.json` with mode `0600`.
 - **Where the values go:** the ingress keys and the native-storage key are
   compiled into `native-state-app.mjs`, so treat the bundle as a secret. The two
-  policies go into `wrangler.json` as `vars`. Changing a key or a policy needs
-  a new preparation.
+  policies and the Audit checkpoint keys, which are public keys, go into
+  `wrangler.json` as `vars`. Changing a key or a policy needs a new
+  preparation.
 
 ## Rotating a key
 

@@ -110,6 +110,9 @@ describe("signed typed Session broker ingress", () => {
       block: ["snapshot", "key", "operationKey", "operationDigest", "reason"],
       "prepare-retry": ["snapshot", "key", "operationKey", "operationDigest", "nowUnixMs", "deadlineUnixMs", "userConfirmed"],
       "settle-recovery": ["snapshot", "key", "operationKey", "operationDigest", "kind", "error"],
+      "renew-lease": ["turnId", "fence", "operationKey", "nowUnixMs"],
+      "request-abort": ["turnId", "operationKey", "abortReason"],
+      "finalize-abort": ["turnId", "operationKey"],
     };
     const execute = vi.fn(async () => envelope({ observed: true }));
     const env = environment(execute);
@@ -126,10 +129,55 @@ describe("signed typed Session broker ingress", () => {
         expect((await send(env, { ...sent, body })).response.status).toBe(400);
       }
     }
-    expect(execute).toHaveBeenCalledTimes(11);
+    expect(execute).toHaveBeenCalledTimes(14);
     for (const operation of ["execute", "session.execute", "initialize", "rotate_generations", "toString", "__proto__"]) {
       expect((await send(env, { ...payload(), operation })).response.status).toBe(400);
     }
+  });
+
+  it("serves signed lease renewal and abort only under the broker key on the real SessionCell", async () => {
+    const request = payload();
+    const clock = () => fixture.request.sentAtUnixMs;
+    const id = (name: string) => ({ toString: () => name, equals: (other: unknown) => String(other) === name });
+    const cell = new SessionCell({ storage: new RestartableDurableStorage(), id: id(sessionCellName(String(request.tenantId), String(request.sessionId))) } as never,
+      { SESSION_CELL: { idFromName: id }, CIRCULUSD_STATE_ADMISSION_POLICY: { turnLeaseTTLms: 120_000 },
+        CIRCULUSD_STATE_BROKER_POLICY: { engineStepLimits: { maximumEvents: 1, maximumEphemeralBytes: 65_536, maximumWallClockMs: 1_000 }, preparationTTLms: 30_000 } } as never, clock);
+    const rpc = (operation: HostRpcOperation, body: unknown) => ({
+      protocol: "circulus.v1alpha1", major: 1, minor: 0, schemaDigest: HOST_RPC_CONTRACTS[operation].schemaDigest,
+      requestId: fixture.request.requestId, payload: body,
+    });
+    expect((await cell.initializeSession(rpc("session.initialize", {
+      sessionId: request.sessionId, tenantId: request.tenantId, userId: request.actorSubjectId, workspaceId: request.workspaceId,
+      runtimeRevisionDigest: `sha256:${"a".repeat(64)}`, policySnapshotDigest: `sha256:${"2".repeat(64)}`, emergencyOverlayDigest: `sha256:${"3".repeat(64)}`,
+      engineKind: "low-level", adapterAbiVersion: 2, checkpointSchemaVersion: 2, placementGeneration: 0, sandboxGeneration: 0, authorizationGeneration: 7,
+    }))).payload.ok).toBe(true);
+    const pi = JSON.parse(readFileSync(new URL("../../../packages/protocol-types/fixtures/stateapp-pi-codec-v1.json", import.meta.url), "utf8"));
+    const input = { prompt: "Echo 1.25", timestamp: 1_700_000_000_000 };
+    const turnId = `turn_${"A".repeat(26)}`;
+    expect((await cell.executeSessionCommand(rpc("session.execute", {
+      kind: "enqueue_turn", commandId: "abort-ingress-enqueue", expectedEventSequence: 0, transactionTime: clock(), turnId, input,
+      inputDigest: await digestStructuredValue("circulusd.session.turn-input", 1, input),
+      genesisCheckpoint: decodeCanonicalCbor(new Uint8Array(Buffer.from(pi.checkpoints[0].wireHex, "hex"))),
+      turnLeaseGeneration: 1, leaseExpiresAt: clock() + 120_000,
+    }))).payload.ok).toBe(true);
+    const env = environment((wire) => cell.brokerSession(wire));
+    const control = (operation: string, body: Record<string, NormalizedValue>) => ({ ...payload(), operation, body });
+    const renew = control("renew-lease", { turnId, fence: { turnLeaseGeneration: 1, placementGeneration: 0, sandboxGeneration: 0, authorizationGeneration: 7 },
+      operationKey: "renew", nowUnixMs: clock() });
+    const abort = control("request-abort", { turnId, operationKey: "abort", abortReason: "user-cancel" });
+    for (const [keyId, fill] of [["reader-1", 0x31], ["dispatch-1", 0x91], ["admission-1", 0x51]] as const) {
+      for (const sent of [renew, abort]) expect((await send(env, sent, { keyId, key: Buffer.alloc(32, fill) })).response.status).toBe(401);
+    }
+    const renewed = await send(env, renew);
+    expect(renewed.result).toMatchObject({ payload: { ok: true, result: { turnId, leaseExpiresAt: clock() + 120_000,
+      wallClockDeadline: clock() + 2 * 60 * 60_000, durable: true } } });
+    const aborted = await send(env, abort);
+    expect(aborted.result).toMatchObject({ payload: { ok: true, result: { turnId, status: "aborted", durable: true } } });
+    expect((await send(env, abort)).result).toEqual(aborted.result);
+    expect((await send(env, control("request-abort", { turnId, operationKey: "abort-again", abortReason: "again" }))).result)
+      .toMatchObject({ payload: { ok: false, error: { code: "NOT_FOUND" } } });
+    expect((await send(env, control("finalize-abort", { turnId, operationKey: "finalize" }))).result)
+      .toMatchObject({ payload: { ok: false, error: { code: "NOT_FOUND" } } });
   });
 
   it("rejects wrong roles, paths, tampering and cross-operation MAC before routing", async () => {

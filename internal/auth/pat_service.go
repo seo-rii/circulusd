@@ -45,13 +45,35 @@ type PATStore interface {
 	// CommitPAT atomically compares the current version, writes next, and
 	// appends event to a durable audit outbox.
 	CommitPAT(context.Context, string, uint64, PATRecord, PATAuditEvent) error
+	// RevokePAT atomically applies ApplyPATRevocation(current, at) to the
+	// CURRENT record with this ID and appends the revocation event, without a
+	// caller version, retrying internally on concurrent modification. An
+	// already revoked record is returned unchanged. A store must not refuse it
+	// for capacity reserved for record creation.
+	RevokePAT(context.Context, string, time.Time) (PATRecord, error)
 }
 
+// DefaultPATUseAuditInterval is the PATServiceConfig.UseAuditInterval used
+// when the field is zero.
+const DefaultPATUseAuditInterval = 5 * time.Minute
+
+const maximumPATUseAuditInterval = 24 * time.Hour
+
+// PATServiceConfig configures PAT issue, authentication and revocation.
+//
+// UseAuditInterval bounds how often successful use is made durable. The
+// first use of a PAT, and any use at least UseAuditInterval after the last
+// recorded use, commits LastUsedAt, UseCount and a "used" audit row through
+// CommitPAT. Other successful uses are verified against the current durable
+// record but write nothing. UseCount therefore counts recorded use windows,
+// LastUsedAt is accurate to within the interval, and the scope and time of
+// unrecorded uses are not audited. Zero selects DefaultPATUseAuditInterval.
 type PATServiceConfig struct {
 	Store             PATStore
 	Entropy           io.Reader
 	Now               func() time.Time
 	MaximumCASRetries uint32
+	UseAuditInterval  time.Duration
 }
 
 type PATService struct {
@@ -59,6 +81,7 @@ type PATService struct {
 	entropy           io.Reader
 	now               func() time.Time
 	maximumCASRetries uint32
+	useAuditInterval  time.Duration
 	entropyMu         sync.Mutex
 }
 
@@ -75,6 +98,13 @@ func NewPATService(config PATServiceConfig) (*PATService, error) {
 	if config.MaximumCASRetries == 0 || config.MaximumCASRetries > 256 {
 		return nil, errors.New("maximum PAT CAS retries must be between 1 and 256")
 	}
+	interval := config.UseAuditInterval
+	if interval == 0 {
+		interval = DefaultPATUseAuditInterval
+	}
+	if interval < 0 || interval > maximumPATUseAuditInterval {
+		return nil, errors.New("PAT use audit interval is outside the supported range")
+	}
 	entropy := config.Entropy
 	if entropy == nil {
 		entropy = rand.Reader
@@ -84,6 +114,7 @@ func NewPATService(config PATServiceConfig) (*PATService, error) {
 		entropy:           entropy,
 		now:               config.Now,
 		maximumCASRetries: config.MaximumCASRetries,
+		useAuditInterval:  interval,
 	}, nil
 }
 
@@ -158,6 +189,16 @@ func (service *PATService) Authenticate(
 		if err := verifyPATSnapshot(plaintext, record, requiredScope, now); err != nil {
 			return PATPrincipal{}, err
 		}
+		principal := PATPrincipal{
+			TenantID: record.TenantID,
+			UserID:   record.UserID,
+			PATID:    record.ID,
+		}
+		if record.UseCount > 0 && now.Sub(record.LastUsedAt) < service.useAuditInterval {
+			// Verified against the current durable record; this use falls in
+			// the window of the last recorded use and is not written.
+			return principal, nil
+		}
 		if record.Version == math.MaxUint64 || record.UseCount == math.MaxUint64 {
 			return PATPrincipal{}, ErrInvalidCredential
 		}
@@ -179,53 +220,27 @@ func (service *PATService) Authenticate(
 			}
 			return PATPrincipal{}, fmt.Errorf("commit PAT use: %w", err)
 		}
-		return PATPrincipal{
-			TenantID: record.TenantID,
-			UserID:   record.UserID,
-			PATID:    record.ID,
-		}, nil
+		return principal, nil
 	}
 	return PATPrincipal{}, ErrPATStoreContended
 }
 
-func (service *PATService) Revoke(
-	ctx context.Context,
-	patID string,
-	expectedVersion uint64,
-) (PATRecord, error) {
+// Revoke revokes the PAT with this ID whatever its current version, so a PAT
+// in continuous use can still be revoked. Revoking a revoked PAT returns its
+// stored record (lost-response replay).
+func (service *PATService) Revoke(ctx context.Context, patID string) (PATRecord, error) {
 	if ctx == nil {
 		return PATRecord{}, errors.New("PAT context is required")
 	}
-	if err := validateBoundedText(patID); err != nil || expectedVersion == 0 {
+	if err := validateBoundedText(patID); err != nil {
 		return PATRecord{}, ErrInvalidCredential
 	}
-	record, err := service.store.LoadPATByID(ctx, patID)
+	record, err := service.store.RevokePAT(ctx, patID, service.now().UTC())
 	if err != nil {
 		return PATRecord{}, err
 	}
-	if err := validatePATRecord(record); err != nil || record.ID != patID {
+	if err := validatePATRecord(record); err != nil || record.ID != patID || record.RevokedAt == nil {
 		return PATRecord{}, ErrInvalidCredential
 	}
-	if record.RevokedAt != nil {
-		return clonePATRecord(record), nil
-	}
-	if record.Version != expectedVersion {
-		return PATRecord{}, ErrPATVersionConflict
-	}
-	now := service.now().UTC()
-	next, err := applyPATRevocation(record, now)
-	if err != nil {
-		return PATRecord{}, err
-	}
-	event := PATAuditEvent{
-		At:       *next.RevokedAt,
-		Kind:     PATAuditRevoked,
-		PATID:    record.ID,
-		TenantID: record.TenantID,
-		UserID:   record.UserID,
-	}
-	if err := service.store.CommitPAT(ctx, record.ID, record.Version, next, event); err != nil {
-		return PATRecord{}, err
-	}
-	return clonePATRecord(next), nil
+	return clonePATRecord(record), nil
 }

@@ -24,6 +24,11 @@ type canonicalTextFixture struct {
 		CanonicalHex string `json:"canonicalHex"`
 		Decode       string `json:"decode"`
 	} `json:"text"`
+	NonStarterLimit []struct {
+		Name         string  `json:"name"`
+		InputHex     string  `json:"inputHex"`
+		CanonicalHex *string `json:"canonicalHex"`
+	} `json:"nonStarterLimit"`
 	Maps []struct {
 		Name    string   `json:"name"`
 		KeysHex []string `json:"keysHex"`
@@ -41,7 +46,8 @@ func loadCanonicalTextFixture(t *testing.T) canonicalTextFixture {
 	if err := json.Unmarshal(encoded, &fixture); err != nil {
 		t.Fatalf("Unmarshal(canonical text fixture) error = %v", err)
 	}
-	if fixture.UnicodeVersion != "15.0.0" || len(fixture.Text) == 0 || len(fixture.Maps) == 0 {
+	if fixture.UnicodeVersion != "15.0.0" || len(fixture.Text) == 0 || len(fixture.NonStarterLimit) == 0 ||
+		len(fixture.Maps) == 0 {
 		t.Fatalf("canonical text fixture is incomplete: %+v", fixture)
 	}
 	return fixture
@@ -104,6 +110,46 @@ func TestCanonicalTextGoldenVectorsEncodeAndDecode(t *testing.T) {
 		}
 		if err != nil || hex.EncodeToString(encoded) != *vector.CBORHex {
 			t.Errorf("%s: Encode() = %x, %v; want %s", vector.Name, encoded, err, *vector.CBORHex)
+		}
+	}
+}
+
+// TestCanonicalTextNonStarterLimitGoldenVectors checks the runs of
+// non-starters that TypeScript must reject exactly as Go does.
+func TestCanonicalTextNonStarterLimitGoldenVectors(t *testing.T) {
+	t.Parallel()
+
+	fixture := loadCanonicalTextFixture(t)
+	for _, vector := range fixture.NonStarterLimit {
+		input := mustDecodeHex(t, vector.InputHex)
+		encodedInput := append(textHead(len(input)), input...)
+		encoded, encodeErr := Encode(string(input), DefaultOptions())
+		decoded, decodeErr := Decode(encodedInput, DefaultOptions())
+		if vector.CanonicalHex == nil {
+			if !errors.Is(encodeErr, ErrInvalidValue) {
+				t.Errorf("%s: Encode() = %x, %v; want ErrInvalidValue", vector.Name, encoded, encodeErr)
+			}
+			if !errors.Is(decodeErr, ErrInvalidEncoding) {
+				t.Errorf("%s: Decode() error = %v, want ErrInvalidEncoding", vector.Name, decodeErr)
+			}
+			if IsCanonicalText(string(input)) {
+				t.Errorf("%s: IsCanonicalText() = true, want false", vector.Name)
+			}
+			continue
+		}
+		canonicalText := mustDecodeHex(t, *vector.CanonicalHex)
+		if want := append(textHead(len(canonicalText)), canonicalText...); encodeErr != nil || !bytes.Equal(encoded, want) {
+			t.Errorf("%s: Encode() = %x, %v; want %x", vector.Name, encoded, encodeErr, want)
+		}
+		unchanged := bytes.Equal(canonicalText, input)
+		if unchanged && (decodeErr != nil || decoded != string(input)) {
+			t.Errorf("%s: Decode() = %q, %v; want the input accepted", vector.Name, decoded, decodeErr)
+		}
+		if !unchanged && !errors.Is(decodeErr, ErrInvalidEncoding) {
+			t.Errorf("%s: Decode() error = %v, want ErrInvalidEncoding", vector.Name, decodeErr)
+		}
+		if IsCanonicalText(string(input)) != unchanged {
+			t.Errorf("%s: IsCanonicalText() = %v, want %v", vector.Name, !unchanged, unchanged)
 		}
 	}
 }

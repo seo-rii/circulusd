@@ -7,6 +7,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
+// The Audit cell's own key rule. It is compiled with esbuild, like the bundle
+// below, because importing the TypeScript source directly needs Node's type
+// stripping, which is experimental on the pinned Node and warns on stderr.
+const { isCanonicalPrimeOrderEd25519PublicKey } = await (async () => {
+  const compiled = await build({
+    entryPoints: [fileURLToPath(new URL("../workers/state-app/src/control/ed25519-key.ts", import.meta.url))],
+    bundle: true, format: "esm", platform: "neutral", target: "es2022", write: false, logLevel: "silent" });
+  if (compiled.outputFiles.length !== 1) throw new Error("ed25519-key.ts did not compile to one module");
+  return import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].contents).toString("base64")}`);
+})();
+
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const celldCommit = "89e4ffc53a14ecb496d2ca5014ff9d19b0061ad9";
 const wrapperVersion = "circulusd.native-state-app-preparation-wrapper/v1";
@@ -65,9 +76,26 @@ function credential(value, ids, materials, storage = false) {
   ids.add(value.keyId); materials.add(value.rootKeyHex);
   return { keyId: value.keyId, rootKeyHex: value.rootKeyHex };
 }
+// The Audit cell's pinned checkpoint signer keys, checked as the cell checks
+// them. Public keys, so they go into wrangler.json vars, not the bundle.
+function auditCheckpointKeys(value) {
+  exactObject(value, ["keys"]);
+  if (!Array.isArray(value.keys) || value.keys.length < 1 || value.keys.length > 8) invalid();
+  const ids = new Set(), keys = new Set();
+  return { keys: value.keys.map((key) => {
+    exactObject(key, ["keyId", "publicKeyHex"]);
+    if (typeof key.keyId !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(key.keyId) ||
+        typeof key.publicKeyHex !== "string" || !/^[0-9a-f]{64}$/.test(key.publicKeyHex) ||
+        ids.has(key.keyId) || keys.has(key.publicKeyHex) ||
+        !isCanonicalPrimeOrderEd25519PublicKey(Buffer.from(key.publicKeyHex, "hex"))) invalid();
+    ids.add(key.keyId); keys.add(key.publicKeyHex);
+    return { keyId: key.keyId, publicKeyHex: key.publicKeyHex };
+  }) };
+}
 function validateConfiguration(value, configurationDigest) {
+  const hasAuditCheckpointKeys = value !== null && typeof value === "object" && Object.hasOwn(value, "auditCheckpointKeys");
   exactObject(value, ["schemaVersion", "compatibilityDate", "compatibilityFlags", "ingressCredentials",
-    "admissionPolicy", "brokerPolicy", "nativeStorage"]);
+    "admissionPolicy", "brokerPolicy", "nativeStorage", ...(hasAuditCheckpointKeys ? ["auditCheckpointKeys"] : [])]);
   if (value.schemaVersion !== 1) invalid();
   if (typeof value.compatibilityDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value.compatibilityDate)) invalid();
   const date = new Date(`${value.compatibilityDate}T00:00:00.000Z`);
@@ -93,8 +121,15 @@ function validateConfiguration(value, configurationDigest) {
       ingressEnvironment[`${prefix}_KEY`] = retained.rootKeyHex;
     }
   }
-  exactObject(value.admissionPolicy, ["turnLeaseTTLms"]);
+  // maxTurnWallClockMs is optional (the state app defaults it to two hours) and
+  // must exceed the lease TTL, as in workers/state-app/src/host/admission.ts.
+  exactObject(value.admissionPolicy, Object.hasOwn(value.admissionPolicy ?? {}, "maxTurnWallClockMs")
+    ? ["turnLeaseTTLms", "maxTurnWallClockMs"] : ["turnLeaseTTLms"]);
   integer(value.admissionPolicy.turnLeaseTTLms, 300000);
+  if (Object.hasOwn(value.admissionPolicy, "maxTurnWallClockMs")) {
+    integer(value.admissionPolicy.maxTurnWallClockMs, 86400000);
+    if (value.admissionPolicy.maxTurnWallClockMs <= value.admissionPolicy.turnLeaseTTLms) invalid();
+  }
   exactObject(value.brokerPolicy, ["engineStepLimits", "preparationTTLms"]);
   exactObject(value.brokerPolicy.engineStepLimits, ["maximumEvents", "maximumEphemeralBytes", "maximumWallClockMs"]);
   if (value.brokerPolicy.engineStepLimits.maximumEvents !== 1) invalid();
@@ -109,6 +144,7 @@ function validateConfiguration(value, configurationDigest) {
   return { configurationDigest, compatibilityDate: value.compatibilityDate,
     compatibilityFlags: [...value.compatibilityFlags], ingressEnvironment,
     admissionPolicy: structuredClone(value.admissionPolicy), brokerPolicy: structuredClone(value.brokerPolicy),
+    auditCheckpointKeys: hasAuditCheckpointKeys ? auditCheckpointKeys(value.auditCheckpointKeys) : null,
     nativeStorage: { keyId: storageCredential.keyId, rootKey: Array.from(Buffer.from(storageCredential.rootKeyHex, "hex")),
       bounds: structuredClone(value.nativeStorage.bounds), timeoutMs: value.nativeStorage.timeoutMs } };
 }
@@ -190,7 +226,9 @@ async function prepare(input) {
   const wrangler = { name: "circulusd-native-state-app", main: "native-state-app.mjs",
     compatibility_date: config.compatibilityDate, compatibility_flags: config.compatibilityFlags,
     vars: { CIRCULUSD_STATE_ADMISSION_POLICY: JSON.stringify(config.admissionPolicy),
-      CIRCULUSD_STATE_BROKER_POLICY: JSON.stringify(config.brokerPolicy) },
+      CIRCULUSD_STATE_BROKER_POLICY: JSON.stringify(config.brokerPolicy),
+      ...(config.auditCheckpointKeys === null ? {}
+        : { CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS: JSON.stringify(config.auditCheckpointKeys) }) },
     durable_objects: { bindings },
     migrations: [{ tag: "v1-native-state-app-qualification", new_sqlite_classes: bindings.map((binding) => binding.class_name) }] };
   const manifest = { schemaVersion: 1, wrapperVersion, celldCommit, configurationDigest: config.configurationDigest,

@@ -11,7 +11,11 @@ import (
 	"github.com/hancomac/circulusd/internal/identity"
 )
 
-const nativeRepositoryProtocol = "circulus.mcp-repository.v2"
+const nativeRepositoryProtocol = "circulus.mcp-repository.v3"
+
+// Exact v2 input remains readable. It predates fence write times; compaction
+// records the first observation time, which never shortens a fence's life.
+const nativeRepositoryProtocolV2 = "circulus.mcp-repository.v2"
 
 var errNativeState = errors.New("mcp gateway: invalid native repository state")
 
@@ -51,6 +55,33 @@ type nativeRepositoryWire struct {
 	ToolPermits                      map[string]ToolAuthorizationPermit
 	DeliveredAudits                  map[uint64]AuditEvent
 	WireInvocations                  map[string]nativeWireInvocation
+	ScopeWrittenAt                   map[nativeScopeKey]int64
+}
+
+type nativeRepositoryWireV2 struct {
+	Protocol                         string
+	ObjectID                         string
+	Effects                          map[string]Effect
+	Scopes                           map[nativeScopeKey]ValidatedAuthority
+	Active                           map[nativeScopeKey]string
+	Claims                           map[string]DispatchPermit
+	ProviderStarts                   map[string]providerStartRecord
+	CancellationClaims               map[string]CancellationPermit
+	ServerRequests                   map[nativeRequestKey]ServerRequestRecord
+	ServerRequestCounts              map[string]uint32
+	ServerRequestLimits              map[string]uint32
+	ActiveServerRequests             map[string]nativeRequestKey
+	ServerRequestReconciliations     map[string]nativeRequestKey
+	ServerRequestCancellationPermits map[nativeRequestKey]ServerRequestPermit
+	ParentCancellationRequired       map[string]nativeRequestKey
+	PendingAudits                    map[uint64]AuditEnvelope
+	AuditSequence                    uint64
+	Nonce                            uint64
+	PolicyDigest                     Digest
+	AuthorityGrants                  map[string]NativeAuthorityGrant
+	ToolPermits                      map[string]ToolAuthorizationPermit
+	DeliveredAudits                  map[uint64]AuditEvent
+	WireInvocations                  map[string]nativeWireInvocation
 }
 
 type nativeRepositoryState struct {
@@ -60,11 +91,14 @@ type nativeRepositoryState struct {
 	ToolPermits     map[string]ToolAuthorizationPermit
 	DeliveredAudits map[uint64]AuditEvent
 	WireInvocations map[string]nativeWireInvocation
+	// ScopeWrittenAt is the native time of each turn fence's latest write.
+	ScopeWrittenAt map[scopeKey]int64
 }
 
 func newNativeState(repository *MemoryRepository) *nativeRepositoryState {
 	return &nativeRepositoryState{Repository: repository, AuthorityGrants: make(map[string]NativeAuthorityGrant),
-		ToolPermits: make(map[string]ToolAuthorizationPermit), DeliveredAudits: make(map[uint64]AuditEvent), WireInvocations: make(map[string]nativeWireInvocation)}
+		ToolPermits: make(map[string]ToolAuthorizationPermit), DeliveredAudits: make(map[uint64]AuditEvent), WireInvocations: make(map[string]nativeWireInvocation),
+		ScopeWrittenAt: make(map[scopeKey]int64)}
 }
 
 func nativeScope(key scopeKey) nativeScopeKey {
@@ -218,6 +252,11 @@ func validateNativeWire(w nativeRepositoryWire, objectID string, maximumRecords 
 			return errNativeState
 		}
 	}
+	for key, written := range w.ScopeWrittenAt {
+		if _, found := w.Scopes[key]; !found || written <= 0 {
+			return errNativeState
+		}
+	}
 	return nil
 }
 
@@ -229,6 +268,10 @@ func encodeNativeState(state *nativeRepositoryState, objectID string, maximumRec
 	w := nativeWire(state.Repository, objectID)
 	w.PolicyDigest, w.AuthorityGrants, w.ToolPermits, w.DeliveredAudits = state.PolicyDigest, state.AuthorityGrants, state.ToolPermits, state.DeliveredAudits
 	w.WireInvocations = state.WireInvocations
+	w.ScopeWrittenAt = make(map[nativeScopeKey]int64, len(state.ScopeWrittenAt))
+	for key, written := range state.ScopeWrittenAt {
+		w.ScopeWrittenAt[nativeScope(key)] = written
+	}
 	if err := validateNativeWire(w, objectID, maximumRecords); err != nil {
 		return nil, err
 	}
@@ -256,15 +299,48 @@ func decodeNativeState(encoded []byte, objectID string, maximumRecords, maximumB
 		return nil, errNativeState
 	}
 	var w nativeRepositoryWire
+	members, _ := value.(canonical.Map)
+	if protocol, _ := members["Protocol"].(canonical.Bytes); bytes.Equal(protocol, []byte(nativeRepositoryProtocolV2)) {
+		var legacy nativeRepositoryWireV2
+		if nativeDecodeValue(value, reflect.ValueOf(&legacy).Elem()) != nil {
+			return nil, errNativeState
+		}
+		rebuiltValue, err := nativeEncodeValue(reflect.ValueOf(legacy))
+		if err != nil {
+			return nil, errNativeState
+		}
+		rebuilt, err := canonical.Encode(rebuiltValue, nativeStateOptions(maximumBytes))
+		if err != nil || !bytes.Equal(encoded, rebuilt) {
+			return nil, errNativeState
+		}
+		from, to := reflect.ValueOf(legacy), reflect.ValueOf(&w).Elem()
+		for i := 0; i < from.NumField(); i++ {
+			to.FieldByName(from.Type().Field(i).Name).Set(from.Field(i))
+		}
+		w.Protocol, w.ScopeWrittenAt = nativeRepositoryProtocol, make(map[nativeScopeKey]int64)
+		if validateNativeWire(w, objectID, maximumRecords) != nil {
+			return nil, errNativeState
+		}
+		return nativeStateFromWire(w), nil
+	}
 	if nativeDecodeValue(value, reflect.ValueOf(&w).Elem()) != nil || validateNativeWire(w, objectID, maximumRecords) != nil {
 		return nil, errNativeState
 	}
-	state := &nativeRepositoryState{Repository: localRepository(w), PolicyDigest: w.PolicyDigest, AuthorityGrants: w.AuthorityGrants, ToolPermits: w.ToolPermits, DeliveredAudits: w.DeliveredAudits, WireInvocations: w.WireInvocations}
+	state := nativeStateFromWire(w)
 	canonicalBytes, err := encodeNativeState(state, objectID, maximumRecords, maximumBytes)
 	if err != nil || !bytes.Equal(encoded, canonicalBytes) {
 		return nil, errNativeState
 	}
 	return state, nil
+}
+
+func nativeStateFromWire(w nativeRepositoryWire) *nativeRepositoryState {
+	state := &nativeRepositoryState{Repository: localRepository(w), PolicyDigest: w.PolicyDigest, AuthorityGrants: w.AuthorityGrants, ToolPermits: w.ToolPermits,
+		DeliveredAudits: w.DeliveredAudits, WireInvocations: w.WireInvocations, ScopeWrittenAt: make(map[scopeKey]int64, len(w.ScopeWrittenAt))}
+	for key, written := range w.ScopeWrittenAt {
+		state.ScopeWrittenAt[localScope(key)] = written
+	}
+	return state
 }
 
 var nativeIdentityType = reflect.TypeOf(identity.ID{})

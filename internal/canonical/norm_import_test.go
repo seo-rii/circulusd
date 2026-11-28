@@ -16,10 +16,8 @@ import (
 var normImportAllowedPackages = []string{
 	// This package implements the pinned Unicode 15.0.0 NFC.
 	"internal/canonical",
-	// Owned by separate in-flight changes; they move to IsCanonicalText and
-	// NormalizeNFC there and then leave this list.
-	"internal/authstate",
-	"internal/modelgateway",
+	// generate-unicode15-stream-safe-table.go measures x/text NFC itself.
+	"scripts",
 }
 
 // TestOnlyCanonicalImportsXTextNorm keeps production code on the pinned NFC

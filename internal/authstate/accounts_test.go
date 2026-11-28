@@ -3,7 +3,6 @@ package authstate
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"os"
 	"strings"
@@ -39,7 +38,7 @@ func newAccountFixture(t *testing.T, bound int, disabled bool) *accountFixture {
 		t.Fatal(err)
 	}
 	f.account = auth.Account{TenantID: typedID(t, identity.Tenant), UserID: typedID(t, identity.Subject), Username: "alice", PasswordHash: hash, Disabled: disabled, Version: 1}
-	store, err := NewAccountStore(AccountConfig{Config: Config{Source: proof.Verify[Source](t, p, source, []dependency.AtomicGroup{AtomicAccountAudit}), TenantID: f.account.TenantID, Now: f.clock, MaximumAuditEntries: bound},
+	store, err := NewAccountStore(AccountConfig{Config: Config{Source: proof.Verify[Source](t, p, source, []dependency.AtomicGroup{AtomicAccountAudit}), TenantID: f.account.TenantID, Now: f.clock, AuditSegmentEntries: bound},
 		LoginPolicy: auth.LoginPolicy{MaximumFailures: 2, LockoutDuration: time.Minute}, PasswordParameters: parameters})
 	if err != nil {
 		t.Fatal(err)
@@ -140,11 +139,11 @@ func TestActualLocalAuthenticatorPersistsLockoutAndMonotonicAuditAfterReopen(t *
 		t.Fatal("lockout audit chain missing", err)
 	}
 	frame, err := source.read(reopened.objectID)
-	if err != nil || page.StateDigest != sha256.Sum256(frame.State) || page.TenantID != f.account.TenantID || page.ObjectID != reopened.objectID {
+	if err != nil || page.TenantID != f.account.TenantID || page.ObjectID != reopened.objectID {
 		t.Fatal("account audit snapshot relabeled", err)
 	}
 	snapshot, err := reopened.ReadAuditSnapshot(context.Background())
-	if err != nil || snapshot.StateDigest != page.StateDigest || snapshot.HeadSequence != 5 || snapshot.HeadDigest != page.HeadDigest {
+	if err != nil || snapshot.HeadSequence != 5 || snapshot.HeadDigest != page.HeadDigest || snapshot.HeadDigest != page.Entries[4].Digest {
 		t.Fatal(err)
 	}
 	for _, entry := range page.Entries {
@@ -158,13 +157,9 @@ func TestActualLocalAuthenticatorPersistsLockoutAndMonotonicAuditAfterReopen(t *
 }
 
 func TestLoginCASAuditAndCapacityCannotPublishUnauditedSuccess(t *testing.T) {
-	for _, mode := range []string{"write", "capacity", "barrier", "wrong-token", "disabled", "unknown"} {
+	for _, mode := range []string{"write", "barrier", "wrong-token", "disabled", "unknown"} {
 		t.Run(mode, func(t *testing.T) {
-			bound := 0
-			if mode == "capacity" {
-				bound = 1
-			}
-			f := newAccountFixture(t, bound, mode == "disabled")
+			f := newAccountFixture(t, 0, mode == "disabled")
 			username := "alice"
 			switch mode {
 			case "write":
@@ -203,8 +198,10 @@ func TestLoginCASAuditAndCapacityCannotPublishUnauditedSuccess(t *testing.T) {
 					t.Fatal("disabled login not audited")
 				}
 			case "unknown":
-				if current.Version != 1 || len(page.Entries) != 2 || page.Entries[1].Event.UserID != "" || page.Entries[1].AccountVersion != 0 {
-					t.Fatal("unknown login was misattributed")
+				summary, err := f.store.ReadUnknownLogins(context.Background())
+				if current.Version != 1 || len(page.Entries) != 1 || err != nil || summary.Total != 1 || len(summary.Recent) != 1 ||
+					summary.Recent[0].Username != "missing" {
+					t.Fatal("unknown login was misattributed or entered the account chain", err)
 				}
 			default:
 				if current.Version != 1 || len(page.Entries) != 1 {
@@ -289,7 +286,7 @@ func TestAccountAuditTamperingAndCancellationFailClosed(t *testing.T) {
 			state := value.(canonical.Map)
 			switch mode {
 			case "chain":
-				state["headDigest"] = zeroDigest
+				state["chain"].(canonical.Map)["headDigest"] = zeroDigest
 			case "account":
 				state["accounts"].(canonical.Array)[0].(canonical.Map)["disabled"] = true
 			case "event":

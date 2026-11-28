@@ -1,4 +1,6 @@
-import { encodeCanonicalCbor, normalizeProtocolValue, parseDigest, parseEngineStepResult } from "@circulusd/protocol-types";
+import {
+  encodeCanonicalCbor, isCanonicalText, normalizeProtocolValue, parseDigest, parseEngineStepResult,
+} from "@circulusd/protocol-types";
 import { sessionError } from "./errors.ts";
 import type { SessionBrokerAuthority, SessionBrokerCommand, SessionBrokerPolicy, SessionBrokerRequest, SessionBrokerSnapshot } from "./broker-types.ts";
 import type { SessionAggregateState } from "./types.ts";
@@ -25,7 +27,7 @@ export function brokerInteger(value: unknown, field: string, minimum = 0): asser
 }
 export function brokerIdentifier(value: unknown, field: string): asserts value is string {
   if (typeof value !== "string" || value.length === 0 || !value.isWellFormed() ||
-    value !== value.normalize("NFC") || encoder.encode(value).byteLength > 256 || /\p{Cc}/u.test(value)) {
+    !isCanonicalText(value) || encoder.encode(value).byteLength > 256 || /\p{Cc}/u.test(value)) {
     sessionError("INVALID_ARGUMENT", `${field} must be a canonical bounded identifier`);
   }
 }
@@ -112,7 +114,14 @@ const operationFields: Readonly<Record<string, readonly string[]>> = {
   block: [...effectBase, "reason"],
   "prepare-retry": [...effectBase, "nowUnixMs", "deadlineUnixMs", "userConfirmed"],
   "settle-recovery": [...effectBase, "kind", "error"],
+  "renew-lease": ["turnId", "fence", "operationKey", "nowUnixMs"],
+  "request-abort": ["turnId", "operationKey", "abortReason"],
+  "finalize-abort": ["turnId", "operationKey"],
 };
+
+export function isSessionBrokerTurnControl(operation: string): operation is "renew-lease" | "request-abort" | "finalize-abort" {
+  return operation === "renew-lease" || operation === "request-abort" || operation === "finalize-abort";
+}
 
 export function parseSessionBrokerRequest(value: unknown): SessionBrokerRequest {
   const request = brokerExact(value, ["operation", "body"], "broker request");
@@ -126,7 +135,11 @@ export function parseSessionBrokerRequest(value: unknown): SessionBrokerRequest 
   if (!encoded.byteLength) sessionError("INVALID_ARGUMENT", "empty broker request");
   if ("snapshot" in body) snapshot(body.snapshot);
   if ("key" in body) effectKey(body.key);
-  for (const key of ["operationKey", "externalCommitId"]) if (key in body) brokerIdentifier(body[key], key);
+  if (isSessionBrokerTurnControl(request.operation)) {
+    brokerIdentifier(body.turnId, "turnId");
+    if ("fence" in body) brokerFence(body.fence);
+  }
+  for (const key of ["operationKey", "externalCommitId", "abortReason"]) if (key in body) brokerIdentifier(body[key], key);
   for (const key of ["providerRequestId", "resultRef"]) if (key in body && body[key] !== null) brokerIdentifier(body[key], key);
   for (const key of ["operationDigest", "requestDigest", "providerRouteDigest", "commandDigest"]) if (key in body) parseDigest(body[key]);
   for (const key of ["nowUnixMs", "deadlineUnixMs", "dispatchAttempt"]) if (key in body) brokerInteger(body[key], key, key === "nowUnixMs" ? 0 : 1);

@@ -134,6 +134,12 @@ func verifyPATSnapshot(plaintext string, record PATRecord, requiredScope string,
 	return nil
 }
 
+// ApplyPATRevocation returns record revoked at revokedAt, clamped to its
+// LastUsedAt high-water mark. A revoked record is returned unchanged.
+func ApplyPATRevocation(record PATRecord, revokedAt time.Time) (PATRecord, error) {
+	return applyPATRevocation(record, revokedAt)
+}
+
 func applyPATRevocation(record PATRecord, revokedAt time.Time) (PATRecord, error) {
 	if err := validatePATRecord(record); err != nil {
 		return PATRecord{}, err

@@ -3,7 +3,12 @@ import {
   type Digest, type NormalizedValue,
 } from "@circulusd/protocol-types";
 import { sessionError } from "../session/errors.ts";
-import type { SessionAggregateState, TurnAdmissionReceipt } from "../session/types.ts";
+import {
+  SESSION_DEFAULT_MAX_TURN_WALL_CLOCK_MS, type SessionAggregateState, type SessionTurnLeasePolicy, type TurnAdmissionReceipt,
+} from "../session/types.ts";
+
+// An operator may lengthen maxTurnWallClock, but not past one day.
+const SESSION_MAX_TURN_WALL_CLOCK_LIMIT_MS = 24 * 60 * 60_000;
 
 export interface SessionAdmissionPlanningRequest {
   tenantId: string;
@@ -63,13 +68,21 @@ export function parseSessionAdmissionPlanningRequest(value: unknown): SessionAdm
   };
 }
 
-export function sessionAdmissionHostPolicy(value: unknown): number | null {
+// Trusted host turn lease policy. turnLeaseTTLms bounds one lease grant or
+// renewal; maxTurnWallClockMs (SPEC §45 security.maxTurnWallClock, default 2h)
+// bounds every renewal of one turn from its activation and must exceed the TTL.
+export function sessionAdmissionHostPolicy(value: unknown): SessionTurnLeasePolicy | null {
   if (value === undefined) return null;
   try {
-    const record = exact(typeof value === "string" ? JSON.parse(value) : value, ["turnLeaseTTLms"]);
+    const parsed = typeof value === "string" ? JSON.parse(value) : value;
+    const record = exact(parsed, parsed !== null && typeof parsed === "object" && Object.hasOwn(parsed, "maxTurnWallClockMs")
+      ? ["turnLeaseTTLms", "maxTurnWallClockMs"] : ["turnLeaseTTLms"]);
     const ttl = record.turnLeaseTTLms;
+    const wallClock = record.maxTurnWallClockMs ?? SESSION_DEFAULT_MAX_TURN_WALL_CLOCK_MS;
     if (typeof ttl !== "number" || !Number.isSafeInteger(ttl) || ttl < 1 || ttl > 300_000) throw new Error("invalid TTL");
-    return ttl;
+    if (typeof wallClock !== "number" || !Number.isSafeInteger(wallClock) || wallClock <= ttl ||
+      wallClock > SESSION_MAX_TURN_WALL_CLOCK_LIMIT_MS) throw new Error("invalid wall clock");
+    return Object.freeze({ turnLeaseTTLms: ttl, maxTurnWallClockMs: wallClock });
   } catch { sessionError("FAILED_PRECONDITION", "trusted Session admission policy is invalid"); }
 }
 

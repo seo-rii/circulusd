@@ -1,13 +1,16 @@
 // Package auditcheckpoint publishes historical integrity checkpoints for the
-// qualified credential-audit stream. Checkpoints do not authorize credential
-// use or certify that their head remains current after publication.
+// qualified credential-audit stream. A checkpoint attests that the audit
+// chain prefix through HeadSequence ends in HeadDigest; it stays valid while
+// the head advances. Checkpoints do not authorize credential use or certify
+// that their head remains current after publication. A published checkpoint
+// is also the only authority that lets Truncate advance the chain's retention
+// floor.
 package auditcheckpoint
 
 import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"reflect"
@@ -69,7 +72,6 @@ type Claims struct {
 	SourceBuildDigest, SourceApplicationDigest               string
 	HeadSequence                                             uint64
 	HeadDigest                                               string
-	StateDigest                                              [32]byte
 	SignerKeyID, SignerInstanceID, SignerTransactionDomainID string
 	SignerBuildDigest, SignerApplicationDigest               string
 }
@@ -142,10 +144,12 @@ func New(config Config) (*Publisher, error) {
 			SignerBuildDigest:         signerDescriptor.BuildDigest, SignerApplicationDigest: signerDescriptor.ApplicationDigest}}, nil
 }
 
-// Publish signs the actual retained audit snapshot, compares its full raw state
-// SHA and head again inside the same audit object's transaction, then publishes
-// an immutable receipt. Any concurrent state change fails with ErrStaleSnapshot;
-// signing is outside the transaction and performs no credential state mutation.
+// Publish signs the current audit head, checks again inside the same audit
+// object's transaction that (HeadSequence, HeadDigest) is still a position of
+// the retained chain, then publishes an immutable receipt. Concurrent appends
+// do not invalidate the prefix, so traffic cannot starve publication; a
+// rewritten or truncated position fails with ErrStaleSnapshot. Signing is
+// outside the transaction and performs no credential state mutation.
 // Existing checkpoint replay returns its exact original signature without a
 // new signing call. The receipt's exact durability barrier must confirm before
 // a checkpoint is exposed. Scheduling and external audit conformance remain
@@ -214,21 +218,23 @@ func (publisher *Publisher) ready(ctx context.Context) error {
 
 func (publisher *Publisher) claims(page authstate.AuditSnapshot) (Claims, error) {
 	if page.TenantID != publisher.template.TenantID || page.ObjectID != publisher.template.ObjectID ||
-		page.StateDigest == ([32]byte{}) || page.HeadSequence > maximumAuditSequence || !validDigest(page.HeadDigest) ||
+		page.HeadSequence > maximumAuditSequence || !validDigest(page.HeadDigest) ||
 		(page.HeadSequence == 0) != (page.HeadDigest == zeroHeadDigest) {
 		return Claims{}, ErrInvalidCheckpoint
 	}
 	claims := publisher.template
-	claims.HeadSequence, claims.HeadDigest, claims.StateDigest = page.HeadSequence, page.HeadDigest, page.StateDigest
+	claims.HeadSequence, claims.HeadDigest = page.HeadSequence, page.HeadDigest
 	return claims, nil
 }
+
+func receiptID(sequence uint64) string { return fmt.Sprintf("audit-checkpoint.v2/%d", sequence) }
 
 func (publisher *Publisher) transact(ctx context.Context, claims Claims, publish *Checkpoint) (Checkpoint, bool, error) {
 	var result Checkpoint
 	var found bool
 	started := 0
 	var complete bool
-	id := fmt.Sprintf("audit-checkpoint.v1/%d", claims.HeadSequence)
+	id := receiptID(claims.HeadSequence)
 	token, err := publisher.storage.Transaction(ctx, claims.ObjectID, func(tx celld.Transaction) error {
 		started++
 		result, found, complete = Checkpoint{}, false, false
@@ -238,15 +244,8 @@ func (publisher *Publisher) transact(ctx context.Context, claims Claims, publish
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		state, err := tx.ReadState()
-		if err != nil {
+		if err := verifyAnchor(tx, claims); err != nil {
 			return err
-		}
-		if len(state) > maximumAuditStateBytes {
-			return ErrInvalidCheckpoint
-		}
-		if sha256.Sum256(state) != claims.StateDigest || !matchesHead(state, claims) {
-			return ErrStaleSnapshot
 		}
 		receipt, exists, err := tx.LookupReceipt(id)
 		if err != nil {
@@ -303,13 +302,105 @@ func (publisher *Publisher) transact(ctx context.Context, claims Claims, publish
 	return result, found, nil
 }
 
+// verifyAnchor checks inside tx that the claimed head is a retained position
+// of the audit chain.
+func verifyAnchor(tx celld.Transaction, claims Claims) error {
+	err := authstate.VerifyAuditAnchor(tx, claims.ObjectID, claims.TenantID, authstate.AuditAnchor{Sequence: claims.HeadSequence, Digest: claims.HeadDigest})
+	if errors.Is(err, authstate.ErrAuditAnchorMismatch) || errors.Is(err, authstate.ErrAuditTruncated) {
+		return ErrStaleSnapshot
+	}
+	return err
+}
+
+// Truncate advances the audit chain's retention floor to a checkpoint. Its
+// preconditions are, in order: the checkpoint verifies under the pinned
+// public key; every identity claim (audit group, tenant, object, source and
+// signer identity) equals this publisher's; the identical checkpoint is
+// durably published as this object's immutable receipt; and its head is still
+// a retained position of the chain. Rows at or below the returned floor are
+// then no longer served or needed for verification. The floor never moves
+// backwards or into the open (unsealed) tail, so it may stop below the
+// checkpoint's head. No credential record changes.
+func (publisher *Publisher) Truncate(ctx context.Context, checkpoint Checkpoint) (authstate.AuditAnchor, error) {
+	if err := publisher.ready(ctx); err != nil {
+		return authstate.AuditAnchor{}, err
+	}
+	if err := Verify(checkpoint, publisher.publicKey); err != nil {
+		return authstate.AuditAnchor{}, err
+	}
+	bound := checkpoint.Claims
+	bound.HeadSequence, bound.HeadDigest = publisher.template.HeadSequence, publisher.template.HeadDigest
+	if bound != publisher.template {
+		return authstate.AuditAnchor{}, ErrInvalidCheckpoint
+	}
+	claims := checkpoint.Claims
+	var floor authstate.AuditAnchor
+	started, complete := 0, false
+	token, err := publisher.storage.Transaction(ctx, claims.ObjectID, func(tx celld.Transaction) error {
+		started++
+		floor, complete = authstate.AuditAnchor{}, false
+		if isNil(tx) {
+			return celld.ErrStorageContract
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		receipt, exists, err := tx.LookupReceipt(receiptID(claims.HeadSequence))
+		if err != nil {
+			return err
+		}
+		if !exists || len(receipt.Response) > MaximumCheckpointBytes || len(receipt.CapabilityClaims) != 0 {
+			return ErrInvalidCheckpoint
+		}
+		published, err := Decode(receipt.Response, publisher.publicKey)
+		if err != nil {
+			return err
+		}
+		if published.Claims != claims || published.SigningDigest != checkpoint.SigningDigest || !bytes.Equal(published.Signature, checkpoint.Signature) ||
+			receipt.CommandDigest != celld.Digest(published.SigningDigest) {
+			return ErrCheckpointConflict
+		}
+		if err := verifyAnchor(tx, claims); err != nil {
+			return err
+		}
+		floor, err = authstate.AdvanceAuditRetention(tx, claims.ObjectID, claims.TenantID, authstate.AuditAnchor{Sequence: claims.HeadSequence, Digest: claims.HeadDigest})
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		complete = true
+		return nil
+	})
+	if err != nil {
+		return authstate.AuditAnchor{}, safeError(ctx, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return authstate.AuditAnchor{}, err
+	}
+	if started == 0 || !complete || token.ObjectID != claims.ObjectID || token.Revision == 0 {
+		return authstate.AuditAnchor{}, celld.ErrStorageContract
+	}
+	if err := publisher.storage.DurabilityBarrier(ctx, token); err != nil {
+		if contextErr := ctx.Err(); contextErr != nil {
+			return authstate.AuditAnchor{}, contextErr
+		}
+		return authstate.AuditAnchor{}, celld.ErrDurabilityBarrier
+	}
+	if err := ctx.Err(); err != nil {
+		return authstate.AuditAnchor{}, err
+	}
+	return floor, nil
+}
+
 func safeError(ctx context.Context, err error) error {
 	if contextErr := ctx.Err(); contextErr != nil {
 		return contextErr
 	}
 	for _, safe := range []error{context.Canceled, context.DeadlineExceeded, ErrInvalidCheckpoint, ErrStaleSnapshot,
 		ErrCheckpointConflict, celld.ErrStorageContract, celld.ErrDurabilityBarrier, dependency.ErrUnverifiedDependency,
-		authstate.ErrCorruptState, authstate.ErrInvalidRequest, authstate.ErrUnavailable} {
+		authstate.ErrCorruptState, authstate.ErrInvalidRequest, authstate.ErrUnavailable, authstate.ErrUnsupportedSchema} {
 		if errors.Is(err, safe) {
 			return safe
 		}

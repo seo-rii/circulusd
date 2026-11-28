@@ -21,7 +21,7 @@ import {
   type SessionBrokerTurn, type SessionBrokerPolicy, type SessionBrokerEffectKey,
   type SessionBrokerMutation, type SessionBrokerDispatchPermit,
   type SessionBrokerSettlementReceipt, type SessionBrokerOperationLookup,
-  type SessionBrokerOperationReceipt,
+  type SessionBrokerOperationReceipt, type SessionBrokerAbortReceipt, type SessionBrokerLeaseRenewal,
 } from "./broker-types.ts";
 import type {
   ApplySessionCommandResult, SessionAggregateState, SessionApplyContext, SessionCommand,
@@ -33,10 +33,12 @@ type BlobMap = Map<Digest, Uint8Array>;
 export type SessionBrokerCoreApply = (command: CoreCommand, finalize:
   (state: SessionAggregateState, outcome: StoredSessionCommandOutcome, blobs: BlobMap) => Promise<void>) => Promise<ApplySessionCommandResult>;
 
-const receiptKinds: SessionBrokerReceiptKind[] = ["acquire", "commit", "retry", "claim", "dispatch", "confirmation", "settlement", "recovery_settlement", "block"];
+const receiptKinds: SessionBrokerReceiptKind[] = ["acquire", "commit", "retry", "claim", "dispatch", "confirmation", "settlement",
+  "recovery_settlement", "block", "renew", "abort", "finalize_abort"];
 const kindForOperation = {
   "acquire-step": "acquire", "commit-step": "commit", "prepare-retry": "retry", "claim-start": "claim",
   dispatch: "dispatch", confirm: "confirmation", settle: "settlement", block: "block", "settle-recovery": "recovery_settlement",
+  "renew-lease": "renew", "request-abort": "abort", "finalize-abort": "finalize_abort",
 } as const;
 
 function same(a: unknown, b: unknown): boolean {
@@ -398,6 +400,9 @@ export async function applySessionBrokerCommand(state: SessionAggregateState, co
     if (original.operationDigest !== operationDigest || original.requestDigest !== requestDigest) sessionError("IDEMPOTENCY_CONFLICT", "broker operation key was reused with another request");
     return { state, outcome: { kind: "broker_result", receipt: original, replayedClaim: identity.kind === "claim" }, commandDigest: requestDigest, replayed: true };
   }
+  if (request.operation === "renew-lease" || request.operation === "request-abort" || request.operation === "finalize-abort") {
+    return applyTurnControl(state, command, request, context, identity, operationDigest, requestDigest, now, applyCore);
+  }
   const reservation = state.broker?.preparation;
   const dispatchReservation = request.operation === "dispatch" && reservation?.retry === true ? reservation : null;
   await assertSnapshot(state, request.body.snapshot, dispatchReservation?.sourceEventSequence);
@@ -611,6 +616,61 @@ export async function applySessionBrokerCommand(state: SessionAggregateState, co
   const applied = await applyCore(core, async (candidate, _outcome, ingested) => {
     candidate.broker ??= emptyBroker();
     const value = await finalize(candidate, ingested);
+    finalReceipt = await appendReceipt(candidate, identity, operationDigest, requestDigest, value, ingested);
+  });
+  if (finalReceipt === undefined) sessionError("FAILED_PRECONDITION", "broker transition did not commit its original receipt");
+  return { ...applied, outcome: { kind: "broker_result", receipt: finalReceipt, replayedClaim: false } };
+}
+
+type TurnControl = Extract<SessionBrokerMutation, { operation: "renew-lease" | "request-abort" | "finalize-abort" }>;
+
+// Turn control is bound to the turn, not to an event-sequence snapshot. Any
+// holder of this Session's broker authority may abort; only the current lease
+// holder (exact fence) may renew. A renewal changes neither the fence nor the
+// event sequence, so outstanding grants and permits stay valid.
+async function applyTurnControl(state: SessionAggregateState, command: SessionBrokerCommand, request: TurnControl,
+  context: SessionApplyContext, identity: Awaited<ReturnType<typeof sessionBrokerOperationIdentity>>,
+  operationDigest: Digest, requestDigest: Digest, now: number, applyCore: SessionBrokerCoreApply): Promise<ApplySessionCommandResult> {
+  const turnId = request.body.turnId;
+  const isActive = state.activeTurn?.turnId === turnId;
+  if (request.operation === "renew-lease") {
+    const next = structuredClone(state);
+    const active = next.activeTurn;
+    if (active === null || !isActive) sessionError("NOT_FOUND", "broker turn is not active");
+    if (!same(request.body.fence, fence(state))) sessionError("STALE_GENERATION", "lease renewal fence is stale");
+    if (request.body.nowUnixMs > now) sessionError("FAILED_PRECONDITION", "lease renewal time is in the future");
+    if (now >= active.leaseExpiresAt) sessionError("FAILED_PRECONDITION", "turn lease has expired");
+    const policy = context.turnLeasePolicy;
+    if (policy === undefined) sessionError("FAILED_PRECONDITION", "trusted turn lease policy is unavailable");
+    if (active.wallClockDeadline === undefined) sessionError("FAILED_PRECONDITION", "turn has no wall-clock deadline to renew within");
+    if (active.leaseExpiresAt >= active.wallClockDeadline) sessionError("FAILED_PRECONDITION", "turn lease already reaches its wall-clock deadline");
+    // A renewal never shortens the current lease (for example after a TTL change).
+    const leaseExpiresAt = Math.max(active.leaseExpiresAt, Math.min(now + policy.turnLeaseTTLms, active.wallClockDeadline));
+    brokerInteger(leaseExpiresAt, "renewed lease expiry", 1);
+    active.leaseExpiresAt = leaseExpiresAt;
+    const blobs: BlobMap = new Map();
+    const result: SessionBrokerLeaseRenewal = { ...scope(next), fence: fence(next), leaseExpiresAt,
+      wallClockDeadline: active.wallClockDeadline, eventSequence: next.eventSequence, durable: true };
+    const receipt = await appendReceipt(next, identity, operationDigest, requestDigest, result, blobs);
+    return finish(state, next, command, requestDigest, receipt, blobs, context);
+  }
+  const base = { commandId: command.commandId, expectedEventSequence: state.eventSequence, turnId, transactionTime: now };
+  let core: CoreCommand;
+  if (request.operation === "request-abort") {
+    if (isActive) core = { ...base, kind: "request_abort", fence: fence(state), reason: request.body.abortReason };
+    else if (state.queuedTurns.some((turn) => turn.turnId === turnId)) core = { ...base, kind: "cancel_queued_turn", reason: request.body.abortReason };
+    else sessionError("NOT_FOUND", "broker turn is neither active nor queued");
+  } else {
+    if (!isActive) sessionError("NOT_FOUND", "broker turn is not active");
+    core = { ...base, kind: "finalize_abort", fence: fence(state) };
+  }
+  let finalReceipt: SessionBrokerStoredReceipt | undefined;
+  const applied = await applyCore(core, async (candidate, outcome, ingested) => {
+    candidate.broker ??= emptyBroker();
+    const status: SessionBrokerAbortReceipt["status"] = outcome.kind === "abort_requested" ? outcome.status
+      : outcome.kind === "queued_turn_cancelled" ? "queued" : "aborted";
+    const value: SessionBrokerAbortReceipt = { tenantId: candidate.tenantId, workspaceId: candidate.workspaceId, userId: candidate.userId,
+      sessionId: candidate.sessionId, turnId, status, eventSequence: candidate.eventSequence, durable: true };
     finalReceipt = await appendReceipt(candidate, identity, operationDigest, requestDigest, value, ingested);
   });
   if (finalReceipt === undefined) sessionError("FAILED_PRECONDITION", "broker transition did not commit its original receipt");

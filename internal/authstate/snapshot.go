@@ -1,30 +1,51 @@
 package authstate
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
-// AuditSnapshot binds a checkpoint to one exact native transaction's original
-// state bytes and audit head. It contains no credential record or event body.
+// AuditSnapshot names one durable audit head. A checkpoint over it attests the
+// chain prefix through HeadSequence, which stays valid while the head advances.
+// It contains no credential record or event body.
 type AuditSnapshot struct {
 	TenantID, ObjectID string
-	StateDigest        [32]byte
 	HeadSequence       uint64
 	HeadDigest         string
+	Retained           AuditAnchor
+}
+
+func (chain auditChain) snapshot(tenantID, objectID string) AuditSnapshot {
+	return AuditSnapshot{TenantID: tenantID, ObjectID: objectID, HeadSequence: chain.headSequence, HeadDigest: chain.headDigest,
+		Retained: AuditAnchor{Sequence: chain.retainedSequence, Digest: chain.retainedDigest}}
 }
 
 func (store *PATStore) ReadAuditSnapshot(ctx context.Context) (AuditSnapshot, error) {
-	page, err := store.ReadAudit(ctx, 0, 1)
+	if err := store.ready(ctx); err != nil {
+		return AuditSnapshot{}, err
+	}
+	var result AuditSnapshot
+	err := store.transact(ctx, false, func(state *durableState, _ time.Time) (bool, error) {
+		result = state.chain.snapshot(store.tenantID, store.objectID)
+		return false, nil
+	})
 	if err != nil {
 		return AuditSnapshot{}, err
 	}
-	return AuditSnapshot{TenantID: page.TenantID, ObjectID: page.ObjectID, StateDigest: page.StateDigest,
-		HeadSequence: page.HeadSequence, HeadDigest: page.HeadDigest}, nil
+	return result, nil
 }
 
 func (store *AccountStore) ReadAuditSnapshot(ctx context.Context) (AuditSnapshot, error) {
-	page, err := store.ReadAudit(ctx, 0, 1)
+	if err := store.ready(ctx); err != nil {
+		return AuditSnapshot{}, err
+	}
+	var result AuditSnapshot
+	err := store.transact(ctx, false, func(state *accountState, _ time.Time) (bool, error) {
+		result = state.chain.snapshot(store.tenantID, store.objectID)
+		return false, nil
+	})
 	if err != nil {
 		return AuditSnapshot{}, err
 	}
-	return AuditSnapshot{TenantID: page.TenantID, ObjectID: page.ObjectID, StateDigest: page.StateDigest,
-		HeadSequence: page.HeadSequence, HeadDigest: page.HeadDigest}, nil
+	return result, nil
 }

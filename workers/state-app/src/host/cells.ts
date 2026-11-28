@@ -16,6 +16,7 @@ import {
   type StoredSessionCommandOutcome,
   type SessionPublicEventReplay,
   type SessionApplyContext,
+  type SessionTurnLeasePolicy,
   type ApplySessionCommandResult,
 } from "../session/index.ts";
 import {
@@ -39,6 +40,7 @@ import {
   applyExtensionStateCommand,
   applyUserCommand,
   assertCurrentCapabilityGeneration,
+  auditCheckpointTrustPolicy,
   controlError,
   createCapabilityGenerationState,
   createExtensionState,
@@ -50,7 +52,8 @@ import {
   validateUserState,
   type AuditCommand,
   type AuditCommandOutcome,
-  type AuditEntry,
+  type AuditReadResult,
+  type AuditStatus,
   type CapabilityGenerationAggregateState,
   type CapabilityGenerationCommand,
   type CapabilityGenerationCommandOutcome,
@@ -206,6 +209,7 @@ type StateBindingName =
 interface StateHostEnvironment {
   readonly CIRCULUSD_STATE_ADMISSION_POLICY?: unknown;
   readonly CIRCULUSD_STATE_BROKER_POLICY?: unknown;
+  readonly CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS?: unknown;
   readonly SESSION_CELL: DurableObjectNamespacePort;
   readonly WORKSPACE_CELL: DurableObjectNamespacePort;
   readonly USER_CELL: DurableObjectNamespacePort;
@@ -355,7 +359,7 @@ interface AuditEntriesQuery extends AuthorizedControlQuery {
 export class SessionCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
   private readonly brokerPolicy: SessionBrokerPolicy | null;
-  private readonly admissionTTLms: number | null;
+  private readonly turnLeasePolicy: SessionTurnLeasePolicy | null;
   private readonly admissionClock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     SessionAggregateState,
@@ -373,12 +377,17 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
     clock: () => number = Date.now,
   ) {
     super(state, environment);
-    this.admissionTTLms = sessionAdmissionHostPolicy(environment.CIRCULUSD_STATE_ADMISSION_POLICY);
+    const turnLeasePolicy = sessionAdmissionHostPolicy(environment.CIRCULUSD_STATE_ADMISSION_POLICY);
+    this.turnLeasePolicy = turnLeasePolicy;
     this.admissionClock = clock;
     this.brokerPolicy = sessionBrokerHostPolicy(environment.CIRCULUSD_STATE_BROKER_POLICY);
     this.kernel = new TransactionalAggregateKernel(
       state,
-      sessionAdapter,
+      turnLeasePolicy === null ? sessionAdapter : {
+        ...sessionAdapter,
+        // Lease grants at activation and renewals use only this trusted policy.
+        apply: (current, command, context) => applySessionCommand(current, command, { ...context, turnLeasePolicy }),
+      },
       cellRoute(state, environment, "SESSION_CELL"),
       clock,
       sessionHistoryCompanion,
@@ -396,7 +405,7 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
 
   planSessionTurnAdmission(request: unknown): Promise<HostRpcResponse<unknown>> {
     return invokeHostRpc("session.execute", request, parseSessionAdmissionPlanningRequest, async (input) => {
-      const ttl = this.admissionTTLms;
+      const ttl = this.turnLeasePolicy?.turnLeaseTTLms ?? null;
       if (ttl === null) sessionError("FAILED_PRECONDITION", "trusted Session admission policy is unavailable");
       return this.kernel.query(input, async (state, query, context) => {
         assertSessionAdmissionPlanningAuthority(state, query);
@@ -787,9 +796,12 @@ export class AuditCell extends DurableObject<StateHostEnvironment> {
 
   constructor(state: StateHostContext, environment: StateHostEnvironment) {
     super(state, environment);
+    // A malformed key binding fails every Audit request, as a malformed
+    // Session host policy does; an absent one only disables retention.
     this.kernel = new AuditCellKernel(
       state,
       cellRoute(state, environment, "AUDIT_CELL"),
+      auditCheckpointTrustPolicy(environment.CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS),
     );
   }
 
@@ -815,7 +827,7 @@ export class AuditCell extends DurableObject<StateHostEnvironment> {
 
   readAuditEntries(
     request: unknown,
-  ): Promise<HostRpcResponse<AuditEntry[]>> {
+  ): Promise<HostRpcResponse<AuditReadResult>> {
     return invokeHostRpc(
       "audit.read",
       request,
@@ -829,6 +841,20 @@ export class AuditCell extends DurableObject<StateHostEnvironment> {
         input.authority,
         input.now,
       ),
+    );
+  }
+
+  readAuditStatus(
+    request: unknown,
+  ): Promise<HostRpcResponse<AuditStatus>> {
+    return invokeHostRpc(
+      "audit.status",
+      request,
+      (payload) => exactQueryPayload<AuthorizedControlQuery>(
+        payload,
+        ["authority", "now"],
+      ),
+      (input) => this.kernel.status(input.authority, input.now),
     );
   }
 }

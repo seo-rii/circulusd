@@ -410,7 +410,7 @@ func TestActualAuditSnapshotsPublishImmutableSignedCheckpoints(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err = Verify(first, f.config.PublicKey); err != nil || first.Claims.TenantID != page.TenantID || first.Claims.ObjectID != page.ObjectID || first.Claims.HeadSequence != page.HeadSequence || first.Claims.HeadDigest != page.HeadDigest || first.Claims.StateDigest != page.StateDigest || first.Claims.AuditGroup != string(group) {
+				if err = Verify(first, f.config.PublicKey); err != nil || first.Claims.TenantID != page.TenantID || first.Claims.ObjectID != page.ObjectID || first.Claims.HeadSequence != page.HeadSequence || first.Claims.HeadDigest != page.HeadDigest || first.Claims.AuditGroup != string(group) {
 					t.Fatal("checkpoint lost exact audited snapshot", err)
 				}
 				after := f.frame(t)
@@ -447,20 +447,48 @@ func TestActualAuditSnapshotsPublishImmutableSignedCheckpoints(t *testing.T) {
 	}
 }
 
-func TestConcurrentAuditMutationCannotRelabelSignedHead(t *testing.T) {
-	for _, mode := range []string{"actual audit mutation", "raw state only"} {
+// Review B-6 (P3): checkpoints used to bind the whole object's state digest,
+// so any append between snapshot and publication starved them. A checkpoint
+// now attests the chain prefix, which a later append does not change.
+func TestConcurrentAppendDoesNotStarvePrefixCheckpoint(t *testing.T) {
+	f := newFixture(t, authstate.AtomicCredentialAudit, true)
+	f.signer.before = func(context.Context) { f.issue(t) }
+	checkpoint, err := f.publisher.Publish(context.Background())
+	if err != nil || Verify(checkpoint, f.config.PublicKey) != nil || checkpoint.Claims.HeadSequence != 1 || len(f.frame(t).Receipts) != 1 {
+		t.Fatal("concurrent append starved checkpoint publication", err)
+	}
+	head, err := f.reader.ReadAuditSnapshot(context.Background())
+	if err != nil || head.HeadSequence != 2 {
+		t.Fatal(head, err)
+	}
+}
+
+func TestRewrittenAuditCannotBeSignedAsPrefix(t *testing.T) {
+	for _, mode := range []string{"rewritten head", "raw state only"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newFixture(t, authstate.AtomicCredentialAudit, true)
 			f.signer.before = func(context.Context) {
-				if mode == "actual audit mutation" {
-					f.issue(t)
-				} else {
-					f.rewrite(t, func(frame *testFrame) { frame.State = append(frame.State, 0) })
-				}
+				f.rewrite(t, func(frame *testFrame) {
+					if mode == "raw state only" {
+						frame.State = append(frame.State, 0)
+						return
+					}
+					value, err := canonical.Decode(frame.State, canonical.DefaultOptions())
+					if err != nil {
+						t.Fatal(err)
+					}
+					value.(canonical.Map)["chain"].(canonical.Map)["headDigest"] = "sha256:" + strings.Repeat("6", 64)
+					if frame.State, err = canonical.Encode(value, canonical.DefaultOptions()); err != nil {
+						t.Fatal(err)
+					}
+				})
 			}
+			// A head that no longer matches its own open rows is corrupt
+			// state; a head that is simply not on the chain is stale
+			// (TestSnapshotsFailClosedBeforeNativeSigning "head").
 			result, err := f.publisher.Publish(context.Background())
-			if !errors.Is(err, ErrStaleSnapshot) || len(result.Signature) != 0 || len(f.frame(t).Receipts) != 0 {
-				t.Fatal("concurrent change published stale authority", err)
+			if !errors.Is(err, authstate.ErrCorruptState) || len(result.Signature) != 0 || len(f.frame(t).Receipts) != 0 {
+				t.Fatal("rewritten audit published as checkpoint", err)
 			}
 		})
 	}
@@ -506,7 +534,7 @@ func TestConcurrentPublishersReturnOneOriginalCheckpoint(t *testing.T) {
 }
 
 func TestSnapshotsFailClosedBeforeNativeSigning(t *testing.T) {
-	for _, mode := range []string{"tenant", "object", "state", "sequence", "head", "zero-head", "uppercase"} {
+	for _, mode := range []string{"tenant", "object", "sequence", "head", "zero-head", "uppercase"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newFixture(t, authstate.AtomicCredentialAudit, true)
 			reader := &testReader{AuditReader: f.reader, mutate: func(s *authstate.AuditSnapshot) {
@@ -515,8 +543,6 @@ func TestSnapshotsFailClosedBeforeNativeSigning(t *testing.T) {
 					s.TenantID = testID(t, identity.Tenant)
 				case "object":
 					s.ObjectID += "-other"
-				case "state":
-					s.StateDigest[0] ^= 1
 				case "sequence":
 					s.HeadSequence = maximumAuditSequence + 1
 				case "head":
@@ -577,7 +603,7 @@ func TestCheckpointVerificationBindsEveryIdentityAndStateField(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	changes := map[string]func(*Claims){"tenant": func(c *Claims) { c.TenantID = testID(t, identity.Tenant) }, "object": func(c *Claims) { c.ObjectID += "-other" }, "group": func(c *Claims) { c.AuditGroup = string(authstate.AtomicAccountAudit) }, "sequence": func(c *Claims) { c.HeadSequence++ }, "head": func(c *Claims) { c.HeadDigest = "sha256:" + strings.Repeat("5", 64) }, "state": func(c *Claims) { c.StateDigest[0] ^= 1 }, "source": func(c *Claims) { c.SourceInstanceID += "-other" }, "domain": func(c *Claims) { c.TransactionDomainID += "-other" }, "source-build": func(c *Claims) { c.SourceBuildDigest = "sha256:" + strings.Repeat("4", 64) }, "source-app": func(c *Claims) { c.SourceApplicationDigest = "sha256:" + strings.Repeat("4", 64) }, "signer": func(c *Claims) { c.SignerInstanceID += "-other" }, "key": func(c *Claims) { c.SignerKeyID += "-other" }, "signer-domain": func(c *Claims) { c.SignerTransactionDomainID += "-other" }, "signer-build": func(c *Claims) { c.SignerBuildDigest = "sha256:" + strings.Repeat("4", 64) }, "signer-app": func(c *Claims) { c.SignerApplicationDigest = "sha256:" + strings.Repeat("4", 64) }}
+	changes := map[string]func(*Claims){"tenant": func(c *Claims) { c.TenantID = testID(t, identity.Tenant) }, "object": func(c *Claims) { c.ObjectID += "-other" }, "group": func(c *Claims) { c.AuditGroup = string(authstate.AtomicAccountAudit) }, "sequence": func(c *Claims) { c.HeadSequence++ }, "head": func(c *Claims) { c.HeadDigest = "sha256:" + strings.Repeat("5", 64) }, "source": func(c *Claims) { c.SourceInstanceID += "-other" }, "domain": func(c *Claims) { c.TransactionDomainID += "-other" }, "source-build": func(c *Claims) { c.SourceBuildDigest = "sha256:" + strings.Repeat("4", 64) }, "source-app": func(c *Claims) { c.SourceApplicationDigest = "sha256:" + strings.Repeat("4", 64) }, "signer": func(c *Claims) { c.SignerInstanceID += "-other" }, "key": func(c *Claims) { c.SignerKeyID += "-other" }, "signer-domain": func(c *Claims) { c.SignerTransactionDomainID += "-other" }, "signer-build": func(c *Claims) { c.SignerBuildDigest = "sha256:" + strings.Repeat("4", 64) }, "signer-app": func(c *Claims) { c.SignerApplicationDigest = "sha256:" + strings.Repeat("4", 64) }}
 	for name, change := range changes {
 		t.Run(name, func(t *testing.T) {
 			mutated := checkpoint
@@ -603,7 +629,7 @@ func TestImmutableReceiptCorruptionCannotBeReplaced(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.rewrite(t, func(frame *testFrame) {
-				id := "audit-checkpoint.v1/1"
+				id := "audit-checkpoint.v2/1"
 				r := frame.Receipts[id]
 				switch mode {
 				case "digest":
@@ -612,7 +638,7 @@ func TestImmutableReceiptCorruptionCannotBeReplaced(t *testing.T) {
 					r.Response[len(r.Response)-1] ^= 1
 				case "claims":
 					c := first
-					c.Claims.StateDigest[0] ^= 1
+					c.Claims.SourceInstanceID += "-other"
 					_, c.SigningDigest, _ = signingPayload(c.Claims)
 					c.Signature = ed25519.Sign(f.signer.private, c.SigningDigest[:])
 					r.Response, _ = Encode(c)
@@ -671,7 +697,7 @@ func TestPublicationFaultsAndColdReopenPreserveOriginalFacts(t *testing.T) {
 				t.Fatal("cold reopen did not recover", err)
 			}
 			if expectedWrites == 1 {
-				original, err := Decode(before.Receipts["audit-checkpoint.v1/1"].Response, f.config.PublicKey)
+				original, err := Decode(before.Receipts["audit-checkpoint.v2/1"].Response, f.config.PublicKey)
 				if err != nil || !bytes.Equal(original.Signature, replayed.Signature) || f.signer.calls.Load() != 1 {
 					t.Fatal("cold replay changed original", err)
 				}
@@ -736,9 +762,9 @@ func TestStrictBoundsCanonicalEncodingAndTransactionContract(t *testing.T) {
 	}
 	f = newFixture(t, authstate.AtomicCredentialAudit, true)
 	f.setReader(t, &testReader{AuditReader: f.reader, mutate: func(*authstate.AuditSnapshot) {
-		f.rewrite(t, func(frame *testFrame) { frame.State = make([]byte, maximumAuditStateBytes+1) })
+		f.rewrite(t, func(frame *testFrame) { frame.State = make([]byte, 16<<20+1) })
 	}})
-	if _, err := f.publisher.Publish(context.Background()); err != ErrInvalidCheckpoint || f.signer.calls.Load() != 0 {
+	if _, err := f.publisher.Publish(context.Background()); err != authstate.ErrCorruptState || f.signer.calls.Load() != 0 {
 		t.Fatal("oversize raw state accepted", err)
 	}
 	if _, err := Decode(make([]byte, MaximumCheckpointBytes+1), f.config.PublicKey); err != ErrInvalidCheckpoint {
