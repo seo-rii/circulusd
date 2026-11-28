@@ -68,6 +68,9 @@ required: the daemons refuse to bind a socket whose parent directory is not
 owned by them or is group/other-writable (`internal/controlrpc`
 `validateSocketDirectory`), and a Kubernetes `emptyDir` mount point is created
 root-owned and world-writable. Without this step the pods would CrashLoop.
+All three containers run as the same `runAsUser`, so the sockets stay `0600`.
+Running the daemons under separate UIDs needs per-daemon socket directories and
+`--socket-group`; see "Separate daemon UIDs" in `docs/reference/cli.md`.
 
 Init runs once per pod, not per container restart, and an `emptyDir` persists
 across in-place restarts — so after an ungraceful kill (OOM, force-delete) a

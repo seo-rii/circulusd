@@ -184,7 +184,12 @@ transport accepts only a canonical socket beneath a private, owner-controlled
 directory, pins the socket identity across connection setup, checks kernel
 `SO_PEERCRED`, and authorizes an explicit `(UID, claimed client role)` pair.
 Independent UID and role allowlists may be used only when they cannot create an
-ambiguous authority cross-product.
+ambiguous authority cross-product. Socket file permissions only control who can
+reach that check: the socket is owner-only (`0600`) unless the daemon is given
+one control group, in which case it is `0660` for that group and never grants
+access to others. A client accepts group access only for the group it was told
+to expect and may pin the expected server UID, so daemons can run under
+separate UIDs without weakening the `SO_PEERCRED` authority.
 
 The pre-operation handshake fixes protocol version, feature bitmap, maximum
 frame size, and the checked descriptor digest. Its response proof binds the

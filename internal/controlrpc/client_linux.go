@@ -32,10 +32,19 @@ type ClientConfig struct {
 	SocketPath         string
 	Peer               v1.ProtocolPeer
 	ExpectedServerPeer v1.ProtocolPeer
+	// ExpectedServerUID, when set, requires the socket to be owned by this UID
+	// and therefore, through SO_PEERCRED, the server to run as it. When nil the
+	// observed socket owner is trusted.
+	ExpectedServerUID *uint32
+	// SocketGroupGID, when set, also accepts a socket shared with this group
+	// (mode 0660). When nil only an owner-only (0600) socket is accepted.
+	SocketGroupGID *uint32
 }
 
 type Client struct {
 	socketPath     string
+	socketAccess   socketAccessPolicy
+	serverUID      *uint32
 	socketIdentity socketIdentity
 	peer           v1.ProtocolPeer
 	serverPeer     v1.ProtocolPeer
@@ -54,11 +63,14 @@ func NewClient(config ClientConfig) (*Client, error) {
 	if err := validateCanonicalSocketPath(config.SocketPath); err != nil {
 		return nil, err
 	}
-	identity, err := inspectSocket(config.SocketPath)
-	if err != nil {
-		return nil, err
+	access := newSocketAccessPolicy(config.SocketGroupGID)
+	var serverUID *uint32
+	if config.ExpectedServerUID != nil {
+		uid := *config.ExpectedServerUID
+		serverUID = &uid
 	}
-	if err := validateClientSocketPath(config.SocketPath, identity.uid); err != nil {
+	identity, err := inspectClientSocket(config.SocketPath, access, serverUID)
+	if err != nil {
 		return nil, err
 	}
 	peer := config.Peer
@@ -78,6 +90,8 @@ func NewClient(config ClientConfig) (*Client, error) {
 
 	client := &Client{
 		socketPath:     config.SocketPath,
+		socketAccess:   access,
+		serverUID:      serverUID,
 		socketIdentity: identity,
 		peer:           peer,
 		serverPeer:     serverPeer,
@@ -148,11 +162,8 @@ func (client *Client) Close() error {
 }
 
 func (client *Client) dialContext(ctx context.Context, _, _ string) (net.Conn, error) {
-	before, err := inspectSocket(client.socketPath)
+	before, err := inspectClientSocket(client.socketPath, client.socketAccess, client.serverUID)
 	if err != nil {
-		return nil, err
-	}
-	if err := validateClientSocketPath(client.socketPath, before.uid); err != nil {
 		return nil, err
 	}
 	if before != client.socketIdentity {
@@ -168,11 +179,35 @@ func (client *Client) dialContext(ctx context.Context, _, _ string) (net.Conn, e
 		return nil, err
 	}
 	after, err := inspectSocket(client.socketPath)
-	if err != nil || after != before || credential.uid != before.uid {
+	if err == nil {
+		err = checkServerPeer(before, after, credential)
+	}
+	if err != nil {
 		_ = connection.Close()
 		return nil, fmt.Errorf("controlrpc: Unix socket peer identity mismatch")
 	}
 	return connection, nil
+}
+
+// inspectClientSocket applies every filesystem check the client makes before
+// it dials: the endpoint is a socket with acceptable access, owned by the
+// expected server UID when one is configured, inside a directory private to
+// that owner.
+func inspectClientSocket(path string, access socketAccessPolicy, serverUID *uint32) (socketIdentity, error) {
+	identity, err := inspectSocket(path)
+	if err != nil {
+		return socketIdentity{}, err
+	}
+	if err := access.checkClientSocket(identity); err != nil {
+		return socketIdentity{}, err
+	}
+	if err := checkSocketOwner(identity, serverUID); err != nil {
+		return socketIdentity{}, err
+	}
+	if err := validateClientSocketPath(path, identity.uid); err != nil {
+		return socketIdentity{}, err
+	}
+	return identity, nil
 }
 
 func (client *Client) ensureHandshake(ctx context.Context) (string, error) {

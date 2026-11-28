@@ -70,7 +70,7 @@ type commandDependencies struct {
 	runnerBinaryDigest func() (string, error)
 	targetInstanceID   func() (string, error)
 	buildUDSProbe      func(doctoruds.Config) (doctor.Probe, error)
-	getCapabilities    func(context.Context, string, v1.ProtocolPeer) (*v1.GetCapabilitiesResponse, error)
+	getCapabilities    func(context.Context, controlrpc.ClientConfig) (*v1.GetCapabilitiesResponse, error)
 }
 
 type capabilitiesOutput struct {
@@ -139,6 +139,9 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 		socketPath := flags.String("socket", defaultPlatformdSocket, "canonical absolute control socket path; defaults to the selected server role's socket")
 		serverRole := flags.String("server-role", doctoruds.Platformd, "control server role to authenticate: platformd, agentd, or executord")
 		timeout := flags.Duration("timeout", defaultControlTimeout, "control request timeout")
+		var serverUID, socketGroup controlrpc.OptionalNumericID
+		flags.Var(&serverUID, "server-uid", "numeric UID that must own the control socket and serve it")
+		flags.Var(&socketGroup, "socket-group", "numeric GID the control socket may be shared with (mode 0660)")
 		if err := flags.Parse(arguments[1:]); err != nil || flags.NArg() != 0 {
 			return 2
 		}
@@ -176,7 +179,13 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 			return 1
 		}
 		requestContext, cancel := context.WithTimeout(ctx, *timeout)
-		response, err := dependencies.getCapabilities(requestContext, *socketPath, serverPeer)
+		response, err := dependencies.getCapabilities(requestContext, controlrpc.ClientConfig{
+			SocketPath:         *socketPath,
+			Peer:               v1.ProtocolPeer_PROTOCOL_PEER_PLATFORMCTL,
+			ExpectedServerPeer: serverPeer,
+			ExpectedServerUID:  serverUID.Value(),
+			SocketGroupGID:     socketGroup.Value(),
+		})
 		cancel()
 		if err != nil {
 			fmt.Fprintf(dependencies.stderr, "platformctl: query capabilities failed (code=%s)\n", connect.CodeOf(err))
@@ -312,6 +321,11 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 	agentdSocket := flags.String("agentd-socket", defaultAgentdSocket, "canonical absolute agentd control socket path")
 	executordSocket := flags.String("executord-socket", defaultExecutordSocket, "canonical absolute executord control socket path")
 	udsTimeout := flags.Duration("uds-timeout", defaultControlTimeout, "total daemon control protocol probe timeout")
+	var platformdUID, agentdUID, executordUID, controlSocketGroup controlrpc.OptionalNumericID
+	flags.Var(&platformdUID, "platformd-uid", "numeric UID that must own and serve the platformd control socket")
+	flags.Var(&agentdUID, "agentd-uid", "numeric UID that must own and serve the agentd control socket")
+	flags.Var(&executordUID, "executord-uid", "numeric UID that must own and serve the executord control socket")
+	flags.Var(&controlSocketGroup, "control-socket-group", "numeric GID the daemon control sockets may be shared with (mode 0660)")
 	if err := flags.Parse(arguments[1:]); err != nil || flags.NArg() != 0 {
 		return 2
 	}
@@ -379,9 +393,18 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 	}
 	udsProbe, err := dependencies.buildUDSProbe(doctoruds.Config{
 		Endpoints: []doctoruds.Endpoint{
-			{Name: doctoruds.Platformd, SocketPath: *platformdSocket, ExpectedServerPeer: v1.ProtocolPeer_PROTOCOL_PEER_PLATFORMD},
-			{Name: doctoruds.Agentd, SocketPath: *agentdSocket, ExpectedServerPeer: v1.ProtocolPeer_PROTOCOL_PEER_AGENTD},
-			{Name: doctoruds.Executord, SocketPath: *executordSocket, ExpectedServerPeer: v1.ProtocolPeer_PROTOCOL_PEER_EXECUTORD},
+			{
+				Name: doctoruds.Platformd, SocketPath: *platformdSocket, ExpectedServerPeer: v1.ProtocolPeer_PROTOCOL_PEER_PLATFORMD,
+				ExpectedServerUID: platformdUID.Value(), SocketGroupGID: controlSocketGroup.Value(),
+			},
+			{
+				Name: doctoruds.Agentd, SocketPath: *agentdSocket, ExpectedServerPeer: v1.ProtocolPeer_PROTOCOL_PEER_AGENTD,
+				ExpectedServerUID: agentdUID.Value(), SocketGroupGID: controlSocketGroup.Value(),
+			},
+			{
+				Name: doctoruds.Executord, SocketPath: *executordSocket, ExpectedServerPeer: v1.ProtocolPeer_PROTOCOL_PEER_EXECUTORD,
+				ExpectedServerUID: executordUID.Value(), SocketGroupGID: controlSocketGroup.Value(),
+			},
 		},
 		Timeout: *udsTimeout,
 	})
@@ -615,12 +638,8 @@ func defaultDependencies() commandDependencies {
 			return "boot-" + hex.EncodeToString(digest[:]), nil
 		},
 		buildUDSProbe: doctoruds.BuildProbe,
-		getCapabilities: func(ctx context.Context, socketPath string, serverPeer v1.ProtocolPeer) (*v1.GetCapabilitiesResponse, error) {
-			client, err := controlrpc.NewClient(controlrpc.ClientConfig{
-				SocketPath:         socketPath,
-				Peer:               v1.ProtocolPeer_PROTOCOL_PEER_PLATFORMCTL,
-				ExpectedServerPeer: serverPeer,
-			})
+		getCapabilities: func(ctx context.Context, clientConfig controlrpc.ClientConfig) (*v1.GetCapabilitiesResponse, error) {
+			client, err := controlrpc.NewClient(clientConfig)
 			if err != nil {
 				return nil, err
 			}

@@ -249,6 +249,11 @@ func TestDoctorCommandRejectsInvalidInputBeforeRunningHostProbes(t *testing.T) {
 		{"doctor", "--agentd-socket", "/run/pi-platform/shared.sock", "--executord-socket", "/run/pi-platform/shared.sock", "--profile", "lightweight"},
 		{"doctor", "--uds-timeout", "0s", "--profile", "lightweight"},
 		{"doctor", "--uds-timeout", "31s", "--profile", "lightweight"},
+		{"doctor", "--platformd-uid", "platformd", "--profile", "lightweight"},
+		{"doctor", "--agentd-uid", "4294967295", "--profile", "lightweight"},
+		{"doctor", "--executord-uid", "1", "--executord-uid", "2", "--profile", "lightweight"},
+		{"doctor", "--control-socket-group", "pi-platform", "--profile", "lightweight"},
+		{"doctor", "--control-socket-group", "-990", "--profile", "lightweight"},
 		{"doctor", "unexpected"},
 	}
 	for index, arguments := range invalidArguments {
@@ -677,12 +682,57 @@ func TestCapabilitiesCommandAuthenticatesTheSelectedServerRole(t *testing.T) {
 	}
 }
 
+func TestDoctorCommandForwardsSocketOwnerAndGroupExpectations(t *testing.T) {
+	t.Parallel()
+
+	var captured doctoruds.Config
+	var stderr bytes.Buffer
+	exitCode := execute(context.Background(), []string{
+		"doctor", "--profile", "lightweight",
+		"--platformd-uid", "1001", "--executord-uid", "0", "--control-socket-group", "990",
+	}, commandDependencies{
+		stdout: &bytes.Buffer{},
+		stderr: &stderr,
+		clock:  time.Now,
+		loadConfiguration: func(string, config.InstallProfile) (configurationSnapshot, string, error) {
+			return configurationSnapshot{dataDirectory: "/var/lib/circulusd", backends: []config.Backend{config.BackendNsJail}},
+				"sha256:" + strings.Repeat("a", 64), nil
+		},
+		loadRelease: func(string, string, bool) (doctor.Probe, string, error) {
+			return doctor.Probe{}, "", errors.New("not reached")
+		},
+		runID:              func() (string, error) { return "", errors.New("not reached") },
+		hostID:             func() (string, error) { return "", errors.New("not reached") },
+		runnerBinaryDigest: func() (string, error) { return "", errors.New("not reached") },
+		targetInstanceID:   func() (string, error) { return "", errors.New("not reached") },
+		buildUDSProbe: func(config doctoruds.Config) (doctor.Probe, error) {
+			captured = config
+			return doctor.Probe{}, errors.New("stop after capture")
+		},
+	})
+	if exitCode != 1 || len(captured.Endpoints) != 3 {
+		t.Fatalf("execute() = %d endpoints=%+v stderr=%q", exitCode, captured.Endpoints, stderr.String())
+	}
+	wantUIDs := []*uint32{func() *uint32 { value := uint32(1001); return &value }(), nil, func() *uint32 { value := uint32(0); return &value }()}
+	for index, endpoint := range captured.Endpoints {
+		if endpoint.SocketGroupGID == nil || *endpoint.SocketGroupGID != 990 {
+			t.Fatalf("endpoint %s socket group = %v, want 990", endpoint.Name, endpoint.SocketGroupGID)
+		}
+		if !reflect.DeepEqual(endpoint.ExpectedServerUID, wantUIDs[index]) {
+			t.Fatalf("endpoint %s server UID = %v, want %v", endpoint.Name, endpoint.ExpectedServerUID, wantUIDs[index])
+		}
+	}
+	if captured.Endpoints[0].SocketGroupGID == captured.Endpoints[1].SocketGroupGID {
+		t.Fatal("endpoints share one mutable socket group value")
+	}
+}
+
 func TestCapabilitiesCommandRejectsInvalidInputBeforeDialing(t *testing.T) {
 	called := false
 	dependencies := commandDependencies{
 		stdout: &bytes.Buffer{},
 		stderr: &bytes.Buffer{},
-		getCapabilities: func(context.Context, string, v1.ProtocolPeer) (*v1.GetCapabilitiesResponse, error) {
+		getCapabilities: func(context.Context, controlrpc.ClientConfig) (*v1.GetCapabilitiesResponse, error) {
 			called = true
 			return nil, errors.New("must not dial")
 		},
@@ -698,6 +748,13 @@ func TestCapabilitiesCommandRejectsInvalidInputBeforeDialing(t *testing.T) {
 		{"capabilities", "--server-role", "agentd", "--socket", "relative.sock"},
 		{"capabilities", "unexpected"},
 		{"capabilities", "--unknown"},
+		{"capabilities", "--server-uid", "root"},
+		{"capabilities", "--server-uid", "-1"},
+		{"capabilities", "--server-uid", "4294967295"},
+		{"capabilities", "--server-uid", "1", "--server-uid", "1"},
+		{"capabilities", "--socket-group", "pi-platform"},
+		{"capabilities", "--socket-group", "01"},
+		{"capabilities", "--socket-group", "4294967296"},
 	}
 	for index, arguments := range invalidArguments {
 		if exitCode := execute(context.Background(), arguments, dependencies); exitCode != 2 {
@@ -730,8 +787,12 @@ func TestCapabilitiesCommandDefaultsSocketAndPeerFromServerRole(t *testing.T) {
 		exitCode := execute(context.Background(), test.arguments, commandDependencies{
 			stdout: &stdout,
 			stderr: &stderr,
-			getCapabilities: func(_ context.Context, socketPath string, serverPeer v1.ProtocolPeer) (*v1.GetCapabilitiesResponse, error) {
-				gotSocketPath, gotServerPeer = socketPath, serverPeer
+			getCapabilities: func(_ context.Context, clientConfig controlrpc.ClientConfig) (*v1.GetCapabilitiesResponse, error) {
+				gotSocketPath, gotServerPeer = clientConfig.SocketPath, clientConfig.ExpectedServerPeer
+				if clientConfig.Peer != v1.ProtocolPeer_PROTOCOL_PEER_PLATFORMCTL ||
+					clientConfig.ExpectedServerUID != nil || clientConfig.SocketGroupGID != nil {
+					t.Errorf("tests[%d]: client config = %+v, want platformctl with no socket expectations", index, clientConfig)
+				}
 				return &v1.GetCapabilitiesResponse{
 					Meta:             &v1.RpcResponseMeta{ServerSequence: 1},
 					ProtocolVersion:  &v1.ProtocolVersion{Major: 1},
@@ -742,6 +803,31 @@ func TestCapabilitiesCommandDefaultsSocketAndPeerFromServerRole(t *testing.T) {
 		if exitCode != 0 || gotSocketPath != test.wantSocketPath || gotServerPeer != test.wantServerPeer {
 			t.Fatalf("tests[%d]: execute()=%d socket=%q peer=%s stderr=%q", index, exitCode, gotSocketPath, gotServerPeer, stderr.String())
 		}
+	}
+}
+
+func TestCapabilitiesCommandForwardsSocketOwnerAndGroupExpectations(t *testing.T) {
+	var got controlrpc.ClientConfig
+	var stderr bytes.Buffer
+	exitCode := execute(context.Background(), []string{
+		"capabilities", "--server-role", "agentd", "--server-uid", "1002", "--socket-group", "990",
+	}, commandDependencies{
+		stdout: &bytes.Buffer{},
+		stderr: &stderr,
+		getCapabilities: func(_ context.Context, clientConfig controlrpc.ClientConfig) (*v1.GetCapabilitiesResponse, error) {
+			got = clientConfig
+			return &v1.GetCapabilitiesResponse{
+				Meta:             &v1.RpcResponseMeta{ServerSequence: 1},
+				ProtocolVersion:  &v1.ProtocolVersion{Major: 1},
+				DescriptorDigest: &v1.Digest{Algorithm: v1.DigestAlgorithm_DIGEST_ALGORITHM_SHA256, Value: make([]byte, sha256.Size)},
+			}, nil
+		},
+	})
+	if exitCode != 0 || got.SocketPath != defaultAgentdSocket ||
+		got.ExpectedServerPeer != v1.ProtocolPeer_PROTOCOL_PEER_AGENTD ||
+		got.ExpectedServerUID == nil || *got.ExpectedServerUID != 1002 ||
+		got.SocketGroupGID == nil || *got.SocketGroupGID != 990 {
+		t.Fatalf("execute()=%d client config=%+v stderr=%q", exitCode, got, stderr.String())
 	}
 }
 
@@ -764,7 +850,7 @@ func TestExecuteRejectsTypedNilWritersWithoutPanicking(t *testing.T) {
 	exitCode := execute(context.Background(), []string{"capabilities"}, commandDependencies{
 		stdout: typedNil,
 		stderr: &stderr,
-		getCapabilities: func(context.Context, string, v1.ProtocolPeer) (*v1.GetCapabilitiesResponse, error) {
+		getCapabilities: func(context.Context, controlrpc.ClientConfig) (*v1.GetCapabilitiesResponse, error) {
 			return &v1.GetCapabilitiesResponse{
 				Meta:             &v1.RpcResponseMeta{ServerSequence: 1},
 				ProtocolVersion:  &v1.ProtocolVersion{Major: 1},
@@ -835,7 +921,7 @@ func TestCapabilitiesCommandFailsClosedOnContradictoryOrDuplicateStatus(t *testi
 			exitCode := execute(context.Background(), []string{"capabilities"}, commandDependencies{
 				stdout: &stdout,
 				stderr: &stderr,
-				getCapabilities: func(context.Context, string, v1.ProtocolPeer) (*v1.GetCapabilitiesResponse, error) {
+				getCapabilities: func(context.Context, controlrpc.ClientConfig) (*v1.GetCapabilitiesResponse, error) {
 					return &v1.GetCapabilitiesResponse{
 						Meta:             &v1.RpcResponseMeta{ServerSequence: 1},
 						ProtocolVersion:  &v1.ProtocolVersion{Major: 1},
@@ -857,7 +943,7 @@ func TestCapabilitiesCommandReportsOnlyStructuredTransportCode(t *testing.T) {
 	exitCode := execute(context.Background(), []string{"capabilities"}, commandDependencies{
 		stdout: &stdout,
 		stderr: &stderr,
-		getCapabilities: func(context.Context, string, v1.ProtocolPeer) (*v1.GetCapabilitiesResponse, error) {
+		getCapabilities: func(context.Context, controlrpc.ClientConfig) (*v1.GetCapabilitiesResponse, error) {
 			return nil, errors.New("credential=must-not-leak")
 		},
 	})

@@ -60,9 +60,51 @@ control protocol (package `internal/controlrpc`, `ControlService` in
   be writable by group or others. A socket placed directly in `/tmp`
   therefore fails.
 - **Socket file.** The socket file must not already exist. The daemon creates
-  it with mode `0600` and removes it on shutdown.
+  it with mode `0600` and removes it on shutdown. With `--socket-group GID`
+  the daemon instead gives the socket that group and mode `0660`. A non-root
+  daemon must be a member of that group, or it fails to start.
 - **Peers.** Each connection is authenticated by the peer UID from
-  `SO_PEERCRED`. A UID may use only the protocol roles granted to it.
+  `SO_PEERCRED`. A UID may use only the protocol roles granted to it. The
+  socket group only decides who can reach the socket. A group member whose UID
+  is not granted a role is disconnected.
+
+A client (`platformctl capabilities`, `platformctl doctor`) checks the socket
+before it dials and again on every connection:
+
+- The socket mode must be `0600`. A `0660` socket is accepted only when the
+  client is given the same group (`--socket-group` or `--control-socket-group`)
+  and the socket has that group. Any other mode, including any access for
+  others, is refused.
+- When the client is given the server UID (`--server-uid`, or
+  `--platformd-uid`, `--agentd-uid` and `--executord-uid` for `doctor`), the
+  socket must be owned by that UID. Otherwise the client accepts the observed
+  owner.
+- The parent directory must be owned by the socket owner and must not be
+  writable by group or others.
+- The peer UID from `SO_PEERCRED` must be the socket owner.
+
+UIDs and GIDs are numeric. Each must be a canonical decimal below
+`4294967295` and may be given once.
+
+#### Separate daemon UIDs
+
+By default every daemon socket is `0600`, so a peer can connect only when it
+runs as the socket owner or as root. To run `platformd`, `agentd` and
+`executord` under different UIDs:
+
+1. Create one control group, for example GID `990`. Add the UIDs that connect
+   to another daemon's socket, such as the `platformd` UID and the operator
+   that runs `platformctl`, to it.
+2. Give each daemon its own socket directory, owned by that daemon's UID, with
+   group `990` and mode `0750`. For example `/run/pi-platform/agentd/`. The
+   shared `/run/pi-platform/` directory of the default layout cannot be used,
+   because each daemon must own its socket's parent directory.
+3. Start each daemon with `--socket` in its directory, `--socket-group 990`,
+   and the peer UIDs it accepts (`--allow-uid`, `--allow-platformd-uid`,
+   `--allow-platformctl-uid`).
+4. Run clients with the same group and the expected server UIDs, for example
+   `platformctl capabilities --server-role agentd --socket
+   /run/pi-platform/agentd/agentd.sock --server-uid 1002 --socket-group 990`.
 
 ### `pi-platform` and `circulusd` names
 
@@ -84,7 +126,7 @@ The production platform daemon.
 
 ```text
 platformd [--socket PATH] [--config PATH] [--release-manifest PATH]
-          [--release-trust-roots PATH] [--allow-uid UID]...
+          [--release-trust-roots PATH] [--allow-uid UID]... [--socket-group GID]
 ```
 
 | Flag | Default | Meaning |
@@ -94,6 +136,7 @@ platformd [--socket PATH] [--config PATH] [--release-manifest PATH]
 | `--release-manifest` | `/usr/lib/pi-platform/release-manifest.json` | Signed release manifest. |
 | `--release-trust-roots` | `/etc/pi-platform/release-trust-roots.json` | Offline release trust roots. |
 | `--allow-uid` | the daemon's effective UID | Peer UID allowed to use the control socket as `platformctl`. Repeatable. |
+| `--socket-group` | none (socket is `0600`) | GID to share the control socket with (mode `0660`). See [Control sockets](#control-sockets). |
 
 **Paths.** All four paths must be canonical, absolute and free of control
 characters.
@@ -129,7 +172,7 @@ The development daemon. It is diagnostic-only and accepts no production
 configuration or release inputs.
 
 ```text
-platformd-dev [--listen ADDR] [--socket PATH] [--allow-uid UID]...
+platformd-dev [--listen ADDR] [--socket PATH] [--allow-uid UID]... [--socket-group GID]
 ```
 
 | Flag | Default | Meaning |
@@ -137,6 +180,7 @@ platformd-dev [--listen ADDR] [--socket PATH] [--allow-uid UID]...
 | `--listen` | `127.0.0.1:8081` | HTTP listen address. |
 | `--socket` | `/run/pi-platform/platformd-dev.sock` | Control socket path. |
 | `--allow-uid` | the daemon's effective UID | Peer UID allowed to use the control socket as `platformctl`. Repeatable. |
+| `--socket-group` | none (socket is `0600`) | GID to share the control socket with (mode `0660`). |
 
 **Listen address.** `--listen` must be a canonical literal loopback address with
 a nonzero port, such as `127.0.0.1:8081` or `[::1]:8081`. Host names, wildcard
@@ -170,6 +214,7 @@ admits no workload (package `internal/daemonshell`).
 
 ```text
 agentd [--socket PATH] [--allow-platformd-uid UID]... [--allow-platformctl-uid UID]...
+       [--socket-group GID]
 ```
 
 | Flag | Default | Meaning |
@@ -177,6 +222,7 @@ agentd [--socket PATH] [--allow-platformd-uid UID]... [--allow-platformctl-uid U
 | `--socket` | `/run/pi-platform/agentd.sock` | Control socket path. Given at most once. |
 | `--allow-platformd-uid` | none | Peer UID that may authenticate as `platformd`. Repeatable. |
 | `--allow-platformctl-uid` | none | Peer UID that may authenticate as `platformctl`. Repeatable. |
+| `--socket-group` | none (socket is `0600`) | GID to share the control socket with (mode `0660`). Given at most once. |
 
 **Required UIDs.** At least one UID flag is required. Each UID gets exactly the
 role of the flag that names it. Giving one UID both roles is allowed.
@@ -208,6 +254,7 @@ execution provider (package `internal/daemonshell`).
 
 ```text
 executord [--socket PATH] [--allow-platformd-uid UID]... [--allow-platformctl-uid UID]...
+          [--socket-group GID]
 ```
 
 | Flag | Default | Meaning |
@@ -215,6 +262,7 @@ executord [--socket PATH] [--allow-platformd-uid UID]... [--allow-platformctl-ui
 | `--socket` | `/run/pi-platform/executord.sock` | Control socket path. Given at most once. |
 | `--allow-platformd-uid` | none | Peer UID that may authenticate as `platformd`. Repeatable. |
 | `--allow-platformctl-uid` | none | Peer UID that may authenticate as `platformctl`. Repeatable. |
+| `--socket-group` | none (socket is `0600`) | GID to share the control socket with (mode `0660`). Given at most once. |
 
 **Behavior.** The rules, attributes (with `daemonRole=executord`) and exit
 codes are the same as for [`agentd`](#agentd). Query it with
@@ -299,6 +347,7 @@ the capability list as one JSON document on stdout. The document contains:
 
 ```text
 platformctl capabilities [--server-role ROLE] [--socket PATH] [--timeout DURATION]
+                         [--server-uid UID] [--socket-group GID]
 ```
 
 | Flag | Default | Meaning |
@@ -306,6 +355,8 @@ platformctl capabilities [--server-role ROLE] [--socket PATH] [--timeout DURATIO
 | `--server-role` | `platformd` | Role the server must authenticate as: `platformd`, `agentd` or `executord`. |
 | `--socket` | the role's socket | Control socket path. Canonical and absolute. Defaults to `/run/pi-platform/platformd.sock`, `/run/pi-platform/agentd.sock` or `/run/pi-platform/executord.sock` for the selected role. |
 | `--timeout` | `30s` | Request timeout. Must be greater than 0 and at most `5m`. |
+| `--server-uid` | none | UID that must own the socket and serve it. Without it, the observed socket owner is accepted. |
+| `--socket-group` | none | GID the socket may be shared with. Without it, only a `0600` socket is accepted. |
 
 **Server role.** The server must authenticate as the role given by
 `--server-role`. `platformd` and `platformd-dev` both identify as `platformd`.
@@ -332,7 +383,9 @@ doctor report as JSON on stdout. The probes are:
 platformctl doctor [--config PATH] [--profile NAME] [--release-manifest PATH]
                    [--release-trust-roots PATH] [--platformd-socket PATH]
                    [--agentd-socket PATH] [--executord-socket PATH]
-                   [--uds-timeout DURATION]
+                   [--uds-timeout DURATION] [--platformd-uid UID]
+                   [--agentd-uid UID] [--executord-uid UID]
+                   [--control-socket-group GID]
 ```
 
 | Flag | Default | Meaning |
@@ -345,6 +398,8 @@ platformctl doctor [--config PATH] [--profile NAME] [--release-manifest PATH]
 | `--agentd-socket` | `/run/pi-platform/agentd.sock` | Socket expected to answer as `AGENTD`. |
 | `--executord-socket` | `/run/pi-platform/executord.sock` | Socket expected to answer as `EXECUTORD`. |
 | `--uds-timeout` | `30s` | Total budget for the socket probe. Must be greater than 0 and at most `30s`. |
+| `--platformd-uid`, `--agentd-uid`, `--executord-uid` | none | UID that must own and serve that daemon's socket. Without it, the observed socket owner is accepted. |
+| `--control-socket-group` | none | GID the three sockets may be shared with. Without it, only `0600` sockets are accepted. |
 
 The three socket paths must be distinct, canonical and absolute, at most 107
 bytes, and free of control characters.

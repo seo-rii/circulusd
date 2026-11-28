@@ -5,7 +5,11 @@
 // no command enables it.
 //
 // The server authenticates each connection by its SO_PEERCRED UID and allows
-// that UID only the protocol roles configured for it. Handshake requires the
+// that UID only the protocol roles configured for it. The socket is owner-only
+// (0600) unless the server is given a socket group, which makes it 0660 so
+// peers under other UIDs can reach it; the UID check still decides admission.
+// A client accepts group access only for the group it expects and can pin the
+// socket owner to the expected server UID. Handshake requires the
 // peer to support protocol version 1.0, the same descriptor digest and a
 // 32-byte client nonce. It returns a nonce proof and an HMAC-signed session
 // token, bound to the peer UID and role, that expires after five minutes.
