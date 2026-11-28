@@ -9,7 +9,7 @@ the results recorded in [`acceptance.md`](acceptance.md) come from local runs.
 
 ## Toolchain
 
-`.tool-versions` pins Go 1.25.3, Node.js 24.1.0, pnpm 10.30.0 and protoc
+`.tool-versions` pins Go 1.26.9, Node.js 24.1.0, pnpm 10.30.0 and protoc
 3.21.12. The root `package.json` requires Node.js 24.1.0 or later. Python 3 runs
 the API contract checker and some script tests. Use Python 3.11 or later,
 because `scripts/tests/test_isolated_codex_test.py` imports `tomllib`.
@@ -32,7 +32,7 @@ pnpm install --frozen-lockfile
 | Lint | `pnpm lint` | `oxlint --deny-warnings` over `packages`, `workers` and `harness`. |
 | API contract checker | `python3 api/proto/check_contract.py` | Needs `protoc` and the Python `protobuf` package. |
 | Contract checker tests | `python3 -m unittest api.proto.check_contract_test` | Run from the repository root. |
-| Script tests (Node) | `node --test scripts/tests/prepare-native-*.test.mjs` | Needs `pnpm install` (esbuild). |
+| Script tests (Node) | `node --test scripts/tests/prepare-native-*.test.mjs scripts/tests/update-rpc-digests.test.mjs` | Needs `pnpm install` (esbuild). |
 | Script tests (Python) | `python3 scripts/tests/test_isolated_codex_test.py` | Tests `scripts/test-isolated-codex.py`. |
 | Native celld fork | see [`deploy/native-celld/README.md`](../deploy/native-celld/README.md) | Python, Node and Rust checks. |
 | Live gates | environment variables in [Opt-in live gates](#opt-in-live-gates) | Skipped unless selected. |
@@ -139,11 +139,13 @@ schema test classes in `check_contract_test.py` are skipped.
 ```sh
 node --test scripts/tests/prepare-native-pi.test.mjs \
   scripts/tests/prepare-native-state-app.test.mjs \
-  scripts/tests/prepare-native-storage.test.mjs
+  scripts/tests/prepare-native-storage.test.mjs \
+  scripts/tests/update-rpc-digests.test.mjs
 ```
 
-These test the `scripts/prepare-native-*.mjs` preparation tools. They import
-`esbuild` from the root dependencies.
+The first three test the `scripts/prepare-native-*.mjs` preparation tools and
+import `esbuild` from the root dependencies. `update-rpc-digests.test.mjs`
+tests `workers/state-app/scripts/update-rpc-digests.mjs`.
 
 `scripts/tests/native-rpc-output-gate.test.mjs` runs the celld JavaScript
 harness from a patched native celld checkout. Set
@@ -183,7 +185,9 @@ UPDATE_ADMISSION_PLAN_FIXTURE=1 pnpm --filter @circulusd/state-app test
 go test -count=1 ./internal/stateappclient ./internal/stateappadmission ./internal/enginegenesis
 ```
 
-The other fixtures in that directory have no update switch.
+The other fixtures in that directory have no test-time update switch. Their
+host RPC schema digests and MACs are rewritten by `update:rpc-digests` (see
+[State-app host RPC schema digests](#state-app-host-rpc-schema-digests)).
 
 Two other generated files have their own commands:
 
@@ -287,12 +291,20 @@ it with `rpc.ts`. It also compares `rpc.ts` with its own
 - the cross-language fixtures
   `packages/protocol-types/fixtures/state-app-*.json`.
 
-To find every pin, run `git grep` with the old hex value. The fixtures
-`state-app-admission`, `state-app-blob-ingress`, `state-app-broker-ingress`,
-`state-app-ingress` and `state-app-admission-plan` embed the digest inside
-their request and response CBOR and MACs. A text replacement therefore leaves
-them inconsistent: their CBOR and MAC fields must be recomputed. Only the
-admission-plan fixture has an update switch (`UPDATE_ADMISSION_PLAN_FIXTURE`).
+Do not edit these pins by hand. The fixtures `state-app-admission`,
+`state-app-blob-ingress`, `state-app-broker-ingress`, `state-app-ingress` and
+`state-app-admission-plan` embed the digest inside their request and response
+CBOR and MACs, so a text replacement leaves them inconsistent. After changing a
+schema source, run
+
+```sh
+pnpm --filter @circulusd/state-app update:rpc-digests
+pnpm --filter @circulusd/state-app check:rpc-digests
+```
+
+`update:rpc-digests` rewrites every pinned copy listed above and recomputes the
+signed fixtures' response MACs. `check:rpc-digests` changes nothing and exits
+`1` if any pin is stale.
 
 The `ingressSchemaDigest`, `dispatchStartIngressSchemaDigest` and
 `blobIngressSchemaDigest` constants in the same Go files are separate values.
