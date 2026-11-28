@@ -938,10 +938,16 @@ export function createPiAgentCoreFactory(
       }
 
       if (context.input.kind === "tool_settlements") {
+        // The engine stops a batch at its first non-success settlement, so a
+        // shorter prefix is expected only when it ends with that failure.
+        const results = context.input.results;
+        const stoppedAtFailure = results.length > 0 &&
+          results.length < state.pendingToolCalls.length &&
+          results[results.length - 1]!.settlement.kind !== "success";
         if (
           state.phase !== "waiting_tools" ||
           state.pendingToolCalls.length === 0 ||
-          context.input.results.length !== state.pendingToolCalls.length
+          (results.length !== state.pendingToolCalls.length && !stoppedAtFailure)
         ) {
           return {
             kind: "turn_error",
