@@ -935,9 +935,11 @@ func validateAccess(access AccessContext) error {
 			return ErrInvalidRequest
 		}
 	}
+	// Handles and recovery bindings compare AccessContext by value, so the
+	// deadline must already be in its canonical UTC, monotonic-free form.
 	if validateBoundedText(access.Permission, false) != nil ||
 		validateBoundedText(access.ServiceBinding, false) != nil || access.AuthorityExpiresAt.IsZero() ||
-		!access.AuthorityExpiresAt.Equal(access.AuthorityExpiresAt.Round(0).UTC()) {
+		access.AuthorityExpiresAt != access.AuthorityExpiresAt.Round(0).UTC() {
 		return ErrInvalidRequest
 	}
 	return nil

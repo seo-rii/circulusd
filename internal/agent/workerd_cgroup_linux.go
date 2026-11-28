@@ -697,9 +697,16 @@ func parseWorkerdCgroupCounters(value string) (map[string]uint64, error) {
 			return nil, fmt.Errorf("%w: malformed cgroup counter line", errWorkerdCgroupContract)
 		}
 		name := line[:separator]
-		for _, character := range name {
-			if (character < 'a' || character > 'z') && (character < '0' || character > '9') && character != '_' {
+		// Kernel counter names may be dotted (cpu.stat core_sched.force_idle_usec);
+		// each dot-separated segment must be non-empty.
+		for _, segment := range strings.Split(name, ".") {
+			if segment == "" {
 				return nil, fmt.Errorf("%w: malformed cgroup counter name", errWorkerdCgroupContract)
+			}
+			for _, character := range segment {
+				if (character < 'a' || character > 'z') && (character < '0' || character > '9') && character != '_' {
+					return nil, fmt.Errorf("%w: malformed cgroup counter name", errWorkerdCgroupContract)
+				}
 			}
 		}
 		if _, duplicate := counters[name]; duplicate {
