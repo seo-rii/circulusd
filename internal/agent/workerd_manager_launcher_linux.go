@@ -4,11 +4,16 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"slices"
 
 	"github.com/hancomac/circulusd/internal/identity"
 )
+
+// ErrUnsupportedOuterIsolation reports a placement profile whose outer
+// isolation the launcher cannot enforce.
+var ErrUnsupportedOuterIsolation = errors.New("agent: launcher does not support the requested outer isolation")
 
 type workerdEnsureLauncher interface {
 	Ensure(context.Context, WorkerdEnsureRequest) (*WorkerdShardHandle, error)
@@ -58,6 +63,11 @@ func (launcher *WorkerdManagerLauncher) Start(ctx context.Context, spec ShardSpe
 	}
 	if spec.AgentInstanceID.Kind() != identity.Process || spec.ShardID == "" || spec.ShardGeneration == 0 {
 		return nil, ErrInvalidRequest
+	}
+	// This adapter starts plain host workerd processes. Any outer isolation
+	// it cannot provide is refused rather than silently downgraded.
+	if spec.Profile.OuterIsolation != IsolationNone {
+		return nil, ErrUnsupportedOuterIsolation
 	}
 	handle, err := launcher.launcher.Ensure(ctx, WorkerdEnsureRequest{
 		AgentInstanceID: spec.AgentInstanceID,
