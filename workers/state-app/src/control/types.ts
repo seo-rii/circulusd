@@ -20,7 +20,9 @@ export type ControlPermission =
   | "generation.read"
   | "generation.rotate"
   | "audit.read"
-  | "audit.append";
+  | "audit.append"
+  | "audit.checkpoint"
+  | "audit.prune";
 
 export type ControlSubjectKind = "tenant" | "user" | "workspace" | "session";
 
@@ -299,12 +301,25 @@ export type AuditCommandOutcome = {
   readonly hash: Digest;
 };
 
+/**
+ * The last chain point removed by a prune. Retained entries start right after
+ * it, and chain verification of the retained segment starts from its hash.
+ * `throughSequence` is 0 (and `throughHash` the genesis hash) before any prune.
+ */
+export interface AuditRetentionBase {
+  throughSequence: number;
+  throughHash: Digest;
+}
+
 export interface AuditAggregateState {
   schemaVersion: typeof CONTROL_STATE_SCHEMA_VERSION;
   tenantId: string;
   sequence: number;
   headHash: Digest;
+  retention: AuditRetentionBase;
+  /** Retained entries, sequences retention.throughSequence + 1 through sequence. */
   entries: AuditEntry[];
+  /** Idempotency receipts of the retained entries, in the same order. */
   commandReceipts: ControlCommandReceipt<AuditCommandOutcome>[];
 }
 
@@ -321,7 +336,97 @@ export interface AppendAuditEventCommand {
   readonly event: AuditEventInput;
 }
 
-export type AuditCommand = AppendAuditEventCommand;
+/**
+ * An Ed25519 signature over auditCheckpointSigningMessage() for the chain
+ * point (throughSequence, throughHash). The cell checks the signature against
+ * the supplied public key; whether keyId and publicKey belong to a trusted
+ * checkpoint signer is decided by the auditor that later reads the chain.
+ */
+export interface AuditCheckpointAttestation {
+  readonly throughSequence: number;
+  readonly throughHash: Digest;
+  readonly keyId: string;
+  readonly publicKey: Uint8Array;
+  readonly signature: Uint8Array;
+}
+
+/** Records a signed checkpoint of a retained chain point as a chain entry. */
+export interface RecordAuditCheckpointCommand {
+  readonly kind: "record_audit_checkpoint";
+  readonly commandId: string;
+  readonly expectedSequence: number;
+  readonly now: number;
+  readonly authority: ControlAuthoritySnapshot;
+  readonly checkpoint: AuditCheckpointAttestation;
+}
+
+/**
+ * Removes the retained entries through throughSequence, which the checkpoint
+ * entry at checkpointSequence must cover, and records the prune as a chain
+ * entry. Their command receipts leave the replay window with them.
+ */
+export interface PruneAuditPrefixCommand {
+  readonly kind: "prune_audit_prefix";
+  readonly commandId: string;
+  readonly expectedSequence: number;
+  readonly now: number;
+  readonly authority: ControlAuthoritySnapshot;
+  readonly checkpointSequence: number;
+  readonly throughSequence: number;
+  readonly throughHash: Digest;
+}
+
+export type AuditCommand =
+  | AppendAuditEventCommand
+  | RecordAuditCheckpointCommand
+  | PruneAuditPrefixCommand;
+
+/**
+ * A page of retained entries, or "pruned" when the page would start inside
+ * the pruned prefix. Both carry the retention base the retained chain is
+ * verified from.
+ */
+export type AuditReadResult =
+  | {
+      readonly kind: "entries";
+      readonly retention: AuditRetentionBase;
+      readonly entries: AuditEntry[];
+    }
+  | {
+      readonly kind: "pruned";
+      readonly retention: AuditRetentionBase;
+    };
+
+export interface AuditCheckpointSummary {
+  readonly sequence: number;
+  readonly throughSequence: number;
+  readonly throughHash: Digest;
+}
+
+/**
+ * normal below 80% of the ordinary append limit, warning from 80%, critical
+ * from 95%: a checkpoint and prune is due before appends start to fail.
+ */
+export type AuditCapacityPressure = "normal" | "warning" | "critical";
+
+export interface AuditCapacity {
+  readonly encodedBytes: number;
+  readonly appendLimitEncodedBytes: number;
+  readonly maximumEncodedBytes: number;
+  readonly items: number;
+  readonly appendLimitItems: number;
+  readonly maximumItems: number;
+  readonly pressure: AuditCapacityPressure;
+}
+
+export interface AuditStatus {
+  readonly sequence: number;
+  readonly headHash: Digest;
+  readonly retention: AuditRetentionBase;
+  readonly retainedEntries: number;
+  readonly latestCheckpoint: AuditCheckpointSummary | null;
+  readonly capacity: AuditCapacity;
+}
 
 export interface ApplyAuditCommandResult {
   readonly state: AuditAggregateState;

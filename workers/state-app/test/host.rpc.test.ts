@@ -26,45 +26,47 @@ const MEBIBYTE = 1_048_576;
 
 const GOLDEN_SCHEMA_DIGESTS = {
   "session.initialize":
-    "sha256:7b388010b09956ff30540bb38a0dcdadcb27711046044e4366b683d9a38ead5c",
+    "sha256:2e261ab1bbe0bc0f080fb2d7c8e5ff8fb518246cf28cdb1ad087e75e3adf7f5a",
   "session.execute":
-    "sha256:b9efd8d3259646ae3d0a4240f22f32c0ea5a5acebe1e78d646ccf9499956ff86",
+    "sha256:72a3d41ca68b9e238b77b14c15394db1bdb381284947fc481a6459e18d0b7a2a",
   "session.read":
-    "sha256:b3fa10b637481598ecb1bb6bb114091c4d26bc3fbe03da749a490445807cc88a",
+    "sha256:99f4ffe3e70ab0e872ca02f6681b761c504cd608a07536d7482c4d47dac8c624",
   "session.read-blob":
-    "sha256:c9a8356d0127c9719c34cead04853db38893ea301b7df56c4a10f98baf3809ec",
+    "sha256:c403567728b1a119e653b18c1e930bc082d671fa5f08565954a0e17f789e73d0",
   "session.read-events":
-    "sha256:52d7b0ce9d1a83753b05e8c590c5344746630322c195c8d27ddb955ca8282af5",
+    "sha256:200d95b0f196c79f88faba93b5b3d4a5d82acd33e5b267159e36e3f573bb0866",
   "workspace.initialize":
-    "sha256:354b3ec0d3630dbb813aa5730b4c0061c8aeeb352762baf48b8898ca216cde63",
+    "sha256:5addf11894a4dd7a6dbf41854edcab5ae0df4209490c66fc1b5d29a874de1a21",
   "workspace.execute":
-    "sha256:bd18564a421d44969f422d6ab42ee8689c39e65537392dbeb8aef9c7ea265800",
+    "sha256:3ce7fe6c0a1a3100d0530f590de7878990c9f8f17fd23f6955525ffca8f914c4",
   "workspace.lookup-invocation":
-    "sha256:05a518face47a1e708bde137c17b4f93999756beb805963eebbe729717affb8f",
+    "sha256:4981a9a941690440e45cfb83bf183019d5f32326ac018b46453503c7e10db626",
   "user.initialize":
-    "sha256:8f2b7b46798b2cea14ece9ecfc58bd0bea78c74bf89980e0cb188bfb49e1a2e3",
+    "sha256:1971fa8c78b3d636fb83b703b526ae892b67397ac13a1fff14cd7f071287ce27",
   "user.execute":
-    "sha256:a1d6e109d42aba29d6fe921754d287c0964fc770d80df4eed4d0ff88cbd5ef44",
+    "sha256:c6aada62c58a5285b1ea05769e9a03cf077076039bb76e637252182163fd4ce3",
   "user.read":
-    "sha256:01702734e0ac40723b4a794f633ee693be38d6abd5bb49051fc71b4324e4aaad",
+    "sha256:8da6b66426b9de4896e7be4711adc4dbedbaaabaa17a9c113b266b5eae753479",
   "extension-state.initialize":
-    "sha256:1f2af44d8103304db5d0140aa29cae7835cef05503ccfde87277de629b8e73ff",
+    "sha256:8398b09f8e461342795f9f19cca3eb46b48fd6fae1c53f782297a9aa12eb4503",
   "extension-state.execute":
-    "sha256:ccee968cf8f08ee1f5abcd801abd43b725db5b7e0a5756312110a77883faaeba",
+    "sha256:f2987b4a70bbe0819f7afa45d8608b5f3a33d80f924c1029705539e8718ea508",
   "extension-state.read":
-    "sha256:c46768ad180f2e9203cf5f240b5b4df93fcf65ec0634f06317a701f79b43d8c5",
+    "sha256:d25d16d6856e73feca0fe6f2532fa3a2f56d055599c79912a82160cfe1a23910",
   "capability-generation.initialize":
-    "sha256:7ab0ff6f0b87b77e927ac05a93c4af2c7d543b289777a84eceedd3d02d6dc24e",
+    "sha256:69993bbb01236e6d0dee0a43d7810a14b3034aa96f89a2c94f3ca3b8bbddaf15",
   "capability-generation.execute":
-    "sha256:2d8463e3713e3302c739017e85de853970694a1b136ae05ecbb573600f36219d",
+    "sha256:df362d78905cd05bf9d5e99778aa62b4882fe366ed33fc861e4d80920216187d",
   "capability-generation.assert-current":
-    "sha256:13bbac9594c302ac998c796de00cf8cd071583f317a537ed2e13a18c4a526c8e",
+    "sha256:89142355eaef53493eb9e7f86cf24c8b5e94bb026b74e67e76c5916ef5e7fbfa",
   "audit.initialize":
-    "sha256:b36cbbd46d89646ba34029a5fcd011cd95e5b63f1dcb4ac687dce1d1a22f5738",
+    "sha256:e12bee9dfe795df6f7c3d2979ad9ffe629eee315450a95280141ca95f48a4ff1",
   "audit.execute":
-    "sha256:d2dbf8ed43c08df9bbe50fc950efd1d00b190951e4a39612a31c42380b46a30a",
+    "sha256:dd8235555da1cd9cd806dcddb73a1f0a992e0d7bda7d5fbf68af585fcd6b566c",
   "audit.read":
-    "sha256:ee187a98b29cb30ef4bb04ca0a91a29d50618a639004c08c758a94b6ceefe4dc",
+    "sha256:b62945f40b58e04292572bf1dbe1d7771ed1a67caa81be13b5d891bdf13f4868",
+  "audit.status":
+    "sha256:980c9133131994f4d77338d9486a8ceaad5c2d023b1f53f69ddef4b30b00945b",
 } as const satisfies Record<HostRpcOperation, `sha256:${string}`>;
 
 function requestEnvelope(
@@ -112,8 +114,8 @@ describe("state host RPC contracts", () => {
     }
   });
 
-  it("pins 20 separated operation schemas and explicit request/response limits", () => {
-    expect(HOST_RPC_OPERATIONS).toHaveLength(20);
+  it("pins 21 separated operation schemas and explicit request/response limits", () => {
+    expect(HOST_RPC_OPERATIONS).toHaveLength(21);
     expect(HOST_RPC_CONTRACTS).toEqual(
       expect.objectContaining(
         Object.fromEntries(
@@ -130,7 +132,7 @@ describe("state host RPC contracts", () => {
     expect(
       new Set(HOST_RPC_OPERATIONS.map((operation) =>
         HOST_RPC_CONTRACTS[operation].schemaDigest)),
-    ).toHaveLength(20);
+    ).toHaveLength(21);
 
     for (const operation of HOST_RPC_OPERATIONS) {
       const contract = HOST_RPC_CONTRACTS[operation];

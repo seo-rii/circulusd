@@ -74,6 +74,31 @@ test("rejects caller proof authority, namespace overrides, invalid policies and 
   ]) { const config = validConfig(); change(config); rejected(fixture(t, config)); }
 });
 
+// A generated key and that key plus the order-two torsion point, as in
+// internal/ed25519key.
+const checkpointKey = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+const mixedOrderKey = "03b5939c1d63adf5410aaf84ecd13a066ab889514141846dbde11596ebb92dd3";
+test("pins only canonical prime-order Audit checkpoint keys as a wrangler var", (t) => {
+  const config = validConfig();
+  config.auditCheckpointKeys = { keys: [{ keyId: "checkpoint-2026-11", publicKeyHex: checkpointKey }] };
+  const input = fixture(t, config), result = run(input);
+  assert.equal(result.status, 0, result.stderr);
+  const wrangler = JSON.parse(readFileSync(path.join(input.output, "wrangler.json")));
+  assert.deepEqual(JSON.parse(wrangler.vars.CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS), config.auditCheckpointKeys);
+  for (const keys of [
+    [], [{ keyId: "checkpoint-2026-11", publicKeyHex: `01${"00".repeat(31)}` }],
+    [{ keyId: "checkpoint-2026-11", publicKeyHex: mixedOrderKey }],
+    [{ keyId: "checkpoint-2026-11", publicKeyHex: checkpointKey.toUpperCase() }],
+    [{ keyId: "Checkpoint", publicKeyHex: checkpointKey }],
+    [{ keyId: "checkpoint-a", publicKeyHex: checkpointKey }, { keyId: "checkpoint-b", publicKeyHex: checkpointKey }],
+    [{ keyId: "checkpoint-2026-11", publicKeyHex: checkpointKey, extra: true }],
+  ]) {
+    const invalidConfig = validConfig();
+    invalidConfig.auditCheckpointKeys = { keys };
+    rejected(fixture(t, invalidConfig));
+  }
+});
+
 test("rejects credential aliases across all current/previous ingress roles and native storage", (t) => {
   for (const change of [
     (c) => { c.ingressCredentials.broker.current.keyId = c.ingressCredentials.read.current.keyId; },
@@ -107,6 +132,7 @@ test("retains private exact graph files and digest-only metadata without overwri
   assert.deepEqual(wrangler.migrations[0].new_sqlite_classes, classNames);
   assert.deepEqual(JSON.parse(wrangler.vars.CIRCULUSD_STATE_ADMISSION_POLICY), input.config.admissionPolicy);
   assert.deepEqual(JSON.parse(wrangler.vars.CIRCULUSD_STATE_BROKER_POLICY), input.config.brokerPolicy);
+  assert.equal(Object.hasOwn(wrangler.vars, "CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS"), false);
   assert.deepEqual(wrangler.compatibility_flags, ["js_rpc"]);
   assert.equal(manifest.bundleDigest, digest(bundle));
   assert.equal(manifest.configurationDigest, digest(readFileSync(input.configuration)));
