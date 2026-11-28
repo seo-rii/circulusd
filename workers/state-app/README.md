@@ -53,7 +53,9 @@ deployed to celld. The Worker entry is `src/host/worker.ts`, and
   `scripts/generate-rpc-digests.mjs` from the files in its
   `SCHEMA_SOURCE_FILES` list. `test/host.rpc.test.ts` checks the digests
   against `src/host/rpc.ts`, and other tests, Go constants and fixtures also
-  pin them. Editing any listed source changes every digest.
+  pin them. Editing any listed source changes every digest; run
+  `update:rpc-digests` to rewrite every pinned copy and fixture MAC, and
+  `check:rpc-digests` to confirm they are current.
 
 ## Test
 
@@ -62,6 +64,8 @@ pnpm --filter @circulusd/state-app test                  # vitest, runs in Node
 pnpm --filter @circulusd/state-app check                 # tsc
 pnpm --filter @circulusd/state-app check:worker-types    # wrangler types --check
 pnpm --filter @circulusd/state-app generate:rpc-digests  # print current host RPC digests
+pnpm --filter @circulusd/state-app update:rpc-digests    # rewrite pinned digests and fixture MACs
+pnpm --filter @circulusd/state-app check:rpc-digests     # fail if any pinned digest is stale
 pnpm --filter @circulusd/state-app types:worker          # regenerate worker-configuration.d.ts
 ```
 

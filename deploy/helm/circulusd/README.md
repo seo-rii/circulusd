@@ -1,7 +1,8 @@
 # circulusd Helm chart (development/reference only)
 
-This chart runs the circulusd control-plane daemons as one privilege-separated
-`DaemonSet` (one pod per selected node):
+This chart runs the circulusd control-plane daemons as one `DaemonSet` (one
+pod per selected node). All three daemons currently run as the same UID and
+share one control-socket directory, so this is not service isolation:
 
 - `platformd-dev` or `platformd`
 - `agentd`
