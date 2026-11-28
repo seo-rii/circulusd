@@ -9,11 +9,9 @@ import (
 	"fmt"
 	"regexp"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/celld"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -41,7 +39,7 @@ func wireOptions(limit int) canonical.Options {
 }
 
 func validIdentifier(value string) bool {
-	if value == "" || len(value) > 256 || !utf8.ValidString(value) || !norm.NFC.IsNormalString(value) {
+	if value == "" || len(value) > 256 || !canonical.IsCanonicalText(value) {
 		return false
 	}
 	for _, r := range value {

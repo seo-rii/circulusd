@@ -5,12 +5,11 @@ import (
 	"errors"
 	"reflect"
 	"unicode"
-	"unicode/utf8"
 
+	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/dependency"
 	"github.com/hancomac/circulusd/internal/identity"
 	"github.com/hancomac/circulusd/internal/sessionevent"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -391,8 +390,7 @@ func validateSessionPublicEventPage(
 }
 
 func validSessionProtocolIdentifier(value string) bool {
-	if value == "" || len(value) > maximumSessionIdentifierBytes || !utf8.ValidString(value) ||
-		!norm.NFC.IsNormalString(value) {
+	if value == "" || len(value) > maximumSessionIdentifierBytes || !canonical.IsCanonicalText(value) {
 		return false
 	}
 	for _, character := range value {

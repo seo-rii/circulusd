@@ -14,8 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/broker"
+	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/identity"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -602,8 +602,8 @@ func validateDispatchCore(dispatch broker.DispatchPermit, requireOpaque bool) er
 		dispatch.EventSequence == 0 || !dispatch.Durable {
 		return ErrInvalidCommand
 	}
-	if parent := dispatch.ParentOperation; parent != "" && (len(parent) > 256 || !utf8.ValidString(parent) ||
-		!norm.NFC.IsNormalString(parent) || strings.IndexFunc(parent, unicode.IsControl) >= 0) {
+	if parent := dispatch.ParentOperation; parent != "" && (len(parent) > 256 || !canonical.IsCanonicalText(parent) ||
+		strings.IndexFunc(parent, unicode.IsControl) >= 0) {
 		return ErrInvalidCommand
 	}
 	return nil

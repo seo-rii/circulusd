@@ -7,12 +7,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"unicode"
-	"unicode/utf8"
 
 	v1 "github.com/hancomac/circulusd/api/generated/circulus/v1alpha"
 	"github.com/hancomac/circulusd/internal/broker"
 	"github.com/hancomac/circulusd/internal/canonical"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -205,7 +203,7 @@ func identifier(value canonical.Value) (string, bool) {
 }
 func boundedString(value canonical.Value, maximum int) (string, bool) {
 	s, ok := value.(string)
-	if !ok || len(s) == 0 || len(s) > maximum || !utf8.ValidString(s) || !norm.NFC.IsNormalString(s) {
+	if !ok || len(s) == 0 || len(s) > maximum || !canonical.IsCanonicalText(s) {
 		return "", false
 	}
 	for _, r := range s {

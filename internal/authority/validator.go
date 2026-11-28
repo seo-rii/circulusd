@@ -11,9 +11,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
-	"golang.org/x/text/unicode/norm"
+	"github.com/hancomac/circulusd/internal/canonical"
 )
 
 const authorityMACDomain = "circulusd.turn-authority.v2\x00"
@@ -590,8 +589,7 @@ func validProtocolText(value string, optional bool) bool {
 	if value == "" {
 		return optional
 	}
-	if len(value) > 256 || !utf8.ValidString(value) ||
-		!norm.NFC.IsNormalString(value) || strings.TrimSpace(value) != value {
+	if len(value) > 256 || !canonical.IsCanonicalText(value) || strings.TrimSpace(value) != value {
 		return false
 	}
 	for _, character := range value {
