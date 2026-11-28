@@ -2,6 +2,7 @@ import {
   ProtocolValidationError,
   digestStructuredValue,
   encodeCanonicalCbor,
+  isCanonicalText,
   normalizeProtocolValue,
   parseDigest,
   type Digest,
@@ -253,7 +254,7 @@ function assertCanonicalStrings(value: unknown, field: string): void {
       continue;
     }
     if (typeof current.value === "string") {
-      if (current.value !== current.value.normalize("NFC")) {
+      if (!isCanonicalText(current.value)) {
         controlError("INVALID_ARGUMENT", `${current.field} must be NFC-normalized`);
       }
       continue;
@@ -272,7 +273,7 @@ function assertCanonicalStrings(value: unknown, field: string): void {
       continue;
     }
     for (const key of Object.keys(current.value)) {
-      if (key !== key.normalize("NFC")) {
+      if (!isCanonicalText(key)) {
         controlError("INVALID_ARGUMENT", `${current.field} has a non-NFC field name`);
       }
       pending.push({

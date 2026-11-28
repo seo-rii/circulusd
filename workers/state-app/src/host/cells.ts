@@ -16,6 +16,7 @@ import {
   type StoredSessionCommandOutcome,
   type SessionPublicEventReplay,
   type SessionApplyContext,
+  type SessionTurnLeasePolicy,
   type ApplySessionCommandResult,
 } from "../session/index.ts";
 import {
@@ -349,7 +350,7 @@ interface AuditEntriesQuery extends AuthorizedControlQuery {
 export class SessionCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
   private readonly brokerPolicy: SessionBrokerPolicy | null;
-  private readonly admissionTTLms: number | null;
+  private readonly turnLeasePolicy: SessionTurnLeasePolicy | null;
   private readonly admissionClock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     SessionAggregateState,
@@ -367,12 +368,17 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
     clock: () => number = Date.now,
   ) {
     super(state, environment);
-    this.admissionTTLms = sessionAdmissionHostPolicy(environment.CIRCULUSD_STATE_ADMISSION_POLICY);
+    const turnLeasePolicy = sessionAdmissionHostPolicy(environment.CIRCULUSD_STATE_ADMISSION_POLICY);
+    this.turnLeasePolicy = turnLeasePolicy;
     this.admissionClock = clock;
     this.brokerPolicy = sessionBrokerHostPolicy(environment.CIRCULUSD_STATE_BROKER_POLICY);
     this.kernel = new TransactionalAggregateKernel(
       state,
-      sessionAdapter,
+      turnLeasePolicy === null ? sessionAdapter : {
+        ...sessionAdapter,
+        // Lease grants at activation and renewals use only this trusted policy.
+        apply: (current, command, context) => applySessionCommand(current, command, { ...context, turnLeasePolicy }),
+      },
       cellRoute(state, environment, "SESSION_CELL"),
       clock,
       sessionHistoryCompanion,
@@ -390,7 +396,7 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
 
   planSessionTurnAdmission(request: unknown): Promise<HostRpcResponse<unknown>> {
     return invokeHostRpc("session.execute", request, parseSessionAdmissionPlanningRequest, async (input) => {
-      const ttl = this.admissionTTLms;
+      const ttl = this.turnLeasePolicy?.turnLeaseTTLms ?? null;
       if (ttl === null) sessionError("FAILED_PRECONDITION", "trusted Session admission policy is unavailable");
       return this.kernel.query(input, async (state, query, context) => {
         assertSessionAdmissionPlanningAuthority(state, query);

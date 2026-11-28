@@ -10,6 +10,7 @@ import { parseArgs } from "node:util";
 import fc from "fast-check";
 import { decodeCanonicalCbor, encodeCanonicalCbor } from "../../packages/protocol-types/src/cbor.ts";
 import { ProtocolValidationError } from "../../packages/protocol-types/src/errors.ts";
+import { normalizeCanonicalText } from "../../packages/protocol-types/src/text.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const { values: args } = parseArgs({
@@ -61,10 +62,50 @@ const scalar = fc.oneof(
   fc.oneof(fc.integer({ min: 0, max: 0xd7ff }), fc.integer({ min: 0xe000, max: 0x10ffff }))
     .map((point) => String.fromCodePoint(point)),
 );
+// Code points assigned after Unicode 15.0.0, which canonical text treats as
+// unassigned: Todhri, Tulu-Tigalari, Gurung Khema and Kirat Rai (with their
+// Unicode 16 compositions), the Unicode 16 Arabic mark U+0897 and emoji.
+const postUnicode15 = fc.oneof(
+  fc.constantFrom("\u{105D2}\u0307", "\u{105C9}", "\u{11382}\u{113C9}", "\u{1611E}\u{1611E}",
+    "\u{16D63}\u{16D67}", "\u0897", "\u{1FAE9}"),
+  fc.oneof(fc.integer({ min: 0x105c0, max: 0x105ff }), fc.integer({ min: 0x11380, max: 0x113ff }),
+    fc.integer({ min: 0x16100, max: 0x1613f }), fc.integer({ min: 0x16d40, max: 0x16d7f }))
+    .map((point) => String.fromCodePoint(point)),
+);
+// Runs around the 30 non-starter limit. The bases count non-starters of their
+// own (composed letters, Hangul syllables, U+00A8), and the marks include ones
+// with a zero combining class that x/text counts (Jamo V and T, U+0BBE) and
+// ones whose decompositions hold two marks (U+0344).
+const nonStarterRun = fc.tuple(
+  fc.constantFrom("", "a", "\u00e1", "\u01d6", "\uac00", "\uac01", "\u00a8", "\u0b95", "\u{10041}",
+    "\u{105D2}", "\u0897"),
+  fc.array(fc.constantFrom("\u0301", "\u0316", "\u0307", "\u0344", "\u1161", "\u11a8", "\uff9e",
+    "\u0bbe", "\u{1D165}", "\u0897", "\u034f"), { minLength: 24, maxLength: 34 }),
+).map(([base, marks]) => `${base}${marks.join("")}`);
 const textArbitrary = fc.oneof(
   fc.constantFrom("", "__proto__", "constructor", "prototype", "toString", "\ufeff", "e\u0301", "é"),
   fc.array(scalar, { maxLength: 12 }).map((characters) => characters.join("")),
+  fc.array(fc.oneof(scalar, postUnicode15), { maxLength: 12 }).map((characters) => characters.join("")),
+  nonStarterRun,
 );
+
+function canonicalKey(key) {
+  try { return normalizeCanonicalText(key); } catch { return key; }
+}
+
+// Reports whether every text in a generated value has a canonical form.
+function encodable(value) {
+  switch (value.kind) {
+    case "text": return isEncodableText(value.text);
+    case "array": return value.items.every(encodable);
+    case "map": return value.entries.every((entry) => isEncodableText(entry.key) && encodable(entry.value));
+    default: return true;
+  }
+}
+
+function isEncodableText(text) {
+  try { normalizeCanonicalText(text); return true; } catch { return false; }
+}
 const leafArbitrary = fc.oneof(
   fc.constant({ kind: "null" }),
   fc.boolean().map((boolean) => ({ kind: "boolean", boolean })),
@@ -80,7 +121,7 @@ function valueArbitrary(depth) {
   return fc.oneof(leafArbitrary,
     fc.array(child, { maxLength: 4 }).map((items) => ({ kind: "array", items })),
     fc.uniqueArray(fc.record({ key: textArbitrary, value: child }),
-      { maxLength: 4, selector: (entry) => entry.key.normalize("NFC") })
+      { maxLength: 4, selector: (entry) => canonicalKey(entry.key) })
       .map((entries) => ({ kind: "map", entries })),
   );
 }
@@ -199,7 +240,9 @@ async function compare(request) {
 const properties = {
   value: fc.asyncProperty(values, optionsArbitrary, async (value, options) => {
     const accepted = await compare({ operation: "value", value, options });
-    if (options === roomy) assert(accepted, "generated bounded canonical value must be accepted");
+    if (options === roomy && encodable(value)) {
+      assert(accepted, "generated bounded canonical value must be accepted");
+    }
   }),
   bytes: fc.asyncProperty(bytes, optionsArbitrary, async (encoded, options) => {
     await compare({ operation: "bytes", hex: Buffer.from(encoded).toString("hex"), options });

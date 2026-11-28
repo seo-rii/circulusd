@@ -1,4 +1,4 @@
-import { isDigest, type Digest } from "@circulusd/protocol-types";
+import { isCanonicalText, isDigest, type Digest } from "@circulusd/protocol-types";
 
 import { sessionError } from "./errors.ts";
 import { assertSessionBrokerAuthority, validateSessionBrokerCommandShape } from "./broker-validation.ts";
@@ -19,7 +19,7 @@ const textEncoder = new TextEncoder();
 // key boundary. This is a lookup guard, not another command schema/parser.
 function lookupIdentifier(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.isWellFormed() &&
-    value === value.normalize("NFC") && textEncoder.encode(value).byteLength <= 256 &&
+    isCanonicalText(value) && textEncoder.encode(value).byteLength <= 256 &&
     !/\p{Cc}/u.test(value);
 }
 
@@ -60,6 +60,7 @@ export function planSessionHistoryReads(
     const kinds: Record<typeof command.operation, SessionBrokerReceiptKind> = {
       "acquire-step": "acquire", "commit-step": "commit", dispatch: "dispatch", "claim-start": "claim",
       confirm: "confirmation", settle: "settlement", block: "block", "prepare-retry": "retry", "settle-recovery": "recovery_settlement",
+      "renew-lease": "renew", "request-abort": "abort", "finalize-abort": "finalize_abort",
     };
     const kind = kinds[command.operation];
     // Claim keys are computed by the trusted host from the exact dispatch proof.

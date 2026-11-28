@@ -67,6 +67,8 @@ test("rejects caller proof authority, namespace overrides, invalid policies and 
     (c) => { c.compatibilityFlags = []; }, (c) => { c.compatibilityFlags = ["nodejs_compat"]; },
     (c) => { c.compatibilityFlags = ["js_rpc", "delete_all_deletes_alarm"]; }, (c) => { c.compatibilityFlags = ["js_rpc", "js_rpc"]; },
     (c) => { c.compatibilityDate = "2026-02-30"; }, (c) => { c.admissionPolicy.turnLeaseTTLms = 300001; },
+    (c) => { c.admissionPolicy.maxTurnWallClockMs = 15000; }, (c) => { c.admissionPolicy.maxTurnWallClockMs = 86400001; },
+    (c) => { c.admissionPolicy.extra = 1; },
     (c) => { c.brokerPolicy.engineStepLimits.maximumEvents = 2; }, (c) => { c.brokerPolicy.preparationTTLms = 0; },
     (c) => { c.nativeStorage.timeoutMs = 30001; }, (c) => { c.nativeStorage.bounds.maxStateBytes = (16 << 20) + 1; },
   ]) { const config = validConfig(); change(config); rejected(fixture(t, config)); }

@@ -47,7 +47,7 @@ function normalize(
   }
   if (typeof value === "string") {
     assertUnicodeScalarString(value, path);
-    return normalizeCanonicalText(value);
+    return normalizeCanonicalText(value, path);
   }
   if (typeof value === "number") {
     if (Object.is(value, -0)) {
@@ -154,7 +154,7 @@ function normalize(
     }
     itemBudget.items += 1;
     assertUnicodeScalarString(key, `${path}.${key}`);
-    const normalizedKey = normalizeCanonicalText(key);
+    const normalizedKey = normalizeCanonicalText(key, `${path}.${key}`);
     if (normalizedKeys.has(normalizedKey)) {
       validationError(path, `duplicate normalized key ${JSON.stringify(normalizedKey)}`);
     }
@@ -652,7 +652,7 @@ export function normalizeStringSet(values: readonly string[]): readonly string[]
     if (typeof value !== "string") {
       validationError(`$[${index}]`, "must be a string");
     }
-    return normalizeCanonicalText(assertUnicodeScalarString(value, `$[${index}]`));
+    return normalizeCanonicalText(assertUnicodeScalarString(value, `$[${index}]`), `$[${index}]`);
   });
   const unique = new Set(normalized);
   if (unique.size !== normalized.length) {

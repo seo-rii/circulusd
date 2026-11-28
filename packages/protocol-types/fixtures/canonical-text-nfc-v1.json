@@ -1,6 +1,7 @@
 {
   "format": "circulusd.canonical-text-nfc.v1-golden",
   "description": "Canonical text is NFC as defined by Unicode 15.0.0. Code points unassigned in Unicode 15.0.0 are normalization boundaries on every runtime.",
+  "nonStarterLimitDescription": "Text in which golang.org/x/text NFC would insert U+034F has no canonical form: a run of more than 30 non-starters, counted per code point from its compatibility decomposition, where a non-starter has a non-zero combining class or combines with the code point before it. A null canonicalHex means encode and decode both reject the input.",
   "unicodeVersion": "15.0.0",
   "unassignedRangesSha256": "452cf5ca157b02b84db4676a1b8e0c19a3b3d9737369500835ed7acebef40b5f",
   "text": [
@@ -141,6 +142,138 @@
       "inputHex": "efbfbef48fbfbf",
       "canonicalHex": "efbfbef48fbfbf",
       "decode": "accept"
+    }
+  ],
+  "nonStarterLimit": [
+    {
+      "name": "ascii-base-and-30-marks",
+      "inputHex": "61cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": "c3a1cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81"
+    },
+    {
+      "name": "ascii-base-and-31-marks",
+      "inputHex": "61cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": null
+    },
+    {
+      "name": "composed-base-and-29-marks",
+      "inputHex": "c3a1cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": "c3a1cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81"
+    },
+    {
+      "name": "composed-base-and-30-marks",
+      "inputHex": "c3a1cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": null
+    },
+    {
+      "name": "plane1-base-and-30-marks",
+      "inputHex": "f0908181cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": "f0908181cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81"
+    },
+    {
+      "name": "plane1-base-and-31-marks",
+      "inputHex": "f0908181cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": null
+    },
+    {
+      "name": "30-marks-without-base",
+      "inputHex": "cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96",
+      "canonicalHex": "cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96"
+    },
+    {
+      "name": "31-marks-without-base",
+      "inputHex": "cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96cc96",
+      "canonicalHex": null
+    },
+    {
+      "name": "two-mark-decompositions-30",
+      "inputHex": "61cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84",
+      "canonicalHex": "c3a4cc81cc88cc81cc88cc81cc88cc81cc88cc81cc88cc81cc88cc81cc88cc81cc88cc81cc88cc81cc88cc81cc88cc81cc88cc81cc88cc81cc88cc81"
+    },
+    {
+      "name": "two-mark-decompositions-32",
+      "inputHex": "61cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84cd84",
+      "canonicalHex": null
+    },
+    {
+      "name": "hangul-lv-and-29-marks",
+      "inputHex": "eab080cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": "eab080cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81"
+    },
+    {
+      "name": "hangul-lv-and-30-marks",
+      "inputHex": "eab080cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": null
+    },
+    {
+      "name": "hangul-lvt-and-28-marks",
+      "inputHex": "eab081cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": "eab081cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81"
+    },
+    {
+      "name": "hangul-lvt-and-29-marks",
+      "inputHex": "eab081cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": null
+    },
+    {
+      "name": "jamo-v-30",
+      "inputHex": "e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1",
+      "canonicalHex": "e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1"
+    },
+    {
+      "name": "jamo-v-31",
+      "inputHex": "e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1e185a1",
+      "canonicalHex": null
+    },
+    {
+      "name": "compatibility-diaeresis-and-29-marks",
+      "inputHex": "c2a8cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": "ce85cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81"
+    },
+    {
+      "name": "compatibility-diaeresis-and-30-marks",
+      "inputHex": "c2a8cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": null
+    },
+    {
+      "name": "halfwidth-voiced-mark-30",
+      "inputHex": "efbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9e",
+      "canonicalHex": "efbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9e"
+    },
+    {
+      "name": "halfwidth-voiced-mark-31",
+      "inputHex": "efbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9eefbe9e",
+      "canonicalHex": null
+    },
+    {
+      "name": "tamil-vowel-sign-30",
+      "inputHex": "e0ae95e0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebe",
+      "canonicalHex": "e0ae95e0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebe"
+    },
+    {
+      "name": "tamil-vowel-sign-31",
+      "inputHex": "e0ae95e0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebee0aebe",
+      "canonicalHex": null
+    },
+    {
+      "name": "cgj-starts-a-new-run",
+      "inputHex": "61cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cd8fcc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": "c3a1cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cd8fcc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81"
+    },
+    {
+      "name": "unicode16-mark-starts-a-new-run",
+      "inputHex": "61cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81e0a297cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81",
+      "canonicalHex": "c3a1cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81e0a297cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81cc81"
+    },
+    {
+      "name": "unicode16-todhri-base-and-30-marks",
+      "inputHex": "f0909792cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87",
+      "canonicalHex": "f0909792cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87"
+    },
+    {
+      "name": "unicode16-todhri-base-and-31-marks",
+      "inputHex": "f0909792cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87cc87",
+      "canonicalHex": null
     }
   ],
   "maps": [

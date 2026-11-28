@@ -13,7 +13,7 @@ const (
 	brokerIngressPath        = "/circulusd/state/v1/session-broker:execute"
 	brokerIngressContentType = "application/vnd.circulusd.state-broker-ingress+cbor"
 	brokerIngressProtocol    = "circulus.state-broker-ingress.v1alpha1"
-	brokerIngressDescriptor  = "circulus.state-broker-ingress.v1alpha1|major=1|minor=0|typed-session-broker|operations=read-turn,lookup-operation,acquire-step,commit-step,dispatch,claim-start,confirm,settle,block,prepare-retry,settle-recovery|fields=protocol,major,minor,schemaDigest,requestId,sentAtUnixMs,tenantId,workspaceId,sessionId,actorSubjectId,expectedAuthorizationGeneration,operation,body|maxBytes=9437184|maxDepth=72|maxItems=100000"
+	brokerIngressDescriptor  = "circulus.state-broker-ingress.v1alpha1|major=1|minor=0|typed-session-broker|operations=read-turn,lookup-operation,acquire-step,commit-step,dispatch,claim-start,confirm,settle,block,prepare-retry,settle-recovery,renew-lease,request-abort,finalize-abort|fields=protocol,major,minor,schemaDigest,requestId,sentAtUnixMs,tenantId,workspaceId,sessionId,actorSubjectId,expectedAuthorizationGeneration,operation,body|maxBytes=9437184|maxDepth=72|maxItems=100000"
 	brokerRequestMACDomain   = "circulusd.state-broker-ingress.request.v1"
 	brokerResponseMACDomain  = "circulusd.state-broker-ingress.response.v1"
 )
@@ -59,6 +59,10 @@ var brokerBodyFields = map[string][]string{
 	"block":            {"snapshot", "key", "operationKey", "operationDigest", "reason"},
 	"prepare-retry":    {"snapshot", "key", "operationKey", "operationDigest", "nowUnixMs", "deadlineUnixMs", "userConfirmed"},
 	"settle-recovery":  {"snapshot", "key", "operationKey", "operationDigest", "kind", "error"},
+	// Turn control is bound to the turn rather than an event-sequence snapshot.
+	"renew-lease":    {"turnId", "fence", "operationKey", "nowUnixMs"},
+	"request-abort":  {"turnId", "operationKey", "abortReason"},
+	"finalize-abort": {"turnId", "operationKey"},
 }
 
 // ExecuteSessionBroker accepts only the fixed broker operation union. It never

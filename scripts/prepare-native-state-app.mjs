@@ -111,8 +111,15 @@ function validateConfiguration(value, configurationDigest) {
       ingressEnvironment[`${prefix}_KEY`] = retained.rootKeyHex;
     }
   }
-  exactObject(value.admissionPolicy, ["turnLeaseTTLms"]);
+  // maxTurnWallClockMs is optional (the state app defaults it to two hours) and
+  // must exceed the lease TTL, as in workers/state-app/src/host/admission.ts.
+  exactObject(value.admissionPolicy, Object.hasOwn(value.admissionPolicy ?? {}, "maxTurnWallClockMs")
+    ? ["turnLeaseTTLms", "maxTurnWallClockMs"] : ["turnLeaseTTLms"]);
   integer(value.admissionPolicy.turnLeaseTTLms, 300000);
+  if (Object.hasOwn(value.admissionPolicy, "maxTurnWallClockMs")) {
+    integer(value.admissionPolicy.maxTurnWallClockMs, 86400000);
+    if (value.admissionPolicy.maxTurnWallClockMs <= value.admissionPolicy.turnLeaseTTLms) invalid();
+  }
   exactObject(value.brokerPolicy, ["engineStepLimits", "preparationTTLms"]);
   exactObject(value.brokerPolicy.engineStepLimits, ["maximumEvents", "maximumEphemeralBytes", "maximumWallClockMs"]);
   if (value.brokerPolicy.engineStepLimits.maximumEvents !== 1) invalid();
