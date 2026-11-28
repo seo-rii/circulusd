@@ -80,11 +80,7 @@ func (transportClient *ReferenceWorkloadClient) Start(ctx context.Context, claim
 	}
 	claimSnapshot := proto.Clone(claim).(*v1.ReferenceWorkloadClaim)
 	commandSnapshot := bytes.Clone(command)
-	requestContext := ctx
-	cancel := func() {}
-	if _, ok := ctx.Deadline(); !ok {
-		requestContext, cancel = context.WithTimeout(ctx, defaultRequestTimeout)
-	}
+	requestContext, cancel := boundedRequestContext(ctx)
 	defer cancel()
 	session, err := client.ensureHandshake(requestContext)
 	if err != nil {
