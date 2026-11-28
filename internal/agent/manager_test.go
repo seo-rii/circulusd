@@ -28,6 +28,7 @@ func TestShardProcessRequiresManagerOwnedIdentityTuple(t *testing.T) {
 		{name: "ID", resultType: reflect.TypeOf("")},
 		{name: "AgentInstanceID", resultType: reflect.TypeOf(identity.ID{})},
 		{name: "ShardGeneration", resultType: reflect.TypeOf(ShardGeneration(0))},
+		{name: "Exited", resultType: reflect.TypeOf((<-chan struct{})(nil))},
 	} {
 		method, found := processType.MethodByName(contract.name)
 		if !found || method.Type.NumIn() != 0 || method.Type.NumOut() != 1 || method.Type.Out(0) != contract.resultType {
@@ -46,6 +47,7 @@ type fakeLauncher struct {
 	returnedAgentInstanceID identity.ID
 	returnedID              string
 	returnedShardGeneration ShardGeneration
+	processes               []*fakeProcess
 }
 
 func (launcher *fakeLauncher) Start(ctx context.Context, spec ShardSpec) (ShardProcess, error) {
@@ -78,13 +80,28 @@ func (launcher *fakeLauncher) Start(ctx context.Context, spec ShardSpec) (ShardP
 	if fail {
 		return nil, errLaunch
 	}
-	return &fakeProcess{
+	process := &fakeProcess{
 		agentInstanceID: agentInstanceID,
 		id:              id,
 		shardGeneration: shardGeneration,
 		launcher:        launcher,
-	}, nil
+		exited:          make(chan struct{}),
+	}
+	launcher.mu.Lock()
+	launcher.processes = append(launcher.processes, process)
+	launcher.mu.Unlock()
+	return process, nil
 }
+
+func (launcher *fakeLauncher) startedProcesses() []*fakeProcess {
+	launcher.mu.Lock()
+	defer launcher.mu.Unlock()
+	return append([]*fakeProcess(nil), launcher.processes...)
+}
+
+// neverExitedShard is the exit notification of test processes that only
+// leave service through Stop.
+var neverExitedShard = make(chan struct{})
 
 func (launcher *fakeLauncher) counts() (int, []string) {
 	launcher.mu.Lock()
@@ -104,6 +121,8 @@ type fakeProcess struct {
 	shardGeneration ShardGeneration
 	launcher        *fakeLauncher
 	once            sync.Once
+	exited          chan struct{}
+	exitOnce        sync.Once
 }
 
 type reentrantObservationStopResult struct {
@@ -130,6 +149,8 @@ func (process *reentrantObservationStopProcess) ShardGeneration() ShardGeneratio
 	return process.spec.ShardGeneration
 }
 
+func (*reentrantObservationStopProcess) Exited() <-chan struct{} { return neverExitedShard }
+
 func (process *reentrantObservationStopProcess) Stop(context.Context) error {
 	process.result <- reentrantObservationStopResult{
 		snapshot:   process.manager.Snapshot(),
@@ -143,6 +164,16 @@ func (process *fakeProcess) ID() string { return process.id }
 func (process *fakeProcess) AgentInstanceID() identity.ID { return process.agentInstanceID }
 
 func (process *fakeProcess) ShardGeneration() ShardGeneration { return process.shardGeneration }
+
+func (process *fakeProcess) Exited() <-chan struct{} {
+	if process.exited == nil {
+		return neverExitedShard
+	}
+	return process.exited
+}
+
+// exit simulates the shard process dying on its own, e.g. an OOM kill.
+func (process *fakeProcess) exit() { process.exitOnce.Do(func() { close(process.exited) }) }
 
 func (process *fakeProcess) Stop(context.Context) error {
 	process.once.Do(func() {
@@ -266,6 +297,8 @@ func (process *blockingIDProcess) blockIdentityCallback(index int) {
 
 func (*blockingIDProcess) Stop(context.Context) error { return nil }
 
+func (*blockingIDProcess) Exited() <-chan struct{} { return neverExitedShard }
+
 type typedNilLauncher struct{}
 
 func (typedNilLauncher) Start(context.Context, ShardSpec) (ShardProcess, error) {
@@ -286,6 +319,8 @@ func (*typedNilProcess) ShardGeneration() ShardGeneration {
 }
 
 func (*typedNilProcess) Stop(context.Context) error { panic("typed-nil process Stop callback") }
+
+func (*typedNilProcess) Exited() <-chan struct{} { panic("typed-nil process Exited callback") }
 
 func TestValidateProfileEnforcesTrustClassMinimums(t *testing.T) {
 	t.Parallel()
@@ -401,7 +436,7 @@ func TestWorkerIdentityMatchesTypeScriptGoldenVectors(t *testing.T) {
 func TestManagerReusesOnlyCompatibleShardScopesAndHonorsCapacity(t *testing.T) {
 	t.Parallel()
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 2, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 2, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_000, 0).UTC()
 
 	sharedA := baseRequest(t, "tenant-a", "session-a", 1, now)
@@ -440,7 +475,7 @@ func TestManagerReusesOnlyCompatibleShardScopesAndHonorsCapacity(t *testing.T) {
 func TestManagerRejectsPressureAndDrainsShardBeforeStopping(t *testing.T) {
 	t.Parallel()
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_100, 0).UTC()
 	firstRequest := baseRequest(t, "tenant-a", "session-a", 1, now)
 	first := mustAcquire(t, manager, firstRequest)
@@ -470,7 +505,7 @@ func TestManagerRejectsPressureAndDrainsShardBeforeStopping(t *testing.T) {
 
 func TestManagerObserveRejectsInvalidIdentityBeforeMutation(t *testing.T) {
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_110, 0).UTC()
 	request := baseRequest(t, "observation-invalid-tenant", "observation-invalid-session", 1, now)
 	placement := mustAcquire(t, manager, request)
@@ -525,7 +560,7 @@ func TestManagerObserveRejectsInvalidIdentityBeforeMutation(t *testing.T) {
 
 func TestManagerObserveUsesStableErrorPrecedenceWithoutLeakingShardExistenceAcrossBoots(t *testing.T) {
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_115, 0).UTC()
 	placement := mustAcquire(t, manager, baseRequest(t, "observation-precedence-tenant", "observation-precedence-session", 1, now))
 	spec := launcher.launchSpecs()[0]
@@ -574,7 +609,7 @@ func TestManagerObserveUsesStableErrorPrecedenceWithoutLeakingShardExistenceAcro
 
 func TestManagerObserveRejectsStaleTupleAndSequenceBeforeMutation(t *testing.T) {
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_120, 0).UTC()
 	request := baseRequest(t, "observation-stale-tenant", "observation-stale-session", 1, now)
 	placement := mustAcquire(t, manager, request)
@@ -655,7 +690,7 @@ func TestManagerObserveRejectsStaleTupleAndSequenceBeforeMutation(t *testing.T) 
 
 func TestManagerObserveAcceptsOneConcurrentDuplicateWithoutLoserMutation(t *testing.T) {
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_125, 0).UTC()
 	placement := mustAcquire(t, manager, baseRequest(t, "observation-race-tenant", "observation-race-session", 1, now))
 	spec := launcher.launchSpecs()[0]
@@ -722,7 +757,7 @@ func TestManagerObserveAcceptsOneConcurrentDuplicateWithoutLoserMutation(t *test
 
 func TestManagerObserveHigherSequenceCannotResurrectDrainingShard(t *testing.T) {
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_127, 0).UTC()
 	placement := mustAcquire(t, manager, baseRequest(t, "observation-drain-tenant", "observation-drain-session", 1, now))
 	spec := launcher.launchSpecs()[0]
@@ -748,7 +783,7 @@ func TestManagerObserveHigherSequenceCannotResurrectDrainingShard(t *testing.T) 
 
 func TestManagerObserveTreatsObservedAtAsDiagnosticOnly(t *testing.T) {
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Minute})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Minute, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_130, 0).UTC()
 	placement := mustAcquire(t, manager, baseRequest(t, "observation-time-tenant", "observation-time-session", 1, now))
 	spec := launcher.launchSpecs()[0]
@@ -774,7 +809,7 @@ func TestManagerObserveTreatsObservedAtAsDiagnosticOnly(t *testing.T) {
 
 func TestManagerObserveRejectsDelayedOldGenerationWithoutRewritingReplacement(t *testing.T) {
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_140, 0).UTC()
 	placement := mustAcquire(t, manager, baseRequest(t, "observation-replacement-tenant", "observation-replacement-session", 1, now))
 	oldSpec := launcher.launchSpecs()[0]
@@ -825,7 +860,7 @@ func TestManagerObserveRejectsDelayedOldGenerationWithoutRewritingReplacement(t 
 
 func TestManagerObserveNeverWrapsSequenceWithinAGeneration(t *testing.T) {
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_142, 0).UTC()
 	placement := mustAcquire(t, manager, baseRequest(t, "observation-exhaustion-tenant", "observation-exhaustion-session", 1, now))
 	spec := launcher.launchSpecs()[0]
@@ -853,7 +888,7 @@ func TestManagerObserveNeverWrapsSequenceWithinAGeneration(t *testing.T) {
 
 func TestManagerObserveStopsZeroSessionDrainingShardWithoutHoldingManagerMutex(t *testing.T) {
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_145, 0).UTC()
 	request := baseRequest(t, "observation-stop-tenant", "observation-stop-session", 1, now)
 	placement := mustAcquire(t, manager, request)
@@ -906,7 +941,7 @@ func TestManagerObserveStopsZeroSessionDrainingShardWithoutHoldingManagerMutex(t
 func TestManagerNeverAdmitsIntoAnExpiredLifetimeShard(t *testing.T) {
 	t.Parallel()
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Minute})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Minute, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_150, 0).UTC()
 	first := mustAcquire(t, manager, baseRequest(t, "tenant-a", "session-old", 1, now))
 	second := mustAcquire(t, manager, baseRequest(t, "tenant-b", "session-new", 1, now.Add(time.Minute)))
@@ -921,7 +956,7 @@ func TestManagerNeverAdmitsIntoAnExpiredLifetimeShard(t *testing.T) {
 func TestManagerFencesStalePlacementRelease(t *testing.T) {
 	t.Parallel()
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_200, 0).UTC()
 	request := baseRequest(t, "tenant-a", "session-a", 1, now)
 	first := mustAcquire(t, manager, request)
@@ -942,7 +977,7 @@ func TestManagerFencesStalePlacementRelease(t *testing.T) {
 func TestManagerGenerationReplacementAccountsOldReservationBeforeNewInputs(t *testing.T) {
 	t.Parallel()
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	request := baseRequest(t, "tenant-a", "session-accounting", 1, time.Unix(2_000_000_250, 0).UTC())
 	request.EstimatedMemoryBytes = 100
 	first := mustAcquire(t, manager, request)
@@ -960,7 +995,7 @@ func TestManagerGenerationReplacementAccountsOldReservationBeforeNewInputs(t *te
 func TestManagerDoesNotResurrectAReleasedPlacementGeneration(t *testing.T) {
 	t.Parallel()
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	request := baseRequest(t, "tenant-a", "session-released", 1, time.Unix(2_000_000_275, 0).UTC())
 	mustAcquire(t, manager, request)
 	if err := manager.Release(context.Background(), ReleaseRequest{SessionID: request.SessionID, PlacementGeneration: 1}); err != nil {
@@ -978,7 +1013,7 @@ func TestManagerDoesNotResurrectAReleasedPlacementGeneration(t *testing.T) {
 func TestManagerConcurrentSameSessionStartsAndAdmitsExactlyOnce(t *testing.T) {
 	t.Parallel()
 	launcher := &fakeLauncher{startGate: make(chan struct{})}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	request := baseRequest(t, "tenant-a", "session-a", 1, time.Unix(2_000_000_300, 0).UTC())
 	const callers = 64
 	results := make(chan Placement, callers)
@@ -1022,7 +1057,7 @@ func TestManagerConcurrentSameSessionStartsAndAdmitsExactlyOnce(t *testing.T) {
 
 func TestManagerSuccessfulLaunchStaysPendingUntilAtomicPlacementAdoption(t *testing.T) {
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	request := baseRequest(t, "pending-result-tenant", "pending-result-session", 1, time.Unix(2_000_000_340, 0).UTC())
 	workerID, err := WorkerIdentity(request.SessionID, request.Runtime)
 	if err != nil {
@@ -1096,7 +1131,7 @@ func TestManagerInitiatorCancellationDoesNotCancelAttachedSameSessionFollower(t 
 	var releaseGate sync.Once
 	releaseStart := func() { releaseGate.Do(func() { close(launcher.startGate) }) }
 	defer releaseStart()
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	request := baseRequest(t, "shared-context-tenant", "shared-context-session", 1, time.Unix(2_000_000_350, 0).UTC())
 	initiatorCtx, cancelInitiator := context.WithCancel(context.Background())
 	defer cancelInitiator()
@@ -1132,7 +1167,7 @@ func TestManagerInitiatorCancellationDoesNotCancelAttachedSameScopeFollower(t *t
 	var releaseGate sync.Once
 	releaseStart := func() { releaseGate.Do(func() { close(launcher.startGate) }) }
 	defer releaseStart()
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_360, 0).UTC()
 	initiatorRequest := baseRequest(t, "shared-scope-tenant-a", "shared-scope-session-a", 1, now)
 	followerRequest := baseRequest(t, "shared-scope-tenant-b", "shared-scope-session-b", 1, now)
@@ -1170,7 +1205,7 @@ func TestManagerSharedLaunchFailureFansOutWithoutFollowerRetry(t *testing.T) {
 	var releaseGate sync.Once
 	releaseStart := func() { releaseGate.Do(func() { close(launcher.startGate) }) }
 	defer releaseStart()
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_370, 0).UTC()
 	firstRequest := baseRequest(t, "failure-fanout-tenant-a", "failure-fanout-session-a", 1, now)
 	secondRequest := baseRequest(t, "failure-fanout-tenant-b", "failure-fanout-session-b", 1, now)
@@ -1202,7 +1237,7 @@ func TestManagerSharedLaunchFailureFansOutWithoutFollowerRetry(t *testing.T) {
 func TestManagerLastLaunchWaiterCancellationLeavesAbandonedBarrierUntilStartReturns(t *testing.T) {
 	launcher := newDelayedCancellationLauncher()
 	defer launcher.releaseFirstStart()
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 8, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	request := baseRequest(t, "abandoned-tenant", "abandoned-session", 1, time.Unix(2_000_000_380, 0).UTC())
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
@@ -1245,7 +1280,7 @@ func TestManagerLastLaunchWaiterCancellationLeavesAbandonedBarrierUntilStartRetu
 func TestManagerRecoversAfterShardLaunchFailure(t *testing.T) {
 	t.Parallel()
 	launcher := &fakeLauncher{failNext: true}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 2, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 2, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	request := baseRequest(t, "tenant-a", "session-a", 1, time.Unix(2_000_000_400, 0).UTC())
 	if _, err := manager.Acquire(context.Background(), request); !errors.Is(err, errLaunch) {
 		t.Fatalf("first Acquire() error = %v, want launch error", err)
@@ -1262,7 +1297,7 @@ func TestManagerRecoversAfterShardLaunchFailure(t *testing.T) {
 func TestManagerLaunchSpecBindsOneAgentInstanceAndFreshShardGeneration(t *testing.T) {
 	t.Parallel()
 	launcher := &fakeLauncher{}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 1, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 1, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_425, 0).UTC()
 	mustAcquire(t, manager, baseRequest(t, "identity-tenant-a", "identity-session-a", 1, now))
 	mustAcquire(t, manager, baseRequest(t, "identity-tenant-b", "identity-session-b", 1, now.Add(time.Second)))
@@ -1288,7 +1323,7 @@ func TestManagerLaunchSpecBindsOneAgentInstanceAndFreshShardGeneration(t *testin
 func TestManagerLaunchRetryConsumesFreshShardGeneration(t *testing.T) {
 	t.Parallel()
 	launcher := &fakeLauncher{failNext: true}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 1, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 1, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	request := baseRequest(t, "retry-generation-tenant", "retry-generation-session", 1, time.Unix(2_000_000_430, 0).UTC())
 
 	if _, err := manager.Acquire(context.Background(), request); !errors.Is(err, errLaunch) {
@@ -1313,7 +1348,7 @@ func TestManagerLaunchRetryConsumesFreshShardGeneration(t *testing.T) {
 
 func TestManagerCanceledLaunchRetryReusesShardIDWithFreshGeneration(t *testing.T) {
 	launcher := &retryAfterCancellationLauncher{started: make(chan ShardSpec, 2)}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 1, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 1, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	request := baseRequest(t, "cancel-retry-tenant", "cancel-retry-session", 1, time.Unix(2_000_000_432, 0).UTC())
 	firstCtx, cancelFirst := context.WithCancel(context.Background())
 	firstResult := make(chan error, 1)
@@ -1362,7 +1397,7 @@ func TestManagerCanceledLaunchRetryReusesShardIDWithFreshGeneration(t *testing.T
 func TestManagerShardGenerationOverflowFailsClosedBeforeAnotherStart(t *testing.T) {
 	t.Parallel()
 	launcher := &fakeLauncher{failNext: true}
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 1, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 1, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	manager.nextShardGeneration = ^ShardGeneration(0)
 	request := baseRequest(t, "overflow-tenant", "overflow-session", 1, time.Unix(2_000_000_435, 0).UTC())
 
@@ -1387,7 +1422,7 @@ func TestManagerStopsAProcessThatViolatesTheLauncherIdentityContract(t *testing.
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			manager := mustManager(t, launcher, Limits{MaximumSessions: 2, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+			manager := mustManager(t, launcher, Limits{MaximumSessions: 2, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 			request := baseRequest(t, "tenant-a-"+name, "session-bad-launcher-"+name, 1, time.Unix(2_000_000_450, 0).UTC())
 			if placement, err := manager.Acquire(context.Background(), request); !errors.Is(err, ErrInvalidConfig) || placement != (Placement{}) {
 				t.Fatalf("Acquire() = %#v, %v; want ErrInvalidConfig", placement, err)
@@ -1412,7 +1447,7 @@ func TestManagerProcessIdentityCallbacksRunWithoutManagerMutex(t *testing.T) {
 			launcher.identityReleaseOnce[index].Do(func() { close(launcher.identityGates[index]) })
 		}
 	}()
-	manager := mustManager(t, launcher, Limits{MaximumSessions: 2, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, launcher, Limits{MaximumSessions: 2, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	request := baseRequest(t, "callback-tenant", "callback-session", 1, time.Unix(2_000_000_460, 0).UTC())
 	acquireResult := make(chan error, 1)
 	go func() {
@@ -1445,7 +1480,7 @@ func TestManagerProcessIdentityCallbacksRunWithoutManagerMutex(t *testing.T) {
 }
 
 func TestManagerRejectsTypedNilShardProcessWithoutInvokingIt(t *testing.T) {
-	manager := mustManager(t, typedNilLauncher{}, Limits{MaximumSessions: 2, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour})
+	manager := mustManager(t, typedNilLauncher{}, Limits{MaximumSessions: 2, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute})
 	request := baseRequest(t, "typed-nil-tenant", "typed-nil-session", 1, time.Unix(2_000_000_465, 0).UTC())
 	if placement, err := manager.Acquire(context.Background(), request); !errors.Is(err, ErrInvalidConfig) || placement != (Placement{}) {
 		t.Fatalf("Acquire() = %#v, %v; want ErrInvalidConfig", placement, err)

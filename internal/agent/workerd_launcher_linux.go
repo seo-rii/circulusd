@@ -1597,6 +1597,15 @@ func (handle *WorkerdShardHandle) ShardGeneration() ShardGeneration {
 	return handle.instance.key.generation
 }
 
+// Exited implements ShardProcess. The channel closes once this generation's
+// process leader has exited, whether it was stopped, crashed, or OOM-killed.
+func (handle *WorkerdShardHandle) Exited() <-chan struct{} {
+	if handle == nil || handle.instance == nil {
+		return nil
+	}
+	return handle.instance.exitDone
+}
+
 // PID returns the process leader PID captured at start.
 func (handle *WorkerdShardHandle) PID() int {
 	if handle == nil || handle.instance == nil || handle.instance.process == nil {
