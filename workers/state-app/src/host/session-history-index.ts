@@ -72,11 +72,19 @@ export class SessionHistoryIndex {
   readonly #anchor: SessionHistoryIndexRoot;
   readonly #cache = new Map<number, CachedNode>();
   readonly #dirty = new Set<number>();
+  readonly #prefix: string;
   #failed = false;
 
-  constructor(transaction: Pick<TransactionPort, "get" | "put">, root: SessionHistoryIndexRoot) {
+  // `prefix` namespaces the page keys so another aggregate (the Workspace
+  // archive) can reuse this authenticated index in its own storage.
+  constructor(
+    transaction: Pick<TransactionPort, "get" | "put">,
+    root: SessionHistoryIndexRoot,
+    prefix: string = PREFIX,
+  ) {
     this.#transaction = transaction;
     this.#anchor = validateSessionHistoryIndexRoot(root);
+    this.#prefix = prefix;
   }
 
   root(): SessionHistoryIndexRoot {
@@ -87,7 +95,7 @@ export class SessionHistoryIndex {
   pendingWrites(): readonly SessionHistoryIndexWrite[] {
     this.#assertHealthy();
     return [...this.#dirty].sort((a, b) => a - b).map((id) => ({
-      key: `${PREFIX}${id}`, value: new Uint8Array(this.#cache.get(id)!.bytes),
+      key: `${this.#prefix}${id}`, value: new Uint8Array(this.#cache.get(id)!.bytes),
     }));
   }
 
@@ -165,7 +173,7 @@ export class SessionHistoryIndex {
       if (cached.pointer.digest !== ref.digest) corrupt("inconsistent node digest");
       return cached.node;
     }
-    const stored = await this.#transaction.get<unknown>(`${PREFIX}${ref.nodeId}`);
+    const stored = await this.#transaction.get<unknown>(`${this.#prefix}${ref.nodeId}`);
     if (!(stored instanceof Uint8Array) || stored.byteLength === 0 || stored.byteLength > MAX_NODE_BYTES) {
       corrupt("referenced page is missing or oversized");
     }

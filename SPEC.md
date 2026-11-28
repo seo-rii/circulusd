@@ -1,12 +1,23 @@
 # 오프라인 멀티테넌트 Pi 에이전트 플랫폼 기술 스펙
 
-- **문서 상태:** Draft v0.3.1 (구현 진행 중 계속 개정)
+- **문서 상태:** Draft v0.3.2 (구현 진행 중 계속 개정)
 - **기준일:** 2026-11-28
 - **최종 개정일:** 2026-11-28. 기준일 이후의 개별 개정 이력은 `git log -- SPEC.md`를 기준으로 한다.
-- **개정 사유:** v0.3 구현 기준선의 결정 기록(ADR-001~010, ADR-015)을 본문에 병합하고 2026-11-27 검토(`docs/review-2026-11-27.md` A절)를 반영
+- **개정 사유:** v0.3.1 이후 구현에 머지된 canonical text 한도, audit·gateway·Workspace 보존(retention), turn lease 갱신과 abort 동작을 본문에 반영
 - **배포 형태:** 완전 오프라인 셀프호스팅
 - **핵심 기술:** Pi Agent Core, stock workerd, celld, Computer-inspired Workspace, sandboxd, NsJail, Docker, Firecracker
 - **주요 목표:** 사용자별 Pi 및 extension lifecycle 완전 분리, 선택형 실행 환경, 간단한 설치, 확장 가능한 MCP·바이너리 연동
+
+### v0.3.2 주요 변경점
+
+v0.3.2는 v0.3.1 이후 구현에 머지된 동작을 본문에 반영하는 개정이다. 아래 항목은 reference 구현이 이미 따르는 규칙이다.
+
+- 연속 non-starter가 30개를 넘는 text는 고쳐 쓰지 않고 거부하며, run을 golang.org/x/text 규칙(compatibility decomposition과 앞 문자와 결합하는 starter 포함)으로 센다 (§17.4.1)
+- credential·account audit chain을 seal된 segment로 나누고, chain prefix checkpoint, checkpoint 기반 truncation, PAT 사용 audit 간격, 없는 username의 고정 크기 기록을 정의 (§37.10, §48.4)
+- Model/MCP Gateway native aggregate의 settled invocation 보존 기간과 정리 규칙을 정의하고, Model quota를 outstanding reservation 상한으로 명시 (§27.8, §28.4)
+- turn lease를 activation 시 발급하고 TTL(최대 5분) 단위로 activation + `maxTurnWallClock`(기본 2시간)까지 갱신. queued turn 취소와 abort 요청·종결 broker 연산을 정의하고 §45 예시의 `turnAuthorityTtl`을 5분 상한에 맞춤 (§15.3, §29.7, §34, §34.1, §34.4, §35.7, §45)
+- state-app Audit cell의 서명 checkpoint, prefix prune, `audit.status`, append headroom과 고정된 checkpoint signer key (§36.12, §48.4)
+- Workspace hot revision window(16개)를 retained snapshot 집합으로 정하고, window 밖 record를 인증된 cell별 archive로 옮기는 규칙 (§16.4, §18.3)
 
 ### v0.3.1 주요 변경점
 
@@ -1474,7 +1485,7 @@ Turn status 전이:
 | (admission) | `active` | active turn이 없고 queue가 비어 있음. genesis checkpoint와 같은 transaction으로 commit |
 | (admission) | `queued` | active turn 또는 앞선 queued turn이 있음 |
 | `queued` | `active` | FIFO head이고 active turn이 없음 |
-| `queued` | `aborted` | head 처리 시점에 취소됐거나 turn lease가 activation 전에 만료됨. 같은 transaction에서 건너뛰고 다음 head를 평가 |
+| `queued` | `aborted` | head 처리 시점에 취소됐거나(§34.4), trusted turn lease policy가 없을 때 admission lease가 activation 전에 만료됨(§34). 같은 transaction에서 건너뛰고 다음 head를 평가 |
 | `active` | `completed` | `turn_complete` boundary commit. active effect 없음 |
 | `active` | `failed` | `turn_error` boundary commit, 또는 checkpoint 호환성 실패(§9.2.2) |
 | `active` | `needs_confirmation` | active effect가 `blocked`로 전이(§15.4) |
@@ -1718,7 +1729,7 @@ GC는 단순한 reference count에만 의존하지 않고 mark-and-sweep를 지�
 mark root:
 
 - active/candidate/previous Runtime Revision
-- Workspace current revision과 retained snapshot
+- Workspace current revision과 retained snapshot(hot revision window, §18.3)
 - live artifact reference와 settle된 effect의 `resultRef`
 - 아직 정산되지 않은 blob upload reservation
 - 완료되지 않은 protection permit(아래)
@@ -1736,6 +1747,8 @@ sweep 대상:
 - incomplete multipart upload
 
 GC는 active revision이나 in-flight workspace commit이 참조하는 object를 삭제해서는 안 된다.
+
+Workspace의 retained snapshot 집합은 Workspace DO hot state의 revision window(현재 revision을 포함한 최근 16개, §18.3)다. window 밖으로 archive된 revision은 mark root가 아니므로 그 object는 GC될 수 있고, 그 revision의 materialization은 `FAILED_PRECONDITION`으로 거부한다. live materialization ticket이 고정한 revision은 archive하지 않는다.
 
 생성 시각 기반 grace만으로는 이 요구를 충족할 수 없다. 오래되어 현재 참조가 없는 blob을 동시에 진행 중인 Workspace commit이 dedup으로 다시 참조하면, grace는 그 blob을 보호하지 못한다. 따라서 GC는 다음 guard 모델을 사용한다([ADR-007]).
 
@@ -1930,8 +1943,11 @@ Canonical text:
 
 - canonical text는 Unicode 15.0.0으로 고정한 NFC다. runtime이 가진 Unicode 버전과 무관하게 같은 bytes를 만들어야 한다.
 - Unicode 15.0.0에서 미할당인 code point는 정규화 경계다. 구현은 그 code point 사이의 text만 정규화한다. Unicode 15.0.0보다 오래된 runtime은 canonical text를 만들 수 없으므로 거부한다.
-- 정규 분해(NFD) 기준으로 연속 non-starter(canonical combining class ≠ 0)가 30개를 넘는 text는 거부한다(UAX #15 Stream-Safe Text Format 한도). encode와 decode 모두 같은 규칙을 적용한다.
-- Go와 TypeScript 구현은 공유 golden vector로 같은 bytes를 만드는지 검증한다. 이 vector는 compatibility fixture로서 규범이다.
+- 연속 non-starter가 30개를 넘는 text는 canonical form이 없으므로 encode와 decode 모두 거부한다. golang.org/x/text NFC는 이런 run에 U+034F를 삽입하지만(UAX #15 Stream-Safe Text Format) Unicode NFC와 TypeScript 구현은 그렇게 하지 않으므로, 구현은 text를 고쳐 쓰지 않고 거부한다. 이미 NFC인 text(예: U+00E1 뒤 U+0301 30개)도 거부한다.
+- run은 x/text의 규칙으로 센다. non-starter는 canonical combining class가 0이 아니거나 앞 code point와 결합하는 code point(예: Hangul Jamo V·T, U+0BBE)다. code point마다 compatibility decomposition의 첫 starter 앞 non-starter 수를 run에 더하고, 그 수가 0인 code point는 decomposition의 마지막 starter 뒤 non-starter 수로 새 run을 시작한다. Hangul LV 음절은 1, LVT 음절은 2로 run을 시작한다. 이 수는 x/text의 Unicode 15.0.0 table에서 생성한다. canonically equivalent한 text는 같은 run을 가지므로 입력과 그 NFC는 같은 판정을 받는다.
+- Go 구현은 x/text NFC 결과가 입력과 canonically equivalent하지 않으면 그 text를 거부한다.
+- canonical encoder 밖의 canonical text 검사(identifier, audit text, manifest 등)도 runtime 정규화기가 아니라 이 고정 규칙(Go `canonical.IsCanonicalText`, TypeScript `isCanonicalText`)을 사용한다. 검사는 거부만 하고 text를 고쳐 쓰지 않는다.
+- Go와 TypeScript 구현은 공유 golden vector(`packages/protocol-types/fixtures/canonical-text-nfc-v1.json`)로 같은 bytes와 같은 거부를 만드는지 검증한다. 이 vector는 compatibility fixture로서 규범이다.
 
 JSON에서 온 값 중 safe integer가 아닌 number는 canonical CBOR에 직접 들어갈 수 없으며 versioned wrapper를 통해서만 들어간다([ADR-015]).
 
@@ -2157,6 +2173,21 @@ interface WorkspaceInvocationRecord {
 - `requestDigest` 동일 + committed → 기존 결과 반환
 - `requestDigest` 다름 → corruption/security error
 - 이전 요청이 commit되지 않았음 → 정상 validation 후 처리
+
+Workspace DO hot state는 command마다 decode·검증하는 하나의 host record이므로 workspace의 수명에 따라 자라서는 안 된다. 고정 window 밖의 record는 cell별 인증된 archive로 옮긴다. archive는 anchor가 hot state에 포함된 authenticated index이며, 읽을 때 content digest를 anchor로 검증한다. 어떤 record도 삭제하지 않는다.
+
+| Hot record | Window | 비고 |
+|---|---|---|
+| revision | 16개(현재 revision 포함) | retained snapshot 집합(§16.4). committed invocation의 ledger record는 그 revision과 함께 archive된다. live materialization ticket이 고정한 revision은 archive하지 않는다 |
+| commit 없이 종결된 invocation | 32개 | released, expired, canceled, timed out, admission expired, fail policy conflict receipt만 있는 invocation. active·queued invocation은 archive하지 않는다 |
+| 예약된 lease ID | 64개 | active lease와 queue가 참조하지 않는 ID |
+| 예약된 materialization ticket ID | 64개 | live ticket이 참조하지 않는 ID |
+
+- archive된 invocation도 commit replay, ledger 조회, 복구(§18.4)에 hot record와 같이 응답한다. archive된 lease, ticket, commit ID의 재사용은 계속 거부한다.
+- commit되지 않은 archive invocation은 다음 attempt에서 hot state로 돌아온다.
+- active lease, 대기 중인 waiter, live ticket이 고정한 snapshot은 hot에 남는다. 만료된 read-only ticket은 mutation마다 trusted 시각 기준으로 제거한다.
+- hot window 밖 revision은 materialize할 수 없다(`FAILED_PRECONDITION`).
+- 한 command의 archive index 삽입은 최대 16개다. 그보다 큰 backlog(예: schema migration 직후)는 이후 command가 차례로 비운다. state schema 4는 schema 3 state를 migrate한다.
 
 ### 18.4 Cross-DO crash recovery
 
@@ -3315,6 +3346,16 @@ terminal payload는 provider external commit ID와 output을 함께 보존한다
 구성된 input/output과 canonical envelope을 모두 수용하지 못하는 subordinate
 ledger limit은 adapter 생성 시 거부한다.
 
+### 27.8 Native state 보존
+
+celld에 저장하는 shared native MCP aggregate는 traffic에 비례해 자라서는 안 된다. 각 transaction은 먼저 어떤 현재 authority도 닿을 수 없는 record를 정리한다.
+
+- invocation은 그 invocation을 가리키는 모든 grant가 settled retention(기본 1시간, 최대 7일) 이상 전에 만료됐고 결과가 settle된 경우에만 정리한다. admission된 effect는 terminal이고 turn slot을 반납했어야 하며, Session claimed wire row는 start claim이 없거나 `committed`여야 한다. `uncertain` 또는 `unknown` 실패, in-flight, server request reconciliation, parent cancellation, 진행 중인 server request가 남은 invocation은 grant를 포함한 모든 record를 유지한다. 정리할 때는 그 invocation의 effect, claim, provider start, cancellation claim, server request와 그 permit, grant, tool permit, wire row를 함께 제거한다. retention 동안 settled invocation은 Load, Recover, Admit replay로 읽을 수 있다.
+- turn fence는 남은 record가 가리키지 않고, 마지막 기록 뒤 grant 최대 수명(24시간)과 settled retention을 합한 시간이 지난 경우에만 제거한다. 따라서 fence보다 앞선 stale provisioning replay는 계속 그 fence에 거부된다.
+- 전달된 audit row는 acknowledge된 것만 `min(256, maximumRecords / 2)`개까지 ring으로 유지한다. acknowledge되지 않은 row는 버리지 않는다.
+- 한 exchange에서 ping이 아닌 server request는 최대 16개까지 audit된 거부를 만든다. 그다음 요청은 limit 초과로 audit하고 응답 없이 exchange를 포기하므로 그 call은 완료로 보고되지 않는다.
+- native state schema는 v3이며 exact v2 state를 읽을 수 있다.
+
 ## 28. Model Gateway
 
 Pi Worker는 model API key나 local inference endpoint credential을 직접 받지 않는다.
@@ -3373,6 +3414,13 @@ partial stream은 기본적으로 durable assistant message로 확정하지 않�
 ### 28.3 Deferred/batch provider
 
 provider가 durable request ID와 fetch semantics를 제공하면 `providerRequestId`를 EffectRecord에 저장하고 restart 후 fetch/resume할 수 있다.
+
+### 28.4 Native admission state 보존
+
+- native quota limit은 tenant/user별 outstanding reservation 합의 상한이다. Session projection이 release 또는 consume한 reservation은 합에서 빠지므로 누적 예산이 아니다. 추론된 기본 예산이나 무제한 quota는 두지 않는다.
+- invocation의 grant, reservation, projection은 그 invocation을 가리키는 모든 grant가 settled retention(기본 1시간, 최대 7일) 이상 전에 만료됐고, reservation이 있으면 그 projection이 final(release 또는 consume)일 때 함께 정리한다. held이거나 projection이 없는 reservation은 grant와 함께 남고 outstanding으로 계속 계산된다. retention 동안 settled reservation은 Admit replay, reservation 조회, Reconcile replay로 읽을 수 있다.
+- fence는 어떤 grant도 가리키지 않고, 마지막 기록 뒤 grant 최대 수명(24시간)과 settled retention을 합한 시간이 지난 경우에만 제거한다.
+- native state schema는 v3이며 exact v1/v2 state를 읽을 수 있다.
 
 ## 29. Capability Model
 
@@ -3497,6 +3545,7 @@ TurnAuthority의 TTL은 effect 실행 시간의 상한이 아니다.
 - effect settlement 호출은 최초 authority의 wall-clock 만료가 아니라 현재 turn lease generation, placement generation, authorization generation, `effectId`/`invocationId`/dispatch attempt 일치로 검증한다. 예를 들어 30분짜리 native command의 settle은 갱신된 authority로 수행한다.
 - lease가 invalid하거나 generation이 회전된 경우 renewal은 거부된다. fencing이 항상 우선한다.
 - turn 전체 wall-clock 상한은 `maxTurnWallClock` 정책으로 별도 관리하며 authority TTL과 혼동하지 않는다.
+- reference state app에서 신규 broker call admission을 제한하는 만료 시각은 active turn lease의 만료 시각이며, 그 갱신은 §34의 `renew-lease`다. 갱신은 generation과 event sequence를 바꾸지 않는다.
 
 ## 30. Network Policy
 
@@ -3769,13 +3818,20 @@ interface TurnLease {
 }
 ```
 
+Turn lease 수명(reference state app):
+
+- lease TTL(`turnLeaseTTLms`)은 1 ms 이상 5분 이하이고, turn wall-clock 상한(`maxTurnWallClockMs`)은 기본 2시간으로 TTL보다 길고 24시간 이하다. 두 값은 trusted host policy `CIRCULUSD_STATE_ADMISSION_POLICY`로 주어진다(§45).
+- lease는 turn이 active가 될 때 발급하고, activation 시각 + `maxTurnWallClockMs`를 그 turn의 wall-clock deadline으로 기록한다. queued turn은 promotion 시각부터 TTL을 받으므로 queue에서 기다리는 동안 lease가 만료되지 않는다. queued turn에 기록된 lease 필드는 admission lease 기록일 뿐이다.
+- 현재 lease holder는 broker 연산 `renew-lease`로 lease를 갱신한다. exact fence(현재 generation 집합)가 일치하고 lease가 아직 만료되지 않았어야 한다. 새 만료 시각은 `max(현재 만료, min(now + TTL, wall-clock deadline))`이며, 갱신은 lease를 줄이지 않는다. lease가 이미 deadline에 닿았거나 trusted policy가 없으면 거부한다. 갱신은 fence와 event sequence를 바꾸지 않으므로 이미 발급된 grant와 permit은 유효하게 남는다. lease rotation도 deadline을 넘을 수 없다.
+- 갱신 receipt는 operation key로 replay된다. wall-clock deadline에 닿은 lease가 만료되면 그 turn은 더 이상 새 broker call을 받을 수 없다.
+
 ### 34.1 Admission policy
 
 동일 session에 동시에 여러 입력이 들어오면 durable queue에 넣는다. turn queue는 Session DO가 할당한 단조 증가 enqueue sequence의 strict FIFO다([ADR-009]).
 
 - timestamp와 caller priority는 순서를 정하지 않는다.
 - 같은 Idempotency-Key의 멱등 재시도는 새 sequence를 할당하지 않는다.
-- 취소되었거나 activation 전에 lease가 만료된 head는 transaction 안에서 `aborted`로 건너뛴다(§15.3).
+- 취소된 head(§34.4)는 transaction 안에서 `aborted`로 건너뛴다. trusted turn lease policy가 있으면 lease를 activation 때 발급하므로 queue 대기 중 lease 만료로 건너뛰지 않는다. policy가 없을 때에만 activation 전에 admission lease가 만료된 head를 `aborted`로 건너뛴다(§15.3).
 - `confirm` effect가 `blocked`인 turn(`needs_confirmation`)은 해소될 때까지 유일한 active turn으로 남고, 뒤의 turn은 queue에서 기다린다.
 
 **예약:** admission policy 선택 key `sessions.concurrentTurnPolicy`(`queue` | `reject` | `cancel-previous`)는 설정 schema(§45)에 없다. 이 key가 정의되기 전까지 admission은 `queue` 동작만 가진다. `cancel-previous`를 도입할 때는 이전 turn에 abort 요청을 기록하고 새 turn을 FIFO tail에 넣어야 하며, active turn 두 개를 만들어서는 안 된다.
@@ -3811,6 +3867,12 @@ Abort는 다음을 의미한다.
 `confirm` effect의 결과를 확정할 수 없으면 effect는 `blocked`, turn은 `needs_confirmation`이 된다. `needs_confirmation`은 terminal이 아니다. abort가 요청된 turn의 blocked effect는 confirmed retry를 받을 수 없으며, 외부 commit 증거 또는 abandon(`blocked → settled`)으로 settle된 뒤 5단계로 `aborted`가 된다. abort는 start claim이 있는 effect의 시작 유예 대기(§35.7)를 줄이지 않는다.
 
 process kill 성공만으로 외부 side effect가 없었다고 가정해서는 안 된다.
+
+Reference state app의 abort 진입점은 broker 연산이다. 세 turn 제어 연산(`renew-lease`, `request-abort`, `finalize-abort`)은 event sequence snapshot이 아니라 turn에 결속되어 lease holder의 effect 전이와 경합하지 않으며, operation key로 원래 receipt를 replay한다.
+
+- `request-abort`는 active turn이면 abort 요청(1단계)을 기록하고, queued turn이면 `cancel_queued_turn`으로 취소를 기록한다. 취소된 queued turn은 FIFO 위치를 유지하다가 head가 될 때 `aborted`로 건너뛴다. 처음 요청한 reason만 남고, 다른 operation key의 두 번째 요청은 거부한다. 그 Session의 broker authority를 가진 caller는 누구나 abort를 요청할 수 있다.
+- `finalize-abort`는 abort가 요청된 active turn을 active effect가 없거나 안전하게 settle된 뒤 `aborted`로 종결한다(5단계).
+- 현재 구현 상태: Go `stateappbroker.Store`는 세 연산(`RenewTurnLease`, `RequestTurnAbort`, `FinalizeTurnAbort`)을 제공하지만, coordinator는 아직 lease를 자동 갱신하거나 abort를 중계하지 않는다.
 
 ## 35. Tool Invocation 보장
 
@@ -3997,7 +4059,7 @@ python script
 - **신뢰 시각.** T는 복구 결정을 commit하는 Session DO transaction의 시각이다. caller가 보낸 시각을 이 판정에 쓰지 않는다.
 - **시작 유예.** G는 D 이전에 소비된 start claim의 provider 시작 fact가 ledger에 나타날 수 있는 최대 지연을 덮어야 한다. v0.3은 G를 6분으로 고정한다: dispatch consumer가 claim 뒤 starter를 실행하는 최대 시간 5분에, starter의 fact 기록과 broker·Session DO 사이 시계 차이를 덮는 여유 1분을 더한 값이다. broker와 Session DO는 같은 G를 MUST 사용한다. start claim이 있고 ledger가 `absent` 또는 `unknown`이면 T가 D + G를 지나기 전에는 결정하지 않고 외부 fact를 기다린다. abort 요청도 이 대기를 줄이지 않는다.
 - **attempt별 start claim.** Session DO는 (effect, attempt)마다 start claim 기록을 하나씩 보존한다. 종결된 attempt의 기록은 history archive 뒤에도 남으며, 같은 attempt의 claim 재요청은 원래 receipt의 replay 또는 conflict로만 응답한다.
-- **turn lease와의 관계.** G는 현재 turn lease 최대 TTL보다 길다. 따라서 `R`(attempt + 1 예약)은 lease renewal 없이는 lease 만료로 실패할 수 있다. 이 경우 effect state는 바뀌지 않고, abort를 요청하면 `I`로 종결된다.
+- **turn lease와의 관계.** G는 turn lease 최대 TTL(5분, §34)보다 길다. 따라서 `R`(attempt + 1 예약)은 그동안 lease를 `renew-lease`로 갱신하지 않으면 lease 만료로 실패할 수 있고, 갱신도 turn의 wall-clock deadline을 넘을 수 없다. 이 경우 effect state는 바뀌지 않고, abort를 요청하면 `I`로 종결된다.
 - **같은 attempt 재시작 금지.** `R`은 새 preparation permit, 새 dispatch permit, 새 start claim을 갖는 attempt + 1을 예약한다. 재시도 permit의 deadline은 T보다 뒤이고 turn lease 만료 시각을 넘지 않아야 한다. 예약할 수 없으면(lease 만료 등) 결정은 실패하고 effect state는 바뀌지 않는다.
 - **start claim 유지.** start claim은 복구 결정 뒤에도 같은 attempt의 중복 dispatch를 계속 막는다.
 - **외부 fact 우선.** ledger가 `committed` 또는 `failed`이면 start claim, 시각, abort와 무관하게 그 fact를 따른다.
@@ -4245,7 +4307,7 @@ close는 active turn/effect를 controlled abort/settle한 뒤 Worker admission�
 삭제 semantics:
 
 - session/workspace delete는 즉시 ACL revoke와 tombstone 기록을 수행하고, blob/object의 물리 삭제는 GC grace 이후에 일어난다.
-- audit event는 사용자 데이터와 별도의 문서화된 retention 정책을 따르며 기간 경과 후 삭제한다.
+- audit event는 사용자 데이터와 별도의 문서화된 retention 정책을 따른다. audit prefix는 그 prefix를 덮는 서명된 checkpoint가 있을 때에만 제거할 수 있으며 기간 경과만으로 삭제하지 않는다(§48.4).
 - 기본 구성(tenant scope dedup)에서 blob 물리 삭제는 tenant 내 참조 mark 결과에만 의존한다.
 
 Export:
@@ -4536,6 +4598,10 @@ v0.3 reference 인증은 오프라인에서 완결되어야 한다.
 - **선택 연동.** LAN 내 OIDC provider와 LDAP/AD 연동은 tenant/role mapping 규칙과 함께 Phase 2 범위로 설계한다. 인터넷 IdP 의존은 비목표다.
 - **MFA.** 오프라인 친화적인 TOTP를 MAY 제공한다.
 - 로그인 성공/실패, lockout, PAT 발급/사용은 §48 audit event에 포함한다.
+- PAT의 성공한 사용은 첫 사용과, 마지막으로 기록된 사용 뒤 사용 audit 간격(기본 5분, 최대 24시간)이 지난 사용만 `LastUsedAt`, `UseCount`, `used` audit row로 durable하게 기록한다. 그 밖의 사용은 현재 durable record로 검증만 하고 쓰지 않는다. 따라서 `UseCount`는 기록된 사용 window의 수이고, 기록되지 않은 사용의 scope와 시각은 audit되지 않는다.
+- PAT revoke는 caller version을 받지 않는다. store transaction 안에서 현재 record에 적용하고 동시 수정이면 재시도한다. record를 새로 만드는 연산은 reserve를 남겨야 하므로, 발급이 capacity로 거부되어도 기존 record의 사용, revoke, login은 계속 기록된다.
+- 계정이 없는 username에 대한 login 실패는 account object와 그 audit chain에 넣지 않고, tenant별 고정 크기 record(`auth-unknown-logins:<tenantId>`)에 기록한다. 이 record는 포화하는 total, 첫·마지막 시도 시각, 최근 64건의 ring만 가지므로 traffic에 따라 커지지 않고 실제 account login과 경합하지 않는다.
+- credential·account audit chain의 보존과 checkpoint는 §48.4를 따른다.
 
 ## 38. 권장 Repository 구조
 
@@ -5371,7 +5437,7 @@ models:
       endpoint: http://127.0.0.1:8000/v1
 
 security:
-  turnAuthorityTtl: 15m           # 신규 broker call admission 상한; effect 지속시간 상한 아님(§29.7)
+  turnAuthorityTtl: 5m            # 신규 broker call admission 상한(state app turn lease TTL 최대 5분, §34); effect 지속시간 상한 아님(§29.7)
   turnAuthorityRenewal: lease-bound
   maxTurnWallClock: 2h
   rotatePlacementGenerationOnShardFailure: true
@@ -5456,7 +5522,7 @@ parser가 하나의 값만 받는 항목. 이 값들은 선택지가 아니라 �
 
 - `agent.defaultIsolation.processScope`가 `shared` 또는 `tenant`이면 `agent.shard.cpu`는 양수이고 `agent.shard.recycleOnHeapPressure`는 `true`여야 한다.
 - `execution.allowedBackends`는 중복 없이 1개 이상이며, `executors.<backend>.enabled`가 `true`인 backend 집합과 정확히 같아야 한다. `execution.defaultBackend`는 그 집합에 속한다.
-- `security.turnAuthorityTtl`은 `security.maxTurnWallClock`보다 짧아야 한다.
+- `security.turnAuthorityTtl`은 `security.maxTurnWallClock`보다 짧아야 한다. reference state app의 turn lease TTL 상한이 5분이므로(§34) `turnAuthorityTtl`은 5m 이하로 둔다. parser는 아직 이 5분 상한을 검사하지 않으며, 두 값은 state app에 자동으로 전달되지 않는다. state app은 `CIRCULUSD_STATE_ADMISSION_POLICY`의 `turnLeaseTTLms`와 `maxTurnWallClockMs`(생략 시 2시간)를 사용하므로 운영자가 같은 값을 넣는다.
 - `resourceProfiles`와 `agentShardProfiles`는 각각 1개 이상이다. `policy.users.defaultMaximumResourceProfile`은 정의된 resource profile을 가리킨다. `policy.extensions.<id>.minimumResourceProfile`은 정의된 profile이어야 하며 모든 항목이 기본 최대 profile 이하여야 한다.
 - `models.default`는 `models.endpoints`의 key여야 한다.
 - 설치 profile은 활성 backend 집합을 고정한다. `lightweight`는 nsjail만, `docker`는 docker만, `firecracker`는 firecracker만 활성이고 각자가 default backend다. `full`은 default backend가 `docker` 또는 `nsjail`이며, `strictInstall: true`이면 세 backend가 모두 활성이어야 한다. `development`는 nsjail 또는 docker가 활성이고 firecracker는 비활성이다. 위 예시는 `full` profile이다.
@@ -5985,6 +6051,24 @@ Security:
 ### 48.4 Tamper resistance
 
 Audit sink는 최소한 단조 증가 sequence를 MUST 가진다. production profile에서는 hash chain과 periodic signed checkpoint를 SHOULD 사용하고, development profile에서는 MAY로 완화할 수 있다. 일반 application log가 audit authority가 되어서는 안 된다.
+
+audit row는 그 row를 덮는 서명된 checkpoint가 있을 때에만 보존 대상에서 뺄 수 있다. reference 구현의 두 audit stream은 다음 규칙을 따른다.
+
+**Credential audit** (`internal/authstate`, `internal/auditcheckpoint`):
+
+- credential object(`auth:<tenantId>`)와 account object(`auth-accounts:<tenantId>`)는 현재 record, chain head, 열린 tail만 state에 둔다. tail이 segment 크기(기본 128 row, 최대 512)에 이르는 transaction은 그 row들을 같은 object의 immutable receipt(`auth-audit-segment.v1/<index>`)로 seal한다. 따라서 credential 변경과 그 audit row는 원자적으로 commit되고 state bytes는 traffic에 비례해 자라지 않는다. 검증은 열린 tail과 각 record의 최신 row를 대상으로 한다. 무한 chain을 가진 state schema 1은 migrate하지 않고 거부한다.
+- checkpoint(`circulus.audit-checkpoint.v2`)는 chain prefix(head sequence, head digest)를 증명하며 head가 앞으로 나가도 유효하다. 따라서 동시 append가 publication을 막지 못한다. publisher는 서명한 뒤 같은 object의 transaction에서 그 위치가 아직 retained chain 위에 있는지 확인하고 immutable receipt로 publish한다. checkpoint는 credential 사용을 허가하지 않고 head가 최신임을 보증하지도 않는다.
+- truncation(retention floor 전진)은 checkpoint가 고정된 public key로 검증되고, audit group·tenant·object·source·signer identity claim이 publisher와 같고, 같은 checkpoint가 그 object의 receipt로 durable하게 publish되어 있고, 그 head가 아직 retained 위치일 때에만 한다. floor는 뒤로 가지 않고 열린 tail로 들어가지 않으므로(마지막으로 seal된 row까지) checkpoint head보다 낮을 수 있다. floor 이하 row는 더 이상 제공하지 않으며 검증에도 필요하지 않다. credential record는 바뀌지 않는다. celld storage에는 receipt 삭제가 없으므로 seal된 receipt의 물리 회수는 native storage 유지보수 작업이다.
+
+**State-app Audit cell** (Audit DO):
+
+- aggregate 한도(3 MiB, 100,000 item)는 genesis 이후 전체가 아니라 retained segment에만 적용한다. 일반 append는 그보다 64 KiB / 1,024 item 낮은 append 한도에서 멈추므로 가득 찬 segment에도 checkpoint와 prune entry가 들어간다. `audit.` prefix event type은 일반 append에 쓸 수 없다.
+- `record_audit_checkpoint`(capability `audit.checkpoint`)는 retained chain의 한 위치(sequence, hash)에 대한 Ed25519 서명 checkpoint를 `audit.checkpoint` entry로 append한다. 서명 대상은 claims `{tenantId, throughSequence, throughHash, keyId}`의 `circulusd.state-app.audit-checkpoint` domain structured digest 32 bytes다. 이 domain은 credential audit checkpoint와 다르므로 같은 key를 두 stream에 써도 한쪽의 서명이 다른 쪽에서 유효하지 않다. 이미 prune된 위치나 chain과 다른 hash를 덮는 checkpoint는 거부한다.
+- `prune_audit_prefix`(capability `audit.prune`)는 retained checkpoint가 덮는 prefix를 한 번에 최대 1,000 entry까지 그 receipt, command index와 함께 제거하고 `audit.prune` entry를 append한다. 제거된 지점이 retention base가 되며, retained chain은 그 base부터 검증한다.
+- retention base 안쪽에서 시작하는 read는 `pruned`와 retention base를 응답한다. receipt가 prune된 command의 재시도는 commit 여부를 더 이상 답할 수 없으므로 replay도 append도 하지 않고 `FAILED_PRECONDITION`으로 거부한다.
+- `audit.status` RPC는 head, retention base, retained entry 수, 최신 checkpoint, capacity(encoded bytes와 item 수, append 한도와 hard 한도, append 한도 대비 80% 이상이면 `warning`, 95% 이상이면 `critical`)를 보고한다.
+- checkpoint signer key는 trusted host binding `CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS`(1–8개의 `keyId`, `publicKeyHex`)로 고정한다. key는 `internal/ed25519key`의 canonical prime-order 규칙을 따라야 한다. checkpoint가 이름 붙인 `(keyId, publicKey)`가 고정된 항목과 byte 단위로 같지 않으면 `PERMISSION_DENIED`로 거부하고, 같으면 고정된 key로 서명을 검증한다. caller가 가져온 key만으로는 충분하지 않다. prune은 덮는 checkpoint를 현재 고정된 key로 다시 검증하므로, binding에서 제거된 key의 checkpoint는 더 이상 prune을 허가하지 않는다.
+- binding이 없으면 checkpoint와 prune만 `FAILED_PRECONDITION`으로 거부하고(fail closed) append와 read는 동작한다. binding이 malformed이면 모든 Audit 요청이 실패한다. 형식과 key rotation 절차는 `docs/reference/state-app-credentials.md`를 따른다.
 
 ### 48.5 Source map
 
