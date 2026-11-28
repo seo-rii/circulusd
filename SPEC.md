@@ -3995,7 +3995,9 @@ python script
 규칙(MUST):
 
 - **신뢰 시각.** T는 복구 결정을 commit하는 Session DO transaction의 시각이다. caller가 보낸 시각을 이 판정에 쓰지 않는다.
-- **시작 유예.** G는 양수의 유한한 deployment 정책 값이며, D 이전에 소비된 start claim의 provider 시작 fact가 ledger에 나타날 수 있는 최대 지연을 덮어야 한다. start claim이 있고 ledger가 `absent` 또는 `unknown`이면 T가 D + G를 지나기 전에는 결정하지 않고 외부 fact를 기다린다. abort 요청도 이 대기를 줄이지 않는다.
+- **시작 유예.** G는 D 이전에 소비된 start claim의 provider 시작 fact가 ledger에 나타날 수 있는 최대 지연을 덮어야 한다. v0.3은 G를 6분으로 고정한다: dispatch consumer가 claim 뒤 starter를 실행하는 최대 시간 5분에, starter의 fact 기록과 broker·Session DO 사이 시계 차이를 덮는 여유 1분을 더한 값이다. broker와 Session DO는 같은 G를 MUST 사용한다. start claim이 있고 ledger가 `absent` 또는 `unknown`이면 T가 D + G를 지나기 전에는 결정하지 않고 외부 fact를 기다린다. abort 요청도 이 대기를 줄이지 않는다.
+- **attempt별 start claim.** Session DO는 (effect, attempt)마다 start claim 기록을 하나씩 보존한다. 종결된 attempt의 기록은 history archive 뒤에도 남으며, 같은 attempt의 claim 재요청은 원래 receipt의 replay 또는 conflict로만 응답한다.
+- **turn lease와의 관계.** G는 현재 turn lease 최대 TTL보다 길다. 따라서 `R`(attempt + 1 예약)은 lease renewal 없이는 lease 만료로 실패할 수 있다. 이 경우 effect state는 바뀌지 않고, abort를 요청하면 `I`로 종결된다.
 - **같은 attempt 재시작 금지.** `R`은 새 preparation permit, 새 dispatch permit, 새 start claim을 갖는 attempt + 1을 예약한다. 재시도 permit의 deadline은 T보다 뒤이고 turn lease 만료 시각을 넘지 않아야 한다. 예약할 수 없으면(lease 만료 등) 결정은 실패하고 effect state는 바뀌지 않는다.
 - **start claim 유지.** start claim은 복구 결정 뒤에도 같은 attempt의 중복 dispatch를 계속 막는다.
 - **외부 fact 우선.** ledger가 `committed` 또는 `failed`이면 start claim, 시각, abort와 무관하게 그 fact를 따른다.
