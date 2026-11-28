@@ -9,10 +9,11 @@ import {
   type SessionAggregateState,
   type SessionFence,
 } from "../session/index.ts";
-import { assertWorkspaceInvariants } from "./aggregate.ts";
+import { assertWorkspaceInvariants, resolvedArchivedInvocation } from "./aggregate.ts";
 import { workspaceError } from "./errors.ts";
 import type {
   WorkspaceAggregateState,
+  WorkspaceArchivedInvocation,
   WorkspaceCommitResult,
 } from "./types.ts";
 
@@ -129,6 +130,10 @@ export async function deriveSessionWorkspaceRecoveryFence(
 export function projectWorkspaceInvocationForRecovery(
   state: WorkspaceAggregateState,
   fence: SessionWorkspaceRecoveryFence,
+  // The archived facts for an invocation that is no longer hot, read with
+  // readArchivedWorkspaceInvocation. Required once the cell archived anything:
+  // absence from hot state alone is not an answer.
+  archived: WorkspaceArchivedInvocation | null | undefined = undefined,
 ): WorkspaceInvocationRecoveryProjection {
   assertWorkspaceInvariants(state);
   parseDigest(fence.runtimeRevisionDigest, "recovery fence runtimeRevisionDigest");
@@ -175,7 +180,7 @@ export function projectWorkspaceInvocationForRecovery(
 
   const record = state.invocationLedger.find(
     (candidate) => candidate.invocationId === fence.invocationId,
-  );
+  ) ?? resolvedArchivedInvocation(state, fence.invocationId, archived)?.ledger ?? undefined;
   if (record === undefined) {
     return {
       status: "absent",
