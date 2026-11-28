@@ -51,6 +51,7 @@ export const SCHEMA_SOURCE_FILES = Object.freeze([
   "../src/host/session-history-index.ts",
   "../src/host/session-history-store.ts",
   "../src/host/storage.ts",
+  "../src/host/workspace-archive.ts",
   "../src/session/aggregate.ts",
   "../src/session/broker-types.ts",
   "../src/session/broker-validation.ts",

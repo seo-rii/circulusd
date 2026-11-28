@@ -1,7 +1,91 @@
 import type { Digest, EffectService, ReplayPolicy } from "@circulusd/protocol-types";
 
-export const WORKSPACE_STATE_SCHEMA_VERSION = 3 as const;
+export const WORKSPACE_STATE_SCHEMA_VERSION = 4 as const;
 export const WORKSPACE_COMMAND_SCHEMA_VERSION = 3 as const;
+
+/**
+ * Hot-state retention for one Workspace cell (review 2026-11-27 B-8).
+ *
+ * The whole hot state is one host record (`MAX_RECORD_BYTES` / `MAX_RECORD_ITEMS`)
+ * that every command decodes, validates and clones several times, so it must not
+ * grow with the workspace's lifetime. Records beyond these windows move into the
+ * cell's authenticated archive (an index whose anchor is part of the hot state).
+ * Nothing is deleted: an archived invocation still answers idempotent replay,
+ * ledger lookup and recovery, and an archived lease, ticket or commit ID is still
+ * refused on reuse. The windows only bound what is decoded on every command.
+ */
+export const WORKSPACE_HOT_RETENTION = Object.freeze({
+  /**
+   * Revisions kept hot, the current one included. This is also the retained
+   * snapshot set: only these revisions can be materialized, because an archived
+   * revision is no longer a GC mark root (SPEC §16.4). A committed invocation's
+   * ledger record leaves together with its revision. A revision that a live
+   * materialization ticket still pins is never archived.
+   */
+  revisions: 16,
+  /**
+   * Terminal invocations without a commit (released, expired, canceled, timed out,
+   * admission expired, or only fail-policy conflict receipts). Active and queued
+   * invocations are never archived.
+   */
+  terminalInvocations: 32,
+  /** Reserved lease IDs not referenced by the active lease or the queue. */
+  knownLeaseIds: 64,
+  /** Reserved materialization ticket IDs not referenced by a live ticket. */
+  knownMaterializationTicketIds: 64,
+  /**
+   * Archive index insertions one command may perform. A command adds at most one
+   * revision with its invocation (two insertions), one lease ID and one ticket ID,
+   * so this drains a backlog (for example after a schema migration) while staying
+   * inside the 128-key transaction budget. The host halves it on budget overflow.
+   */
+  archiveMovesPerCommand: 16,
+});
+
+/** Authenticated archive index anchor; same shape as the Session history root. */
+export interface WorkspaceArchiveAnchor {
+  version: 1;
+  root: { nodeId: number; digest: Digest } | null;
+  nextNodeId: number;
+  size: number;
+}
+
+export type WorkspaceArchiveEntry =
+  | { readonly kind: "row"; readonly value: unknown }
+  | { readonly kind: "marker" }
+  | { readonly kind: "released" };
+
+/**
+ * One transaction's view of the Workspace archive. Reads verify content digests
+ * against the anchor; writes are staged until the host persists the command.
+ * `released` marks an invocation that was moved back into hot state.
+ */
+export interface WorkspaceArchivePort {
+  anchor(): WorkspaceArchiveAnchor;
+  get(key: string): Promise<WorkspaceArchiveEntry | null>;
+  putRow(key: string, value: unknown): Promise<void>;
+  putMarker(key: string): Promise<void>;
+  release(key: string): Promise<void>;
+}
+
+export interface WorkspaceApplyContext {
+  /** Server-observed transaction time. */
+  readonly transactionTime: number;
+  /** Absent in pure use: nothing is archived and an archived lookup fails closed. */
+  readonly archive?: WorkspaceArchivePort;
+  /** Overrides `WORKSPACE_HOT_RETENTION.archiveMovesPerCommand`. */
+  readonly archiveMoveBudget?: number;
+}
+
+/** All facts about one invocation moved out of hot state together. */
+export interface WorkspaceArchivedInvocation {
+  readonly invocationId: string;
+  readonly history: WorkspaceLeaseHistoryRecord | null;
+  readonly conflicts: readonly WorkspaceLeaseConflictRecord[];
+  readonly ledger: WorkspaceInvocationRecord | null;
+  /** The committed revision's time when `ledger` is present. */
+  readonly committedAt: number | null;
+}
 
 export type WorkspaceBackend = "nsjail" | "docker" | "firecracker";
 export type WorkspaceAccessMode = "read_only" | "read_write";
@@ -249,6 +333,7 @@ export interface WorkspaceAggregateState {
   eventSequence: number;
   revision: number;
   rootDigest: Digest;
+  /** Hot window: contiguous revisions ending at `revision` (WORKSPACE_HOT_RETENTION). */
   revisions: WorkspaceRevision[];
   nextLeaseGeneration: number;
   nextLeaseEnqueueSequence: number;
@@ -260,6 +345,8 @@ export interface WorkspaceAggregateState {
   knownLeaseIds: string[];
   knownMaterializationTicketIds: string[];
   invocationLedger: WorkspaceInvocationRecord[];
+  /** Anchor of the archive holding every record moved out of the hot arrays above. */
+  archive: WorkspaceArchiveAnchor;
 }
 
 interface WorkspaceCommandBase {
