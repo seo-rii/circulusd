@@ -3,28 +3,110 @@ package sandboxd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"strings"
+	"sync"
 	"syscall"
 )
 
+// toolBaseEnvironment is the fixed environment every tool process starts
+// with. It matches the variables the NsJail launch plan gives sandboxd
+// (PATH, HOME on the per-sandbox scratch tmpfs, TMPDIR) plus a UTF-8 locale
+// that needs no generated locale data. Entries are sorted by name.
+var toolBaseEnvironment = []string{
+	"HOME=/scratch",
+	"LANG=C.UTF-8",
+	"PATH=/usr/local/bin:/usr/bin:/bin",
+	"TMPDIR=/tmp",
+}
+
+// ToolBaseEnvironment returns a copy of the fixed base environment given to
+// every tool process before RunSpec.Environment overrides are applied.
+func ToolBaseEnvironment() []string {
+	return append([]string(nil), toolBaseEnvironment...)
+}
+
+// toolEnvironment applies trusted overrides to the base environment. It never
+// consults the supervisor's own environment.
+func toolEnvironment(overrides []string) ([]string, error) {
+	environment := ToolBaseEnvironment()
+	seen := make(map[string]struct{}, len(overrides))
+	for _, entry := range overrides {
+		name, _, found := strings.Cut(entry, "=")
+		if !found || name == "" || strings.IndexByte(entry, 0) >= 0 {
+			return nil, fmt.Errorf("%w: tool environment entries must be NAME=value without NUL", ErrInvalidRequest)
+		}
+		if _, repeated := seen[name]; repeated {
+			return nil, fmt.Errorf("%w: tool environment name %q is repeated", ErrInvalidRequest, name)
+		}
+		seen[name] = struct{}{}
+		replaced := false
+		for index, base := range environment {
+			if strings.HasPrefix(base, name+"=") {
+				environment[index] = entry
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			environment = append(environment, entry)
+		}
+	}
+	return environment, nil
+}
+
+// processContainer is a kill domain holding one process and all of its
+// descendants, whatever process group or session they move to.
+type processContainer interface {
+	// configure arranges for the process to start inside the container.
+	configure(*syscall.SysProcAttr)
+	// kill ends every process in the container.
+	kill() error
+	// release kills any remaining process and removes the container.
+	release()
+}
+
 // NewDevelopmentExecRunner returns the local os/exec implementation. It is a
 // development adapter, not a replacement for NsJail, Docker, or Firecracker.
+// Its kill domain is the process group, which descendants leave with setsid;
+// NewCgroupExecRunner gives each process its own cgroup instead.
 func NewDevelopmentExecRunner() Runner {
 	return developmentExecRunner{}
 }
 
-type developmentExecRunner struct{}
+type developmentExecRunner struct {
+	// newContainer, when set, gives each process its own kill domain.
+	newContainer func() (processContainer, error)
+}
 
-func (developmentExecRunner) Start(ctx context.Context, spec RunSpec) (RunningProcess, error) {
+func (runner developmentExecRunner) Start(ctx context.Context, spec RunSpec) (RunningProcess, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	environment, err := toolEnvironment(spec.Environment)
+	if err != nil {
 		return nil, err
 	}
 	command := exec.Command(spec.ExecutablePath, spec.Arguments...)
 	command.Dir = spec.WorkingDirectory
-	command.Env = []string{}
+	command.Env = environment
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var container processContainer
+	if runner.newContainer != nil {
+		if container, err = runner.newContainer(); err != nil {
+			return nil, err
+		}
+		container.configure(command.SysProcAttr)
+	}
+	started := false
+	defer func() {
+		if !started && container != nil {
+			container.release()
+		}
+	}()
 	stdin, err := command.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -46,7 +128,12 @@ func (developmentExecRunner) Start(ctx context.Context, spec RunSpec) (RunningPr
 	}
 	command.Stdout = stdoutWriter
 	command.Stderr = stderrWriter
-	err = command.Start()
+	pid, err := startManagedChild(func() (int, error) {
+		if err := command.Start(); err != nil {
+			return 0, err
+		}
+		return command.Process.Pid, nil
+	})
 	// The child holds its own copies; the parent's must not delay EOF.
 	_ = stdoutWriter.Close()
 	_ = stderrWriter.Close()
@@ -56,19 +143,26 @@ func (developmentExecRunner) Start(ctx context.Context, spec RunSpec) (RunningPr
 		_ = stderr.Close()
 		return nil, err
 	}
+	started = true
 	return &developmentExecProcess{
-		command: command,
-		stdin:   &developmentExecStdin{pipe: stdin},
-		stdout:  stdout,
-		stderr:  stderr,
+		command:   command,
+		pid:       pid,
+		container: container,
+		stdin:     &developmentExecStdin{pipe: stdin},
+		stdout:    stdout,
+		stderr:    stderr,
 	}, nil
 }
 
 type developmentExecProcess struct {
-	command *exec.Cmd
-	stdin   *developmentExecStdin
-	stdout  io.ReadCloser
-	stderr  io.ReadCloser
+	command   *exec.Cmd
+	pid       int
+	container processContainer
+	stdin     *developmentExecStdin
+	stdout    io.ReadCloser
+	stderr    io.ReadCloser
+
+	releaseOnce sync.Once
 }
 
 func (process *developmentExecProcess) Stdin() ProcessStdin {
@@ -113,6 +207,9 @@ func (process *developmentExecProcess) Stderr() io.ReadCloser {
 	return process.stderr
 }
 
+// SignalGroup delivers interrupt and terminate to the process group. Kill and
+// cancel use the process container when there is one, which also reaches
+// descendants that left the group.
 func (process *developmentExecProcess) SignalGroup(signal ProcessSignal) error {
 	var osSignal syscall.Signal
 	switch signal {
@@ -121,6 +218,9 @@ func (process *developmentExecProcess) SignalGroup(signal ProcessSignal) error {
 	case SignalTerminate:
 		osSignal = syscall.SIGTERM
 	case SignalKill, SignalCancel:
+		if process.container != nil {
+			return process.container.kill()
+		}
 		osSignal = syscall.SIGKILL
 	default:
 		return ErrInvalidSignal
@@ -132,8 +232,17 @@ func (process *developmentExecProcess) SignalGroup(signal ProcessSignal) error {
 	return err
 }
 
+func (process *developmentExecProcess) Release() {
+	process.releaseOnce.Do(func() {
+		if process.container != nil {
+			process.container.release()
+		}
+	})
+}
+
 func (process *developmentExecProcess) Wait() RunResult {
 	err := process.command.Wait()
+	releaseManagedChild(process.pid)
 	result := RunResult{ExitCode: process.command.ProcessState.ExitCode()}
 	if err == nil {
 		return result
@@ -160,3 +269,29 @@ func (process *developmentExecProcess) Wait() RunResult {
 
 var _ Runner = developmentExecRunner{}
 var _ RunningProcess = (*developmentExecProcess)(nil)
+
+// managedChildren holds the PIDs of children that a runner waits for itself.
+// The orphan reaper never reaps them. A runner starts a child and registers
+// it while holding mu, so the reaper cannot see an unregistered child of a
+// runner exit.
+var managedChildren = struct {
+	mu   sync.Mutex
+	pids map[int]struct{}
+}{pids: make(map[int]struct{})}
+
+func startManagedChild(start func() (int, error)) (int, error) {
+	managedChildren.mu.Lock()
+	defer managedChildren.mu.Unlock()
+	pid, err := start()
+	if err != nil {
+		return 0, err
+	}
+	managedChildren.pids[pid] = struct{}{}
+	return pid, nil
+}
+
+func releaseManagedChild(pid int) {
+	managedChildren.mu.Lock()
+	delete(managedChildren.pids, pid)
+	managedChildren.mu.Unlock()
+}

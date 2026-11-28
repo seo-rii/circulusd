@@ -267,7 +267,9 @@ func TestSupervisorConcurrentReconnectHasNoSequenceGaps(t *testing.T) {
 	}
 }
 
-func TestSupervisorDisconnectsSlowClientAndBoundsReplay(t *testing.T) {
+// A client that stops reading pauses the producer instead of losing output:
+// the supervisor stops reading the process pipe until the client drains.
+func TestSupervisorPausesOutputForSlowClientAndBoundsReplay(t *testing.T) {
 	t.Parallel()
 
 	supervisor, runner := newFakeSupervisor(t, sandboxd.Config{
@@ -287,23 +289,51 @@ func TestSupervisorDisconnectsSlowClientAndBoundsReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Attach() error = %v", err)
 	}
+	defer slow.Close()
 
-	for _, output := range []string{"a", "b", "c", "d"} {
-		if err := process.EmitStdout([]byte(output)); err != nil {
-			t.Fatalf("EmitStdout(%q) error = %v", output, err)
+	outputs := []string{"a", "b", "c", "d", "e", "f"}
+	emitted := make(chan error, 1)
+	go func() {
+		for _, output := range outputs {
+			if err := process.EmitStdout([]byte(output)); err != nil {
+				emitted <- err
+				return
+			}
+		}
+		emitted <- nil
+	}()
+	// Each write blocks until the supervisor reads it, so a paused producer
+	// leaves the writer blocked rather than the slow client disconnected.
+	select {
+	case err := <-emitted:
+		t.Fatalf("all output was consumed without a reader (error %v); producer was not paused", err)
+	case streamErr := <-slow.Done:
+		t.Fatalf("slow attachment ended with %v, want a paused producer", streamErr)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	var stdout strings.Builder
+	for event := range slow.Events {
+		if event.Type == sandboxd.EventStdout {
+			stdout.Write(event.Data)
+			if stdout.Len() == len(outputs) {
+				break
+			}
 		}
 	}
-	select {
-	case streamErr := <-slow.Done:
-		if !errors.Is(streamErr, sandboxd.ErrOutputBackpressure) {
-			t.Fatalf("slow attachment error = %v, want ErrOutputBackpressure", streamErr)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("slow attachment was not disconnected")
+	if err := <-emitted; err != nil {
+		t.Fatalf("EmitStdout() error = %v", err)
+	}
+	if stdout.String() != strings.Join(outputs, "") {
+		t.Fatalf("slow attachment stdout = %q, want every write", stdout.String())
 	}
 	process.Complete(sandboxd.RunResult{ExitCode: 0})
 	if _, err := supervisor.Wait(context.Background(), created.Handle); err != nil {
 		t.Fatalf("Wait() error = %v", err)
+	}
+	remaining, streamErr := collectAttachment(t, slow)
+	if streamErr != nil || len(remaining) == 0 || remaining[len(remaining)-1].Type != sandboxd.EventExit {
+		t.Fatalf("slow attachment tail = %#v, error %v, want the exit event", remaining, streamErr)
 	}
 
 	if _, err := supervisor.Attach(context.Background(), created.Handle, 0); !errors.Is(err, sandboxd.ErrReplayUnavailable) {
@@ -620,4 +650,27 @@ func collectAttachment(t *testing.T, attachment *sandboxd.Attachment) ([]sandbox
 		events = append(events, event)
 	}
 	return events, <-attachment.Done
+}
+
+// The runner releases a process, ending any remaining descendant, before the
+// supervisor reports it finished.
+func TestSupervisorReleasesRunnerProcessBeforeReportingExit(t *testing.T) {
+	t.Parallel()
+
+	supervisor, runner := newFakeSupervisor(t, sandboxd.Config{})
+	created, err := supervisor.Spawn(context.Background(), validSpawnRequest(t))
+	if err != nil {
+		t.Fatalf("Spawn() error = %v", err)
+	}
+	process := nextFakeProcess(t, runner)
+	if releases := process.Releases(); releases != 0 {
+		t.Fatalf("running process was released %d times", releases)
+	}
+	process.Complete(sandboxd.RunResult{ExitCode: 0})
+	if _, err := supervisor.Wait(context.Background(), created.Handle); err != nil {
+		t.Fatalf("Wait() error = %v", err)
+	}
+	if releases := process.Releases(); releases != 1 {
+		t.Fatalf("finished process was released %d times, want once", releases)
+	}
 }

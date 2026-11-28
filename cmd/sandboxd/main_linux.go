@@ -5,7 +5,9 @@
 // loads the sealed command manifest, and serves the sandbox process protocol
 // (package sandboxrpc) on a private Unix socket. Its process runner uses
 // os/exec and relies on the surrounding NsJail, Docker or Firecracker sandbox
-// for isolation.
+// for isolation. sandboxd reaps every orphaned descendant of its tools, and
+// with --process-cgroup-root it gives each tool process its own cgroup v2
+// kill domain; it fails to start rather than run without one it was given.
 package main
 
 import (
@@ -59,6 +61,8 @@ type daemonDependencies struct {
 	newSupervisor func(sandboxd.Config) (*sandboxd.Supervisor, error)
 	listen        func(sandboxrpc.ServerConfig) (daemonServer, error)
 	runner        sandboxd.Runner
+	// newCgroupRunner builds the runner used with --process-cgroup-root.
+	newCgroupRunner func(string) (sandboxd.Runner, error)
 }
 
 type singleStringValue struct {
@@ -119,7 +123,16 @@ func (values *uidValues) Set(raw string) error {
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	os.Exit(execute(ctx, os.Args[1:], defaultDependencies()))
+	// sandboxd is PID 1 of its sandbox, or a subreaper otherwise: every
+	// orphaned tool descendant becomes its child and must be reaped.
+	stopReaper, err := sandboxd.StartOrphanReaper()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sandboxd: start orphan reaper: %v\n", err)
+		os.Exit(1)
+	}
+	exitCode := execute(ctx, os.Args[1:], defaultDependencies())
+	stopReaper()
+	os.Exit(exitCode)
 }
 
 func execute(ctx context.Context, arguments []string, dependencies daemonDependencies) int {
@@ -137,6 +150,7 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 	backendValue := singleStringValue{name: "backend"}
 	executionEnvironmentDigestValue := singleStringValue{name: "execution environment digest"}
 	protocolVersion := singleStringValue{name: "protocol version"}
+	processCgroupRoot := singleStringValue{name: "process cgroup root"}
 	var allowedClientUIDs uidValues
 	flags.Var(&socketPath, "control-socket", "canonical absolute private control socket path")
 	flags.Var(&manifestPath, "command-manifest", "canonical absolute sealed command manifest path")
@@ -147,6 +161,7 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 	flags.Var(&executionEnvironmentDigestValue, "execution-environment-digest", "canonical launch-time SHA-256 environment digest")
 	flags.Var(&protocolVersion, "protocol-version", "sandbox protocol major version")
 	flags.Var(&allowedClientUIDs, "allow-client-uid", "peer UID allowed to use the private socket; may be repeated")
+	flags.Var(&processCgroupRoot, "process-cgroup-root", "canonical absolute delegated cgroup v2 directory; each tool process gets its own child cgroup")
 	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 {
 		return 2
 	}
@@ -181,7 +196,10 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		!filepath.IsAbs(socketPath.value) || filepath.Clean(socketPath.value) != socketPath.value ||
 		socketPath.value == string(filepath.Separator) || manifestPath.value == "" ||
 		!filepath.IsAbs(manifestPath.value) || filepath.Clean(manifestPath.value) != manifestPath.value ||
-		manifestPath.value == string(filepath.Separator) {
+		manifestPath.value == string(filepath.Separator) ||
+		(processCgroupRoot.set && (!filepath.IsAbs(processCgroupRoot.value) ||
+			filepath.Clean(processCgroupRoot.value) != processCgroupRoot.value ||
+			processCgroupRoot.value == string(filepath.Separator))) {
 		if dependencies.stderr != nil {
 			fmt.Fprintln(dependencies.stderr, "sandboxd: invalid launch authority or path")
 		}
@@ -195,6 +213,18 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 	if err := ctx.Err(); err != nil {
 		fmt.Fprintln(dependencies.stderr, "sandboxd: launch context is unavailable")
 		return 1
+	}
+	runner := dependencies.runner
+	if processCgroupRoot.set {
+		if dependencies.newCgroupRunner == nil {
+			return 1
+		}
+		cgroupRunner, err := dependencies.newCgroupRunner(processCgroupRoot.value)
+		if err != nil || cgroupRunner == nil {
+			fmt.Fprintf(dependencies.stderr, "sandboxd: per-process cgroup containment: %v\n", err)
+			return 1
+		}
+		runner = cgroupRunner
 	}
 
 	commands, err := dependencies.loadCommands(manifestPath.value, uint32(parsedManifestOwnerUID))
@@ -216,7 +246,7 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		},
 		WorkspaceRoot:     workspaceRoot,
 		Commands:          commands,
-		Runner:            dependencies.runner,
+		Runner:            runner,
 		ReplayLimitBytes:  defaultReplayLimitBytes,
 		ReplayLimitEvents: defaultReplayLimitEvents,
 		SubscriberBuffer:  defaultSubscriberBuffer,
@@ -268,7 +298,8 @@ func defaultDependencies() daemonDependencies {
 		listen: func(config sandboxrpc.ServerConfig) (daemonServer, error) {
 			return sandboxrpc.ListenServer(config)
 		},
-		runner: sandboxd.NewDevelopmentExecRunner(),
+		runner:          sandboxd.NewDevelopmentExecRunner(),
+		newCgroupRunner: sandboxd.NewCgroupExecRunner,
 	}
 }
 
