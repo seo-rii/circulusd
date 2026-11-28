@@ -36,7 +36,12 @@ exists only in `_linux.go` files. The other three use
   Repeating the same UID is an error, and each list holds at most 64 UIDs.
 - **Single-use flags.** In `agentd`, `executord` and `sandboxd`, flags that are
   not repeatable may be given only once.
-- **Signals.** The daemons stop on `SIGINT` or `SIGTERM` and then exit `0`.
+- **Signals.** The daemons stop on `SIGINT` or `SIGTERM`. `platformd` and
+  `platformd-dev` exit `0` only when that shutdown finishes cleanly; if cleanup
+  fails (for example their own control socket cannot be removed) they exit
+  `1`. `agentd` and `executord` restore the default signal action after the
+  first signal, so a second `SIGINT` or `SIGTERM` ends a shutdown that hangs
+  and the process dies from that signal instead of returning an exit code.
 - **Help.** `-h` prints flag help and exits `2` for `platformd`,
   `platformd-dev`, `agentd`, `executord`, `sandboxd` and each `platformctl`
   subcommand. The other five commands discard flag help and print a one-line
@@ -113,8 +118,9 @@ It reports these capabilities as unavailable with reason `NOT_WIRED`:
 
 **Exit codes:**
 
-- `0`: stopped by a signal.
-- `1`: the control socket could not be opened or served.
+- `0`: stopped by a signal and shut down cleanly.
+- `1`: the control socket could not be opened or served, or shutdown cleanup
+  failed.
 - `2`: invalid flags, positional arguments or paths.
 
 ## platformd-dev
@@ -153,8 +159,8 @@ unavailable with reason `NOT_WIRED`:
 
 **Exit codes:**
 
-- `0`: stopped by a signal.
-- `1`: a listener could not be opened or served.
+- `0`: stopped by a signal and shut down cleanly.
+- `1`: a listener could not be opened or served, or shutdown cleanup failed.
 - `2`: invalid flags, listen address or socket path.
 
 ## agentd
@@ -191,7 +197,7 @@ expected `AGENTD` role.
 
 **Exit codes:**
 
-- `0`: stopped by a signal.
+- `0`: stopped by the first signal.
 - `1`: the socket could not be opened or served.
 - `2`: invalid flags or socket path, or no UID authority.
 
