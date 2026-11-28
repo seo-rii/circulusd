@@ -220,7 +220,7 @@ function sessionCapacity(state: SessionAggregateState) {
   // event produced by one terminal/recovery transition. Its reservation is spent
   // as that transition advances, so abort/claim/settlement can still commit when
   // ordinary forward growth has reached the admission boundary.
-  let units = 2 * state.queuedTurns.length;
+  let units = state.queuedTurns.reduce((total, turn) => total + (turn.cancelReason === undefined ? 2 : 1), 0);
   if (state.activeTurn !== null) units += state.activeTurn.abortRequested ? 1 : 2;
   for (const effect of state.effects) {
     if (effect.phase === "prepared") units += 4;
@@ -652,6 +652,11 @@ function assertSessionCommandOutcome(
       ) {
         sessionError(errorCode, `${field}.status is unknown`);
       }
+      break;
+    }
+    case "queued_turn_cancelled": {
+      const outcome = validatedExactFields(value, ["kind", "turnId"], [], field, errorCode);
+      validatedIdentifier(outcome.turnId, `${field}.turnId`);
       break;
     }
     case "abort_finalized": {
@@ -1418,7 +1423,7 @@ export function assertSessionInvariants(state: SessionAggregateState): void {
         "turnLeaseGeneration",
         "leaseExpiresAt",
       ],
-      ["input", "inputRef", "checkpointChainDigest"],
+      ["input", "inputRef", "checkpointChainDigest", "cancelReason"],
       `state.queuedTurns[${index}]`,
       "FAILED_PRECONDITION",
     );
@@ -1453,6 +1458,7 @@ export function assertSessionInvariants(state: SessionAggregateState): void {
     parseDigest(turn.inputDigest, `queued turn ${turn.turnId} inputDigest`);
     validatedInteger(turn.turnLeaseGeneration, "queued turn lease generation", 1);
     validatedInteger(turn.leaseExpiresAt, "queued turn lease expiry", 1);
+    if (turn.cancelReason !== undefined) validatedIdentifier(turn.cancelReason, "queued turn cancelReason");
   }
 
   if (state.activeTurn === null) {
@@ -1478,7 +1484,7 @@ export function assertSessionInvariants(state: SessionAggregateState): void {
         "abortReason",
         "activeEffectId",
       ],
-      ["input", "inputRef", "checkpointChainDigest"],
+      ["input", "inputRef", "checkpointChainDigest", "wallClockDeadline"],
       "state.activeTurn",
       "FAILED_PRECONDITION",
     );
@@ -1533,6 +1539,10 @@ export function assertSessionInvariants(state: SessionAggregateState): void {
     }
     validatedInteger(active.turnLeaseGeneration, "active turn lease generation", 1);
     validatedInteger(active.leaseExpiresAt, "active turn lease expiry", 1);
+    if (active.wallClockDeadline !== undefined &&
+      validatedInteger(active.wallClockDeadline, "active turn wall-clock deadline", 1) < active.leaseExpiresAt) {
+      sessionError("FAILED_PRECONDITION", "active turn lease outlives its wall-clock deadline");
+    }
   }
 
   if (representedTurnIds.size !== knownTurns.size) {
@@ -2579,6 +2589,9 @@ async function applySessionCoreCommand(
         "reason",
       ];
       break;
+    case "cancel_queued_turn":
+      commandFields = ["kind", "commandId", "expectedEventSequence", "turnId", "transactionTime", "reason"];
+      break;
     case "finalize_abort":
       commandFields = [
         "kind",
@@ -3182,8 +3195,13 @@ async function applySessionCoreCommand(
       next.knownTurnIds.push(turnId);
       const activated = next.activeTurn === null;
       if (activated) {
+        const policy = context?.turnLeasePolicy;
+        const wallClockDeadline = policy === undefined ? undefined : verificationTime + policy.maxTurnWallClockMs;
         next.activeTurn = {
           ...queuedTurn,
+          ...(wallClockDeadline === undefined ? {} : {
+            leaseExpiresAt: Math.min(leaseExpiresAt, wallClockDeadline), wallClockDeadline,
+          }),
           status: "active",
           abortRequested: false,
           abortReason: null,
@@ -4196,6 +4214,19 @@ async function applySessionCoreCommand(
       break;
     }
 
+    case "cancel_queued_turn": {
+      const turnId = validatedIdentifier(command.turnId, "turnId");
+      const reason = validatedIdentifier(command.reason, "cancel reason");
+      validatedInteger(command.transactionTime, "transactionTime", 0);
+      const queued = next.queuedTurns.find((turn) => turn.turnId === turnId);
+      if (queued === undefined) sessionError("NOT_FOUND", `turn ${turnId} is not queued`);
+      // As for an active turn, the first request is the audited cause.
+      if (queued.cancelReason !== undefined) sessionError("FAILED_PRECONDITION", "abort was already requested");
+      queued.cancelReason = reason;
+      outcome = { kind: "queued_turn_cancelled", turnId };
+      break;
+    }
+
     case "finalize_abort": {
       const active = next.activeTurn;
       if (active === null || active.turnId !== command.turnId) {
@@ -4270,6 +4301,9 @@ async function applySessionCoreCommand(
       const verificationTime = context?.transactionTime ?? transactionTime;
       if (nextLeaseExpiresAt <= verificationTime) {
         sessionError("FAILED_PRECONDITION", "the rotated turn lease must expire in the future");
+      }
+      if (active.wallClockDeadline !== undefined && nextLeaseExpiresAt > active.wallClockDeadline) {
+        sessionError("FAILED_PRECONDITION", "the rotated turn lease exceeds the turn wall-clock deadline");
       }
       active.turnLeaseGeneration = nextTurnLeaseGeneration;
       active.leaseExpiresAt = nextLeaseExpiresAt;
@@ -4504,7 +4538,12 @@ async function applySessionCoreCommand(
       if (queued === undefined) {
         sessionError("FAILED_PRECONDITION", "queued turn disappeared during promotion");
       }
-      if (queued.leaseExpiresAt <= turnPromotionTime) {
+      // Under a trusted lease policy the lease is granted at activation, so the
+      // admission lease never expires a waiting turn; only its holder renews it.
+      const policy = context?.turnLeasePolicy;
+      const skipReason = queued.cancelReason ??
+        (policy === undefined && queued.leaseExpiresAt <= turnPromotionTime ? "turn lease expired before activation" : undefined);
+      if (skipReason !== undefined) {
         next.terminalTurns.push({
           turnId: queued.turnId,
           sequence: queued.sequence,
@@ -4515,15 +4554,20 @@ async function applySessionCoreCommand(
           leaseExpiresAt: queued.leaseExpiresAt,
           status: "aborted",
           abortRequested: true,
-          abortReason: "turn lease expired before activation",
+          abortReason: skipReason,
           result: null,
           error: null,
         });
         next.latestSettledTurn = queued.turnId;
         continue;
       }
+      const { cancelReason: _cancelReason, ...activated } = queued;
+      const wallClockDeadline = policy === undefined ? undefined : turnPromotionTime + policy.maxTurnWallClockMs;
       next.activeTurn = {
-        ...queued,
+        ...activated,
+        ...(policy === undefined || wallClockDeadline === undefined ? {} : {
+          leaseExpiresAt: Math.min(turnPromotionTime + policy.turnLeaseTTLms, wallClockDeadline), wallClockDeadline,
+        }),
         status: "active",
         abortRequested: false,
         abortReason: null,

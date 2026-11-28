@@ -52,6 +52,17 @@ export const SESSION_PUBLIC_EVENT_REPLAY_MAX_EVENTS = 256 as const;
 // Past deadline + grace, recovery may close the claimed attempt as unknown, but
 // never starts that attempt again. Must equal Go broker.DispatchStartGrace.
 export const SESSION_DISPATCH_START_GRACE_MS = 6 * 60_000;
+// SPEC §45 security.maxTurnWallClock default. A turn's lease can be renewed
+// only up to its activation time plus this bound.
+export const SESSION_DEFAULT_MAX_TURN_WALL_CLOCK_MS = 2 * 60 * 60_000;
+
+// Trusted host policy for turn leases (CIRCULUSD_STATE_ADMISSION_POLICY). A
+// lease is granted when a turn becomes active and renewed by its holder; the
+// renewed lease never passes activation + maxTurnWallClockMs.
+export interface SessionTurnLeasePolicy {
+  readonly turnLeaseTTLms: number;
+  readonly maxTurnWallClockMs: number;
+}
 
 export interface SessionPayloadRef {
   readonly encoding: "canonical-cbor-v1";
@@ -144,13 +155,23 @@ interface TurnRecordBase {
   leaseExpiresAt: number;
 }
 
-export type QueuedTurn = TurnRecordBase & StoredSessionInput & StoredTurnCheckpoint & { status: "queued" };
+// A queued turn's lease fields record its admission lease. Under a trusted
+// turn lease policy the lease is granted anew at activation, so they never
+// expire a waiting turn. A cancelled queued turn keeps its FIFO position (and
+// so the terminal ordering) until promotion skips it as aborted.
+export type QueuedTurn = TurnRecordBase & StoredSessionInput & StoredTurnCheckpoint & {
+  status: "queued";
+  cancelReason?: string;
+};
 
 export type ActiveTurn = TurnRecordBase & StoredSessionInput & StoredTurnCheckpoint & {
   status: "active" | "needs_confirmation";
   abortRequested: boolean;
   abortReason: string | null;
   activeEffectId: string | null;
+  // Activation time + maxTurnWallClockMs when the turn was activated under a
+  // trusted turn lease policy; absent for turns activated before that policy.
+  wallClockDeadline?: number;
 };
 
 interface TerminalTurnBase {
@@ -404,6 +425,7 @@ export interface SessionHistoryWitness {
 }
 export interface SessionApplyContext {
   readonly transactionTime: number;
+  readonly turnLeasePolicy?: SessionTurnLeasePolicy;
   readonly history?: SessionHistoryWitness;
   readonly historyMaxRecords?: number;
 }
@@ -512,6 +534,15 @@ export interface RequestAbortCommand extends ActiveTurnCommandBase {
   readonly reason: string;
 }
 
+// Cancels a queued (not yet active) turn. It stays at its FIFO position and is
+// skipped as aborted when it reaches the head.
+export interface CancelQueuedTurnCommand extends SessionCommandBase {
+  readonly kind: "cancel_queued_turn";
+  readonly transactionTime: number;
+  readonly turnId: string;
+  readonly reason: string;
+}
+
 export interface FinalizeAbortCommand extends ActiveTurnCommandBase {
   readonly kind: "finalize_abort";
   readonly transactionTime: number;
@@ -571,6 +602,7 @@ export type SessionCommand =
   | RecoverEffectCommand
   | ResolveConfirmationCommand
   | RequestAbortCommand
+  | CancelQueuedTurnCommand
   | FinalizeAbortCommand
   | RotateTurnLeaseCommand
   | RotateGenerationsCommand
@@ -639,6 +671,7 @@ export type SessionCommandOutcome =
       readonly turnId: string;
       readonly status: "active" | "needs_confirmation" | "aborted";
     }
+  | { readonly kind: "queued_turn_cancelled"; readonly turnId: string }
   | { readonly kind: "abort_finalized"; readonly turnId: string; readonly status: "aborted" }
   | {
       readonly kind: "turn_lease_rotated";

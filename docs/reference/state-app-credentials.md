@@ -81,7 +81,7 @@ openssl rand -hex 32 | tr -d '\n' > /etc/pi-platform/state/read.key
 
 | Binding | Exact shape | Limits |
 |---|---|---|
-| `CIRCULUSD_STATE_ADMISSION_POLICY` | `{"turnLeaseTTLms":120000}` | integer, 1–300000 ms |
+| `CIRCULUSD_STATE_ADMISSION_POLICY` | `{"turnLeaseTTLms":120000}` or `{"turnLeaseTTLms":120000,"maxTurnWallClockMs":7200000}` | `turnLeaseTTLms` integer, 1–300000 ms; optional `maxTurnWallClockMs` (default 7200000) is greater than the TTL and at most 86400000 ms |
 | `CIRCULUSD_STATE_BROKER_POLICY` | `{"engineStepLimits":{"maximumEvents":1,"maximumEphemeralBytes":1048576,"maximumWallClockMs":5000},"preparationTTLms":30000}` | `maximumEvents` must be 1; the others are safe integers ≥ 1 |
 
 Each policy is an object or a JSON string of that object. Both are exact: an

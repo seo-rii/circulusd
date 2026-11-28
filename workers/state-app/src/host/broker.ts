@@ -44,7 +44,9 @@ export async function brokerCommand(payload: SessionBrokerPayload, policy: Sessi
   const operation = await sessionBrokerOperationIdentity(payload);
   return { operation: payload.operation, body: payload.body, kind: "broker_operation",
     commandId: `broker:${operation.kind}:${operation.operationKeyDigest}`,
-    expectedEventSequence: payload.body.snapshot.eventSequence, operationKey: operation.operationKey,
+    // Turn control carries no snapshot: it is fenced by turn identity (and a
+    // renewal by its exact fence), so the owner applies it at its current sequence.
+    expectedEventSequence: "snapshot" in payload.body ? payload.body.snapshot.eventSequence : 0, operationKey: operation.operationKey,
     operationKeyDigest: operation.operationKeyDigest, authority: payload.authority,
     host: { policy: structuredClone(policy), opaque: crypto.getRandomValues(new Uint8Array(32)),
       secondaryOpaque: crypto.getRandomValues(new Uint8Array(32)), effectId: identity("effect"), invocationId: identity("inv") } } as SessionBrokerCommand;
