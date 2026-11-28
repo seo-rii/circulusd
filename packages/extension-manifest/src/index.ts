@@ -28,6 +28,8 @@ const MAX_PATH_BYTES = 256;
 const MAX_SOURCE_IMPORTS = 256;
 const MAX_AST_NODES = 10_000;
 const MAX_AST_DEPTH = 256;
+// Names that evaluate to the global object in at least one supported runtime.
+const GLOBAL_OBJECT_NAMES: ReadonlySet<string> = new Set(["globalThis", "self", "global", "window"]);
 
 const COMPATIBILITY = [
   "worker",
@@ -684,6 +686,100 @@ function snapshotFiles(value: ExtensionBundleFiles): readonly SnapshotFile[] {
   });
 }
 
+// The forbidden-API scan is best-effort: runtime code-generation denial is the security
+// boundary. These helpers catch the direct routes from a function or the global object to
+// a code generator without rejecting ordinary uses of `constructor`, `self` or `global`.
+function unwrapExpression(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isSatisfiesExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function isStaticKey(key: ts.Expression): key is ts.StringLiteral | ts.NoSubstitutionTemplateLiteral | ts.NumericLiteral {
+  return ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key) || ts.isNumericLiteral(key);
+}
+
+function staticMemberName(expression: ts.Expression): string | undefined {
+  if (ts.isPropertyAccessExpression(expression)) {
+    return expression.name.text;
+  }
+  if (ts.isElementAccessExpression(expression) && isStaticKey(expression.argumentExpression)) {
+    return expression.argumentExpression.text;
+  }
+  return undefined;
+}
+
+// Returns the object whose `constructor` member the expression reads.
+function constructorOwner(expression: ts.Expression): ts.Expression | undefined {
+  const current = unwrapExpression(expression);
+  if (
+    (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) &&
+    staticMemberName(current) === "constructor"
+  ) {
+    return current.expression;
+  }
+  return undefined;
+}
+
+// A function or class literal, or another `constructor` read, whose `constructor` is a
+// code generator such as Function or AsyncFunction.
+function isCodeObject(expression: ts.Expression): boolean {
+  const current = unwrapExpression(expression);
+  return (
+    ts.isFunctionExpression(current) ||
+    ts.isArrowFunction(current) ||
+    ts.isClassExpression(current) ||
+    constructorOwner(current) !== undefined
+  );
+}
+
+function isGlobalObject(expression: ts.Expression): boolean {
+  const current = unwrapExpression(expression);
+  if (ts.isIdentifier(current)) {
+    return GLOBAL_OBJECT_NAMES.has(current.text);
+  }
+  if (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
+    const name = staticMemberName(current);
+    return name !== undefined && GLOBAL_OBJECT_NAMES.has(name) && isGlobalObject(current.expression);
+  }
+  if (ts.isCallExpression(current) && current.arguments.length === 0) {
+    const callee = unwrapExpression(current.expression);
+    return (
+      (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) &&
+      staticMemberName(callee) === "valueOf" &&
+      isGlobalObject(callee.expression)
+    );
+  }
+  return false;
+}
+
+const REFLECTIVE_LOOKUPS: ReadonlySet<string> = new Set([
+  "Reflect.get",
+  "Reflect.getOwnPropertyDescriptor",
+  "Object.getOwnPropertyDescriptor",
+]);
+
+function reflectiveLookupName(expression: ts.Expression): string | undefined {
+  const callee = unwrapExpression(expression);
+  if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) {
+    return undefined;
+  }
+  const owner = unwrapExpression(callee.expression);
+  const member = staticMemberName(callee);
+  if (!ts.isIdentifier(owner) || member === undefined) {
+    return undefined;
+  }
+  const name = `${owner.text}.${member}`;
+  return REFLECTIVE_LOOKUPS.has(name) ? name : undefined;
+}
+
 function prepareExtension(value: unknown, bundleFiles: ExtensionBundleFiles): PreparedExtension {
   const manifest = normalizeManifest(value);
   const files = snapshotFiles(bundleFiles);
@@ -889,6 +985,56 @@ function prepareExtension(value: unknown, bundleFiles: ExtensionBundleFiles): Pr
           `$files[${JSON.stringify(path)}]`,
           `${node.argumentExpression.text} is forbidden`,
         );
+      }
+      // The name checks above only see static names. A function's `constructor` is a code
+      // generator, and a computed key on the global object can rebuild a forbidden name.
+      if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+        const owner = constructorOwner(node.expression);
+        // Calling a class without new throws, so only code generators answer a direct call.
+        if (owner !== undefined && (ts.isCallExpression(node) || isCodeObject(owner))) {
+          fail(`$files[${JSON.stringify(path)}]`, "constructor call is forbidden");
+        }
+      }
+      if (
+        (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+        constructorOwner(node) !== undefined &&
+        isCodeObject(node.expression)
+      ) {
+        fail(`$files[${JSON.stringify(path)}]`, "constructor access on a function is forbidden");
+      }
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isObjectBindingPattern(node.name) &&
+        node.initializer !== undefined &&
+        isCodeObject(node.initializer) &&
+        node.name.elements.some((element) => {
+          const key: ts.Node | undefined = element.propertyName ?? element.name;
+          return (
+            key !== undefined &&
+            (ts.isIdentifier(key) || ts.isStringLiteral(key)) &&
+            key.text === "constructor"
+          );
+        })
+      ) {
+        fail(`$files[${JSON.stringify(path)}]`, "constructor access on a function is forbidden");
+      }
+      if (ts.isCallExpression(node) && reflectiveLookupName(node.expression) !== undefined) {
+        const [target, key] = node.arguments;
+        if (target !== undefined && key !== undefined) {
+          if (isCodeObject(target) && isStaticKey(key) && key.text === "constructor") {
+            fail(`$files[${JSON.stringify(path)}]`, "constructor access on a function is forbidden");
+          }
+          if (isGlobalObject(target) && !isStaticKey(key)) {
+            fail(`$files[${JSON.stringify(path)}]`, "computed global object access is forbidden");
+          }
+        }
+      }
+      if (
+        ts.isElementAccessExpression(node) &&
+        !isStaticKey(node.argumentExpression) &&
+        isGlobalObject(node.expression)
+      ) {
+        fail(`$files[${JSON.stringify(path)}]`, "computed global object access is forbidden");
       }
       if (ts.isImportDeclaration(node)) {
         addImport(node.moduleSpecifier);
