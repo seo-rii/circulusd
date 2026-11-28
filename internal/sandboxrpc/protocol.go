@@ -9,8 +9,15 @@
 // and a session token. Every later request must carry that token, protocol
 // version 1.0, a deadline at most five minutes ahead, and a domain-separated
 // SHA-256 digest of the request. Spawn, WriteStdin, CloseStdin, Signal,
-// Cancel and Wait are deduplicated by method and idempotency key. Messages
-// are limited to 1 MiB.
+// Cancel and Wait are deduplicated by method and idempotency key: concurrent
+// duplicates share one execution, and a completed outcome is kept as a
+// receipt for at least ten minutes (twice the deadline bound). A Spawn
+// receipt is also kept until its dispatch or workspace permit expires, after
+// which a retry is refused by permit validation, so a Spawn never runs twice.
+// Wait keeps no receipt, because a terminal result does not change, and
+// WriteStdin keeps only failed outcomes, because its chunk sequence already
+// answers a repeated chunk. A retry of any other method after its receipt
+// expired runs as a new request. Messages are limited to 1 MiB.
 package sandboxrpc
 
 import (
@@ -39,7 +46,13 @@ const (
 	handshakeNonceBytes    = 32
 	sessionBytes           = 32
 	sessionHeader          = "Circulus-Sandbox-Session"
+	// maximumIdempotencyKeys bounds in-flight keyed calls plus retained
+	// receipts, not the keys a sandbox ever sees.
 	maximumIdempotencyKeys = 4096
+	// idempotencyReceiptRetention outlasts every retry a caller can still be
+	// waiting on: each attempt's deadline is at most maximumRPCDeadline ahead.
+	idempotencyReceiptRetention = 2 * maximumRPCDeadline
+	idempotencyLedgerSweep      = time.Second
 
 	rpcDigestDomain     = "circulusd.sandboxrpc.request.v1\x00"
 	logicalDigestDomain = "circulusd.sandboxrpc.operation.v1\x00"

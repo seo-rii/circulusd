@@ -2,6 +2,7 @@ package secret
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sort"
 	"sync"
@@ -18,7 +19,8 @@ type MemoryStore struct {
 	mu                  sync.RWMutex
 	records             map[string]Record
 	leases              map[string]UseLease
-	activeByKey         map[string]uint64
+	leasesByKey         map[string]map[string]struct{}
+	heldUntilByLease    map[string]time.Time
 	recoveryByLease     map[string]UseRecoveryBinding
 	leaseByRecoveryID   map[string]string
 	completedRecoveries map[string]UseRecoveryBinding
@@ -37,7 +39,8 @@ func NewMemoryStoreWithClock(now func() time.Time) *MemoryStore {
 	}
 	return &MemoryStore{
 		records: make(map[string]Record), leases: make(map[string]UseLease),
-		activeByKey:         make(map[string]uint64),
+		leasesByKey:         make(map[string]map[string]struct{}),
+		heldUntilByLease:    make(map[string]time.Time),
 		recoveryByLease:     make(map[string]UseRecoveryBinding),
 		leaseByRecoveryID:   make(map[string]string),
 		completedRecoveries: make(map[string]UseRecoveryBinding),
@@ -108,8 +111,8 @@ func (store *MemoryStore) CompareAndSwap(ctx context.Context, expectedVersion ui
 	} else if current.Version != expectedVersion || expectedVersion == math.MaxUint64 || next.Version != expectedVersion+1 {
 		return ErrStoreConflict
 	}
-	if store.activeByKey[key] != 0 {
-		return ErrStoreInUse
+	if fencing := store.rotationFencesLocked(key, store.now().Round(0).UTC()); fencing != 0 {
+		return fmt.Errorf("%w: rotation refused while %d use lease(s) fence the current version", ErrStoreInUse, fencing)
 	}
 	if found {
 		clear(current.Value)
@@ -180,7 +183,10 @@ func (store *MemoryStore) beginUse(
 		request.Recovery.DestroySandboxAfterUse != record.DestroySandboxAfterUse {
 		return Record{}, UseLease{}, ErrAccessDenied
 	}
-	if store.activeByKey[key] != 0 {
+	// Uses of one version run concurrently; only rotation is exclusive. Sandbox
+	// exposures stay exclusive per invocation, so one invocation never receives
+	// a second injection while an earlier one is uncontained.
+	if request.Recovery.InvocationID != "" && store.invocationActiveLocked(key, request.Recovery.InvocationID) {
 		return Record{}, UseLease{}, ErrStoreInUse
 	}
 	lease := UseLease{
@@ -191,7 +197,10 @@ func (store *MemoryStore) beginUse(
 		return Record{}, UseLease{}, ErrStoreConflict
 	}
 	store.leases[lease.LeaseID] = lease
-	store.activeByKey[key]++
+	if store.leasesByKey[key] == nil {
+		store.leasesByKey[key] = make(map[string]struct{})
+	}
+	store.leasesByKey[key][lease.LeaseID] = struct{}{}
 	recovery := request.Recovery
 	store.recoveryByLease[lease.LeaseID] = recovery
 	store.leaseByRecoveryID[recovery.RecoveryID] = lease.LeaseID
@@ -292,20 +301,85 @@ func (store *MemoryStore) EndUse(ctx context.Context, lease UseLease) error {
 	if !found || current != lease {
 		return ErrUseLeaseInvalid
 	}
-	key := lease.TenantID + "\x00" + lease.SecretID
-	delete(store.leases, lease.LeaseID)
-	delete(store.acquiredByLease, lease.LeaseID)
 	if recovery, found := store.recoveryByLease[lease.LeaseID]; found {
-		delete(store.recoveryByLease, lease.LeaseID)
-		delete(store.leaseByRecoveryID, recovery.RecoveryID)
 		store.completedRecoveries[recovery.RecoveryID] = recovery
 	}
-	if store.activeByKey[key] <= 1 {
-		delete(store.activeByKey, key)
-	} else {
-		store.activeByKey[key]--
-	}
+	store.removeLeaseLocked(lease)
 	return nil
+}
+
+// HoldUseForRecovery turns an active lease whose external outcome is
+// uncertain into a recovery hold. The binding stays pending for reconciliation
+// and keeps fencing rotation of its version until HoldUntil; it never blocks
+// other uses. Repeating the exact hold is idempotent.
+func (store *MemoryStore) HoldUseForRecovery(ctx context.Context, hold UseRecoveryHold) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if validateRecoveryBinding(hold.Recovery) != nil || hold.HoldUntil.IsZero() ||
+		hold.HoldUntil != hold.HoldUntil.Round(0).UTC() || hold.HoldUntil.After(hold.Recovery.AuthorityExpiresAt) ||
+		hold.Lease.TenantID != hold.Recovery.TenantID || hold.Lease.SecretID != hold.Recovery.SecretID ||
+		hold.Lease.Version != hold.Recovery.SecretVersion {
+		return ErrUseLeaseInvalid
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, found := store.leases[hold.Lease.LeaseID]
+	if !found || current != hold.Lease {
+		return ErrUseLeaseInvalid
+	}
+	if bound, found := store.recoveryByLease[hold.Lease.LeaseID]; !found || bound != hold.Recovery ||
+		store.leaseByRecoveryID[hold.Recovery.RecoveryID] != hold.Lease.LeaseID {
+		return ErrUseLeaseInvalid
+	}
+	if existing, held := store.heldUntilByLease[hold.Lease.LeaseID]; held {
+		if existing.Equal(hold.HoldUntil) {
+			return nil
+		}
+		return ErrUseLeaseInvalid
+	}
+	store.heldUntilByLease[hold.Lease.LeaseID] = hold.HoldUntil
+	return nil
+}
+
+// rotationFencesLocked counts leases that still forbid replacing the record:
+// every in-flight use, and every recovery hold that has not yet expired.
+func (store *MemoryStore) rotationFencesLocked(key string, now time.Time) int {
+	fencing := 0
+	for leaseID := range store.leasesByKey[key] {
+		if heldUntil, held := store.heldUntilByLease[leaseID]; held && !now.Before(heldUntil) {
+			continue
+		}
+		fencing++
+	}
+	return fencing
+}
+
+func (store *MemoryStore) invocationActiveLocked(key string, invocationID string) bool {
+	for leaseID := range store.leasesByKey[key] {
+		if store.recoveryByLease[leaseID].InvocationID == invocationID {
+			return true
+		}
+	}
+	return false
+}
+
+func (store *MemoryStore) removeLeaseLocked(lease UseLease) {
+	key := lease.TenantID + "\x00" + lease.SecretID
+	if recovery, found := store.recoveryByLease[lease.LeaseID]; found {
+		delete(store.leaseByRecoveryID, recovery.RecoveryID)
+	}
+	delete(store.leases, lease.LeaseID)
+	delete(store.acquiredByLease, lease.LeaseID)
+	delete(store.recoveryByLease, lease.LeaseID)
+	delete(store.heldUntilByLease, lease.LeaseID)
+	delete(store.leasesByKey[key], lease.LeaseID)
+	if len(store.leasesByKey[key]) == 0 {
+		delete(store.leasesByKey, key)
+	}
 }
 
 func (store *MemoryStore) ValidateUseRecovery(ctx context.Context, recovery UseRecoveryBinding) error {
@@ -369,16 +443,7 @@ func (store *MemoryStore) CompleteUseRecovery(ctx context.Context, recovery UseR
 		lease.Version != recovery.SecretVersion {
 		return ErrUseLeaseInvalid
 	}
-	key := lease.TenantID + "\x00" + lease.SecretID
-	delete(store.leases, leaseID)
-	delete(store.acquiredByLease, leaseID)
-	delete(store.recoveryByLease, leaseID)
-	delete(store.leaseByRecoveryID, recovery.RecoveryID)
-	if store.activeByKey[key] <= 1 {
-		delete(store.activeByKey, key)
-	} else {
-		store.activeByKey[key]--
-	}
+	store.removeLeaseLocked(lease)
 	store.completedRecoveries[recovery.RecoveryID] = recovery
 	return nil
 }

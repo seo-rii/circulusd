@@ -39,12 +39,19 @@ type Supervisor struct {
 	readChunkBytes    int
 	attachmentSlots   chan struct{}
 
+	clock             func() time.Time
+	terminalRetention time.Duration
+	maximumTerminal   int
+
 	nextRecordID uint64
 	processes    map[uint64]*processRecord
 	requests     map[string]spawnIdentity
 	processIDs   map[string]spawnIdentity
 	inflightReq  map[string]*spawnCall
 	inflightProc map[string]*spawnCall
+	// terminalOrder lists finished records in the order they finished, which
+	// is also the order their retention expires.
+	terminalOrder []*processRecord
 }
 
 type spawnIdentity struct {
@@ -66,9 +73,11 @@ type processRecord struct {
 	stdinGate chan struct{}
 	controlMu sync.Mutex
 
-	handle  ProcessHandle
-	running RunningProcess
-	stdin   ProcessStdin
+	handle    ProcessHandle
+	requestID string
+	processID string
+	running   RunningProcess
+	stdin     ProcessStdin
 
 	stdinMode   StdinMode
 	stdinClosed bool
@@ -88,6 +97,8 @@ type processRecord struct {
 	terminal          bool
 	result            ProcessResult
 	done              chan struct{}
+	// terminalAt is guarded by Supervisor.mu.
+	terminalAt time.Time
 }
 
 type eventSubscriber struct {
@@ -127,6 +138,18 @@ func NewSupervisor(config Config) (*Supervisor, error) {
 	if config.MaximumAttachments == 0 {
 		config.MaximumAttachments = 64
 	}
+	if config.TerminalRetention < 0 || config.MaximumTerminalProcesses < 0 {
+		return nil, fmt.Errorf("%w: terminal process retention must not be negative", ErrInvalidConfig)
+	}
+	if config.TerminalRetention == 0 {
+		config.TerminalRetention = DefaultTerminalRetention
+	}
+	if config.MaximumTerminalProcesses == 0 {
+		config.MaximumTerminalProcesses = DefaultMaximumTerminalProcesses
+	}
+	if config.Clock == nil {
+		config.Clock = time.Now
+	}
 
 	commands := make(map[string]string, len(config.Commands))
 	for name, executablePath := range config.Commands {
@@ -154,6 +177,9 @@ func NewSupervisor(config Config) (*Supervisor, error) {
 		subscriberBuffer:  config.SubscriberBuffer,
 		readChunkBytes:    config.ReadChunkBytes,
 		attachmentSlots:   make(chan struct{}, config.MaximumAttachments),
+		clock:             config.Clock,
+		terminalRetention: config.TerminalRetention,
+		maximumTerminal:   config.MaximumTerminalProcesses,
 		processes:         make(map[uint64]*processRecord),
 		requests:          make(map[string]spawnIdentity),
 		processIDs:        make(map[string]spawnIdentity),
@@ -177,8 +203,18 @@ func (supervisor *Supervisor) LaunchAuthority() LaunchAuthority {
 	}
 }
 
+// Now returns the supervisor's clock reading. The private transport uses it
+// so that its receipt retention and the supervisor's record retention share
+// one time source.
+func (supervisor *Supervisor) Now() time.Time {
+	return supervisor.clock()
+}
+
 // Spawn starts or idempotently returns a process for the request/process ID
-// pair. Concurrent duplicates share one runner start.
+// pair. Concurrent duplicates share one runner start. The request and process
+// IDs stay reserved only while the process record is retained: once a
+// finished record is evicted, a repeated request starts a new process, so
+// callers must not reuse those IDs after the retention window.
 func (supervisor *Supervisor) Spawn(
 	ctx context.Context,
 	request SpawnRequest,
@@ -257,6 +293,7 @@ func (supervisor *Supervisor) Spawn(
 		supervisor.mu.Unlock()
 		return SpawnResult{}, ErrSandboxFenced
 	}
+	supervisor.evictTerminalLocked()
 	if identity, exists := supervisor.requests[request.RequestID]; exists {
 		if identity.digest != requestDigest {
 			supervisor.mu.Unlock()
@@ -369,6 +406,8 @@ func (supervisor *Supervisor) Spawn(
 	}
 	record := &processRecord{
 		handle:      handle,
+		requestID:   request.RequestID,
+		processID:   request.ProcessID,
 		running:     running,
 		stdin:       running.Stdin(),
 		stdinGate:   make(chan struct{}, 1),
@@ -431,6 +470,7 @@ func (supervisor *Supervisor) Spawn(
 		}
 		<-record.stdinGate
 
+		finishedAt := supervisor.clock()
 		record.mu.Lock()
 		reason := record.terminationReason
 		signal := record.terminationSignal
@@ -450,12 +490,21 @@ func (supervisor *Supervisor) Spawn(
 			ExitCode:   runResult.ExitCode,
 			Signal:     signal,
 			Error:      runResult.Error,
-			FinishedAt: time.Now().UTC(),
+			FinishedAt: finishedAt.UTC(),
 		}
 		record.terminal = true
 		result := record.result
 		supervisor.publishLocked(record, ProcessEvent{Type: EventExit, Result: result})
 		record.mu.Unlock()
+
+		// Queue for eviction before Wait returns, so a caller that observed
+		// the exit also observes the retention bound. terminalAt is stamped
+		// under supervisor.mu to keep terminalOrder in clock order.
+		supervisor.mu.Lock()
+		record.terminalAt = supervisor.clock()
+		supervisor.terminalOrder = append(supervisor.terminalOrder, record)
+		supervisor.evictTerminalLocked()
+		supervisor.mu.Unlock()
 		close(record.done)
 	}()
 	if !request.Deadline.IsZero() {
@@ -476,8 +525,11 @@ func (supervisor *Supervisor) Spawn(
 
 	supervisor.mu.Lock()
 	identity := spawnIdentity{digest: requestDigest, handle: handle}
-	supervisor.requests[request.RequestID] = identity
-	supervisor.processIDs[request.ProcessID] = identity
+	if supervisor.processes[handle.recordID] == record {
+		// A process that already finished and was evicted reserves nothing.
+		supervisor.requests[request.RequestID] = identity
+		supervisor.processIDs[request.ProcessID] = identity
+	}
 	call.result = SpawnResult{Handle: handle}
 	delete(supervisor.inflightReq, request.RequestID)
 	delete(supervisor.inflightProc, request.ProcessID)
@@ -731,6 +783,13 @@ func (supervisor *Supervisor) Fence(generation uint64) error {
 	return nil
 }
 
+// Expired reports whether handle names a process this supervisor issued
+// whose finished record has since been evicted.
+func (supervisor *Supervisor) Expired(handle ProcessHandle) bool {
+	_, err := supervisor.processForHandle(handle)
+	return errors.Is(err, ErrProcessExpired)
+}
+
 func (supervisor *Supervisor) processForHandle(handle ProcessHandle) (*processRecord, error) {
 	supervisor.mu.Lock()
 	defer supervisor.mu.Unlock()
@@ -740,11 +799,49 @@ func (supervisor *Supervisor) processForHandle(handle ProcessHandle) (*processRe
 	if handle.generation != supervisor.generation {
 		return nil, ErrStaleGeneration
 	}
+	supervisor.evictTerminalLocked()
 	record := supervisor.processes[handle.recordID]
 	if record == nil || record.handle != handle {
+		if record == nil && handle.recordID != 0 && handle.recordID <= supervisor.nextRecordID {
+			// Record IDs are never reused, so an issued ID without a record
+			// was evicted after it finished.
+			return nil, ErrProcessExpired
+		}
 		return nil, ErrUnknownProcess
 	}
 	return record, nil
+}
+
+// evictTerminalLocked drops finished records whose retention has elapsed, and
+// the oldest finished records beyond the retained count, together with their
+// replay buffers and request/process ID reservations. Callers hold
+// supervisor.mu.
+func (supervisor *Supervisor) evictTerminalLocked() {
+	if len(supervisor.terminalOrder) == 0 {
+		return
+	}
+	now := supervisor.clock()
+	evicted := 0
+	for _, record := range supervisor.terminalOrder {
+		if len(supervisor.terminalOrder)-evicted <= supervisor.maximumTerminal &&
+			now.Before(record.terminalAt.Add(supervisor.terminalRetention)) {
+			break
+		}
+		delete(supervisor.processes, record.handle.recordID)
+		if identity, exists := supervisor.requests[record.requestID]; exists && identity.handle == record.handle {
+			delete(supervisor.requests, record.requestID)
+		}
+		if identity, exists := supervisor.processIDs[record.processID]; exists && identity.handle == record.handle {
+			delete(supervisor.processIDs, record.processID)
+		}
+		evicted++
+	}
+	if evicted == 0 {
+		return
+	}
+	remaining := copy(supervisor.terminalOrder, supervisor.terminalOrder[evicted:])
+	clear(supervisor.terminalOrder[remaining:])
+	supervisor.terminalOrder = supervisor.terminalOrder[:remaining]
 }
 
 func (supervisor *Supervisor) consumeStream(

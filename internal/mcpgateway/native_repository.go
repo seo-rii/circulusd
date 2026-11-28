@@ -20,6 +20,9 @@ type NativeRepositoryConfig struct {
 	ObjectID          string
 	MaximumRecords    int
 	MaximumStateBytes int
+	// SettledRetention is how long a settled invocation stays readable after
+	// its last grant expired. Zero selects one hour; at most seven days.
+	SettledRetention time.Duration
 }
 
 func (NativeRepositoryConfig) String() string   { return "native-mcp-repository-config<redacted>" }
@@ -42,6 +45,7 @@ type NativeRepository struct {
 	objectID       string
 	maximumRecords int
 	maximumBytes   int
+	retention      time.Duration
 	now            func() time.Time
 	factory        *NativeFactory
 }
@@ -59,10 +63,20 @@ func NewNativeRepository(config NativeRepositoryConfig) (*NativeRepository, erro
 	if err != nil || source == nil {
 		return nil, dependency.ErrUnverifiedDependency
 	}
-	return newNativeRepository(source, config.Source, func() error {
+	if config.SettledRetention < 0 || config.SettledRetention > maximumNativeSettledRetention {
+		return nil, ErrInvalidConfiguration
+	}
+	repository, err := newNativeRepository(source, config.Source, func() error {
 		_, _, err := config.Source.Open()
 		return err
 	}, config.ObjectID, config.MaximumRecords, config.MaximumStateBytes, time.Now)
+	if err != nil {
+		return nil, err
+	}
+	if config.SettledRetention != 0 {
+		repository.retention = config.SettledRetention
+	}
+	return repository, nil
 }
 
 func newNativeRepository(source nativeRepositorySource, binding dependency.Binding, check func() error,
@@ -76,7 +90,7 @@ func newNativeRepository(source nativeRepositorySource, binding dependency.Bindi
 		return nil, err
 	}
 	return &NativeRepository{source: source, binding: binding, descriptor: descriptor, check: check, objectID: objectID,
-		maximumRecords: records, maximumBytes: maximumBytes, now: now}, nil
+		maximumRecords: records, maximumBytes: maximumBytes, retention: defaultNativeSettledRetention, now: now}, nil
 }
 
 func (repository *NativeRepository) ready(ctx context.Context) error {
@@ -150,6 +164,8 @@ func nativeStateOperation[T any](ctx context.Context, repository *NativeReposito
 			return ErrStoreUnavailable
 		}
 		working.Repository.now = repository.now
+		// Retention ends before the operation reads, and frees capacity first.
+		repository.compactNativeState(working)
 		result, err = operation(working)
 		if err != nil {
 			return err
@@ -187,16 +203,31 @@ func nativeStateOperation[T any](ctx context.Context, repository *NativeReposito
 // current fence into the same aggregate used by replay and dispatch claims;
 // callers cannot rotate an in-process cache to obtain production authority.
 func (repository *NativeRepository) SetCurrentAuthority(ctx context.Context, scope ValidatedAuthority) error {
-	_, err := nativeRepositoryOperation(ctx, repository, func(working *MemoryRepository) (struct{}, error) {
+	_, err := nativeStateOperation(ctx, repository, func(state *nativeRepositoryState) (struct{}, error) {
+		working := state.Repository
 		if current, found := working.scopes[keyForScope(scope)]; found &&
 			(current.Generations.TurnLease > scope.Generations.TurnLease || current.Generations.Placement > scope.Generations.Placement ||
 				current.Generations.Sandbox > scope.Generations.Sandbox || current.Generations.Policy > scope.Generations.Policy ||
 				(current.Generations == scope.Generations && !sameFence(current, scope))) {
 			return struct{}{}, ErrStaleAuthority
 		}
-		return struct{}{}, working.SetCurrentAuthority(scope)
+		return struct{}{}, repository.writeFence(state, scope)
 	})
 	return err
+}
+
+// writeFence records the fence and its write time in one native transaction.
+// Pruning a fence relies on that time to outlast every earlier grant.
+func (repository *NativeRepository) writeFence(state *nativeRepositoryState, scope ValidatedAuthority) error {
+	key := keyForScope(scope)
+	previous, found := state.Repository.scopes[key]
+	if err := state.Repository.SetCurrentAuthority(scope); err != nil {
+		return err
+	}
+	if !found || !sameFence(previous, scope) {
+		state.ScopeWrittenAt[key] = repository.now().UnixNano()
+	}
+	return nil
 }
 
 func (repository *NativeRepository) Admit(ctx context.Context, effect Effect) (StoredEffect, error) {

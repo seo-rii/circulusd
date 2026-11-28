@@ -171,7 +171,7 @@ tenantId
 + keyed digest of Idempotency-Key
 ```
 
-The request digest covers the normalized effective body, mutation-relevant query/header values, and path parameters. The same key and digest returns the same operation/resource. The same key with a different digest returns `409 IDEMPOTENCY_KEY_REUSED` without disclosing another subject's result.
+The request digest covers the normalized effective body, mutation-relevant query/header values, and path parameters. The same key and digest returns the same operation/resource. The same key with a different digest returns `409` with code `idempotency_conflict` and reason `IDEMPOTENCY_CONFLICT` (earlier drafts called it `IDEMPOTENCY_KEY_REUSED`) without disclosing another subject's result.
 
 Target-local mutations store records in their authority DO. Workspace and Session creation use a tenant/user control-object saga that first reserves a stable resource ID, idempotently initializes the target DO, then finalizes the creation record.
 
