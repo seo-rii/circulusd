@@ -548,6 +548,1438 @@ function validationError(path, message) {
   throw new ProtocolValidationError(path, message);
 }
 
+// packages/protocol-types/src/unicode15-table.ts
+var UNICODE_15_UNASSIGNED_RANGES = Object.freeze([
+  888,
+  889,
+  896,
+  899,
+  907,
+  907,
+  909,
+  909,
+  930,
+  930,
+  1328,
+  1328,
+  1367,
+  1368,
+  1419,
+  1420,
+  1424,
+  1424,
+  1480,
+  1487,
+  1515,
+  1518,
+  1525,
+  1535,
+  1806,
+  1806,
+  1867,
+  1868,
+  1970,
+  1983,
+  2043,
+  2044,
+  2094,
+  2095,
+  2111,
+  2111,
+  2140,
+  2141,
+  2143,
+  2143,
+  2155,
+  2159,
+  2191,
+  2191,
+  2194,
+  2199,
+  2436,
+  2436,
+  2445,
+  2446,
+  2449,
+  2450,
+  2473,
+  2473,
+  2481,
+  2481,
+  2483,
+  2485,
+  2490,
+  2491,
+  2501,
+  2502,
+  2505,
+  2506,
+  2511,
+  2518,
+  2520,
+  2523,
+  2526,
+  2526,
+  2532,
+  2533,
+  2559,
+  2560,
+  2564,
+  2564,
+  2571,
+  2574,
+  2577,
+  2578,
+  2601,
+  2601,
+  2609,
+  2609,
+  2612,
+  2612,
+  2615,
+  2615,
+  2618,
+  2619,
+  2621,
+  2621,
+  2627,
+  2630,
+  2633,
+  2634,
+  2638,
+  2640,
+  2642,
+  2648,
+  2653,
+  2653,
+  2655,
+  2661,
+  2679,
+  2688,
+  2692,
+  2692,
+  2702,
+  2702,
+  2706,
+  2706,
+  2729,
+  2729,
+  2737,
+  2737,
+  2740,
+  2740,
+  2746,
+  2747,
+  2758,
+  2758,
+  2762,
+  2762,
+  2766,
+  2767,
+  2769,
+  2783,
+  2788,
+  2789,
+  2802,
+  2808,
+  2816,
+  2816,
+  2820,
+  2820,
+  2829,
+  2830,
+  2833,
+  2834,
+  2857,
+  2857,
+  2865,
+  2865,
+  2868,
+  2868,
+  2874,
+  2875,
+  2885,
+  2886,
+  2889,
+  2890,
+  2894,
+  2900,
+  2904,
+  2907,
+  2910,
+  2910,
+  2916,
+  2917,
+  2936,
+  2945,
+  2948,
+  2948,
+  2955,
+  2957,
+  2961,
+  2961,
+  2966,
+  2968,
+  2971,
+  2971,
+  2973,
+  2973,
+  2976,
+  2978,
+  2981,
+  2983,
+  2987,
+  2989,
+  3002,
+  3005,
+  3011,
+  3013,
+  3017,
+  3017,
+  3022,
+  3023,
+  3025,
+  3030,
+  3032,
+  3045,
+  3067,
+  3071,
+  3085,
+  3085,
+  3089,
+  3089,
+  3113,
+  3113,
+  3130,
+  3131,
+  3141,
+  3141,
+  3145,
+  3145,
+  3150,
+  3156,
+  3159,
+  3159,
+  3163,
+  3164,
+  3166,
+  3167,
+  3172,
+  3173,
+  3184,
+  3190,
+  3213,
+  3213,
+  3217,
+  3217,
+  3241,
+  3241,
+  3252,
+  3252,
+  3258,
+  3259,
+  3269,
+  3269,
+  3273,
+  3273,
+  3278,
+  3284,
+  3287,
+  3292,
+  3295,
+  3295,
+  3300,
+  3301,
+  3312,
+  3312,
+  3316,
+  3327,
+  3341,
+  3341,
+  3345,
+  3345,
+  3397,
+  3397,
+  3401,
+  3401,
+  3408,
+  3411,
+  3428,
+  3429,
+  3456,
+  3456,
+  3460,
+  3460,
+  3479,
+  3481,
+  3506,
+  3506,
+  3516,
+  3516,
+  3518,
+  3519,
+  3527,
+  3529,
+  3531,
+  3534,
+  3541,
+  3541,
+  3543,
+  3543,
+  3552,
+  3557,
+  3568,
+  3569,
+  3573,
+  3584,
+  3643,
+  3646,
+  3676,
+  3712,
+  3715,
+  3715,
+  3717,
+  3717,
+  3723,
+  3723,
+  3748,
+  3748,
+  3750,
+  3750,
+  3774,
+  3775,
+  3781,
+  3781,
+  3783,
+  3783,
+  3791,
+  3791,
+  3802,
+  3803,
+  3808,
+  3839,
+  3912,
+  3912,
+  3949,
+  3952,
+  3992,
+  3992,
+  4029,
+  4029,
+  4045,
+  4045,
+  4059,
+  4095,
+  4294,
+  4294,
+  4296,
+  4300,
+  4302,
+  4303,
+  4681,
+  4681,
+  4686,
+  4687,
+  4695,
+  4695,
+  4697,
+  4697,
+  4702,
+  4703,
+  4745,
+  4745,
+  4750,
+  4751,
+  4785,
+  4785,
+  4790,
+  4791,
+  4799,
+  4799,
+  4801,
+  4801,
+  4806,
+  4807,
+  4823,
+  4823,
+  4881,
+  4881,
+  4886,
+  4887,
+  4955,
+  4956,
+  4989,
+  4991,
+  5018,
+  5023,
+  5110,
+  5111,
+  5118,
+  5119,
+  5789,
+  5791,
+  5881,
+  5887,
+  5910,
+  5918,
+  5943,
+  5951,
+  5972,
+  5983,
+  5997,
+  5997,
+  6001,
+  6001,
+  6004,
+  6015,
+  6110,
+  6111,
+  6122,
+  6127,
+  6138,
+  6143,
+  6170,
+  6175,
+  6265,
+  6271,
+  6315,
+  6319,
+  6390,
+  6399,
+  6431,
+  6431,
+  6444,
+  6447,
+  6460,
+  6463,
+  6465,
+  6467,
+  6510,
+  6511,
+  6517,
+  6527,
+  6572,
+  6575,
+  6602,
+  6607,
+  6619,
+  6621,
+  6684,
+  6685,
+  6751,
+  6751,
+  6781,
+  6782,
+  6794,
+  6799,
+  6810,
+  6815,
+  6830,
+  6831,
+  6863,
+  6911,
+  6989,
+  6991,
+  7039,
+  7039,
+  7156,
+  7163,
+  7224,
+  7226,
+  7242,
+  7244,
+  7305,
+  7311,
+  7355,
+  7356,
+  7368,
+  7375,
+  7419,
+  7423,
+  7958,
+  7959,
+  7966,
+  7967,
+  8006,
+  8007,
+  8014,
+  8015,
+  8024,
+  8024,
+  8026,
+  8026,
+  8028,
+  8028,
+  8030,
+  8030,
+  8062,
+  8063,
+  8117,
+  8117,
+  8133,
+  8133,
+  8148,
+  8149,
+  8156,
+  8156,
+  8176,
+  8177,
+  8181,
+  8181,
+  8191,
+  8191,
+  8293,
+  8293,
+  8306,
+  8307,
+  8335,
+  8335,
+  8349,
+  8351,
+  8385,
+  8399,
+  8433,
+  8447,
+  8588,
+  8591,
+  9255,
+  9279,
+  9291,
+  9311,
+  11124,
+  11125,
+  11158,
+  11158,
+  11508,
+  11512,
+  11558,
+  11558,
+  11560,
+  11564,
+  11566,
+  11567,
+  11624,
+  11630,
+  11633,
+  11646,
+  11671,
+  11679,
+  11687,
+  11687,
+  11695,
+  11695,
+  11703,
+  11703,
+  11711,
+  11711,
+  11719,
+  11719,
+  11727,
+  11727,
+  11735,
+  11735,
+  11743,
+  11743,
+  11870,
+  11903,
+  11930,
+  11930,
+  12020,
+  12031,
+  12246,
+  12271,
+  12284,
+  12287,
+  12352,
+  12352,
+  12439,
+  12440,
+  12544,
+  12548,
+  12592,
+  12592,
+  12687,
+  12687,
+  12772,
+  12783,
+  12831,
+  12831,
+  42125,
+  42127,
+  42183,
+  42191,
+  42540,
+  42559,
+  42744,
+  42751,
+  42955,
+  42959,
+  42962,
+  42962,
+  42964,
+  42964,
+  42970,
+  42993,
+  43053,
+  43055,
+  43066,
+  43071,
+  43128,
+  43135,
+  43206,
+  43213,
+  43226,
+  43231,
+  43348,
+  43358,
+  43389,
+  43391,
+  43470,
+  43470,
+  43482,
+  43485,
+  43519,
+  43519,
+  43575,
+  43583,
+  43598,
+  43599,
+  43610,
+  43611,
+  43715,
+  43738,
+  43767,
+  43776,
+  43783,
+  43784,
+  43791,
+  43792,
+  43799,
+  43807,
+  43815,
+  43815,
+  43823,
+  43823,
+  43884,
+  43887,
+  44014,
+  44015,
+  44026,
+  44031,
+  55204,
+  55215,
+  55239,
+  55242,
+  55292,
+  55295,
+  64110,
+  64111,
+  64218,
+  64255,
+  64263,
+  64274,
+  64280,
+  64284,
+  64311,
+  64311,
+  64317,
+  64317,
+  64319,
+  64319,
+  64322,
+  64322,
+  64325,
+  64325,
+  64451,
+  64466,
+  64912,
+  64913,
+  64968,
+  64974,
+  65050,
+  65055,
+  65107,
+  65107,
+  65127,
+  65127,
+  65132,
+  65135,
+  65141,
+  65141,
+  65277,
+  65278,
+  65280,
+  65280,
+  65471,
+  65473,
+  65480,
+  65481,
+  65488,
+  65489,
+  65496,
+  65497,
+  65501,
+  65503,
+  65511,
+  65511,
+  65519,
+  65528,
+  65548,
+  65548,
+  65575,
+  65575,
+  65595,
+  65595,
+  65598,
+  65598,
+  65614,
+  65615,
+  65630,
+  65663,
+  65787,
+  65791,
+  65795,
+  65798,
+  65844,
+  65846,
+  65935,
+  65935,
+  65949,
+  65951,
+  65953,
+  65999,
+  66046,
+  66175,
+  66205,
+  66207,
+  66257,
+  66271,
+  66300,
+  66303,
+  66340,
+  66348,
+  66379,
+  66383,
+  66427,
+  66431,
+  66462,
+  66462,
+  66500,
+  66503,
+  66518,
+  66559,
+  66718,
+  66719,
+  66730,
+  66735,
+  66772,
+  66775,
+  66812,
+  66815,
+  66856,
+  66863,
+  66916,
+  66926,
+  66939,
+  66939,
+  66955,
+  66955,
+  66963,
+  66963,
+  66966,
+  66966,
+  66978,
+  66978,
+  66994,
+  66994,
+  67002,
+  67002,
+  67005,
+  67071,
+  67383,
+  67391,
+  67414,
+  67423,
+  67432,
+  67455,
+  67462,
+  67462,
+  67505,
+  67505,
+  67515,
+  67583,
+  67590,
+  67591,
+  67593,
+  67593,
+  67638,
+  67638,
+  67641,
+  67643,
+  67645,
+  67646,
+  67670,
+  67670,
+  67743,
+  67750,
+  67760,
+  67807,
+  67827,
+  67827,
+  67830,
+  67834,
+  67868,
+  67870,
+  67898,
+  67902,
+  67904,
+  67967,
+  68024,
+  68027,
+  68048,
+  68049,
+  68100,
+  68100,
+  68103,
+  68107,
+  68116,
+  68116,
+  68120,
+  68120,
+  68150,
+  68151,
+  68155,
+  68158,
+  68169,
+  68175,
+  68185,
+  68191,
+  68256,
+  68287,
+  68327,
+  68330,
+  68343,
+  68351,
+  68406,
+  68408,
+  68438,
+  68439,
+  68467,
+  68471,
+  68498,
+  68504,
+  68509,
+  68520,
+  68528,
+  68607,
+  68681,
+  68735,
+  68787,
+  68799,
+  68851,
+  68857,
+  68904,
+  68911,
+  68922,
+  69215,
+  69247,
+  69247,
+  69290,
+  69290,
+  69294,
+  69295,
+  69298,
+  69372,
+  69416,
+  69423,
+  69466,
+  69487,
+  69514,
+  69551,
+  69580,
+  69599,
+  69623,
+  69631,
+  69710,
+  69713,
+  69750,
+  69758,
+  69827,
+  69836,
+  69838,
+  69839,
+  69865,
+  69871,
+  69882,
+  69887,
+  69941,
+  69941,
+  69960,
+  69967,
+  70007,
+  70015,
+  70112,
+  70112,
+  70133,
+  70143,
+  70162,
+  70162,
+  70210,
+  70271,
+  70279,
+  70279,
+  70281,
+  70281,
+  70286,
+  70286,
+  70302,
+  70302,
+  70314,
+  70319,
+  70379,
+  70383,
+  70394,
+  70399,
+  70404,
+  70404,
+  70413,
+  70414,
+  70417,
+  70418,
+  70441,
+  70441,
+  70449,
+  70449,
+  70452,
+  70452,
+  70458,
+  70458,
+  70469,
+  70470,
+  70473,
+  70474,
+  70478,
+  70479,
+  70481,
+  70486,
+  70488,
+  70492,
+  70500,
+  70501,
+  70509,
+  70511,
+  70517,
+  70655,
+  70748,
+  70748,
+  70754,
+  70783,
+  70856,
+  70863,
+  70874,
+  71039,
+  71094,
+  71095,
+  71134,
+  71167,
+  71237,
+  71247,
+  71258,
+  71263,
+  71277,
+  71295,
+  71354,
+  71359,
+  71370,
+  71423,
+  71451,
+  71452,
+  71468,
+  71471,
+  71495,
+  71679,
+  71740,
+  71839,
+  71923,
+  71934,
+  71943,
+  71944,
+  71946,
+  71947,
+  71956,
+  71956,
+  71959,
+  71959,
+  71990,
+  71990,
+  71993,
+  71994,
+  72007,
+  72015,
+  72026,
+  72095,
+  72104,
+  72105,
+  72152,
+  72153,
+  72165,
+  72191,
+  72264,
+  72271,
+  72355,
+  72367,
+  72441,
+  72447,
+  72458,
+  72703,
+  72713,
+  72713,
+  72759,
+  72759,
+  72774,
+  72783,
+  72813,
+  72815,
+  72848,
+  72849,
+  72872,
+  72872,
+  72887,
+  72959,
+  72967,
+  72967,
+  72970,
+  72970,
+  73015,
+  73017,
+  73019,
+  73019,
+  73022,
+  73022,
+  73032,
+  73039,
+  73050,
+  73055,
+  73062,
+  73062,
+  73065,
+  73065,
+  73103,
+  73103,
+  73106,
+  73106,
+  73113,
+  73119,
+  73130,
+  73439,
+  73465,
+  73471,
+  73489,
+  73489,
+  73531,
+  73533,
+  73562,
+  73647,
+  73649,
+  73663,
+  73714,
+  73726,
+  74650,
+  74751,
+  74863,
+  74863,
+  74869,
+  74879,
+  75076,
+  77711,
+  77811,
+  77823,
+  78934,
+  82943,
+  83527,
+  92159,
+  92729,
+  92735,
+  92767,
+  92767,
+  92778,
+  92781,
+  92863,
+  92863,
+  92874,
+  92879,
+  92910,
+  92911,
+  92918,
+  92927,
+  92998,
+  93007,
+  93018,
+  93018,
+  93026,
+  93026,
+  93048,
+  93052,
+  93072,
+  93759,
+  93851,
+  93951,
+  94027,
+  94030,
+  94088,
+  94094,
+  94112,
+  94175,
+  94181,
+  94191,
+  94194,
+  94207,
+  100344,
+  100351,
+  101590,
+  101631,
+  101641,
+  110575,
+  110580,
+  110580,
+  110588,
+  110588,
+  110591,
+  110591,
+  110883,
+  110897,
+  110899,
+  110927,
+  110931,
+  110932,
+  110934,
+  110947,
+  110952,
+  110959,
+  111356,
+  113663,
+  113771,
+  113775,
+  113789,
+  113791,
+  113801,
+  113807,
+  113818,
+  113819,
+  113828,
+  118527,
+  118574,
+  118575,
+  118599,
+  118607,
+  118724,
+  118783,
+  119030,
+  119039,
+  119079,
+  119080,
+  119275,
+  119295,
+  119366,
+  119487,
+  119508,
+  119519,
+  119540,
+  119551,
+  119639,
+  119647,
+  119673,
+  119807,
+  119893,
+  119893,
+  119965,
+  119965,
+  119968,
+  119969,
+  119971,
+  119972,
+  119975,
+  119976,
+  119981,
+  119981,
+  119994,
+  119994,
+  119996,
+  119996,
+  120004,
+  120004,
+  120070,
+  120070,
+  120075,
+  120076,
+  120085,
+  120085,
+  120093,
+  120093,
+  120122,
+  120122,
+  120127,
+  120127,
+  120133,
+  120133,
+  120135,
+  120137,
+  120145,
+  120145,
+  120486,
+  120487,
+  120780,
+  120781,
+  121484,
+  121498,
+  121504,
+  121504,
+  121520,
+  122623,
+  122655,
+  122660,
+  122667,
+  122879,
+  122887,
+  122887,
+  122905,
+  122906,
+  122914,
+  122914,
+  122917,
+  122917,
+  122923,
+  122927,
+  122990,
+  123022,
+  123024,
+  123135,
+  123181,
+  123183,
+  123198,
+  123199,
+  123210,
+  123213,
+  123216,
+  123535,
+  123567,
+  123583,
+  123642,
+  123646,
+  123648,
+  124111,
+  124154,
+  124895,
+  124903,
+  124903,
+  124908,
+  124908,
+  124911,
+  124911,
+  124927,
+  124927,
+  125125,
+  125126,
+  125143,
+  125183,
+  125260,
+  125263,
+  125274,
+  125277,
+  125280,
+  126064,
+  126133,
+  126208,
+  126270,
+  126463,
+  126468,
+  126468,
+  126496,
+  126496,
+  126499,
+  126499,
+  126501,
+  126502,
+  126504,
+  126504,
+  126515,
+  126515,
+  126520,
+  126520,
+  126522,
+  126522,
+  126524,
+  126529,
+  126531,
+  126534,
+  126536,
+  126536,
+  126538,
+  126538,
+  126540,
+  126540,
+  126544,
+  126544,
+  126547,
+  126547,
+  126549,
+  126550,
+  126552,
+  126552,
+  126554,
+  126554,
+  126556,
+  126556,
+  126558,
+  126558,
+  126560,
+  126560,
+  126563,
+  126563,
+  126565,
+  126566,
+  126571,
+  126571,
+  126579,
+  126579,
+  126584,
+  126584,
+  126589,
+  126589,
+  126591,
+  126591,
+  126602,
+  126602,
+  126620,
+  126624,
+  126628,
+  126628,
+  126634,
+  126634,
+  126652,
+  126703,
+  126706,
+  126975,
+  127020,
+  127023,
+  127124,
+  127135,
+  127151,
+  127152,
+  127168,
+  127168,
+  127184,
+  127184,
+  127222,
+  127231,
+  127406,
+  127461,
+  127491,
+  127503,
+  127548,
+  127551,
+  127561,
+  127567,
+  127570,
+  127583,
+  127590,
+  127743,
+  128728,
+  128731,
+  128749,
+  128751,
+  128765,
+  128767,
+  128887,
+  128890,
+  128986,
+  128991,
+  129004,
+  129007,
+  129009,
+  129023,
+  129036,
+  129039,
+  129096,
+  129103,
+  129114,
+  129119,
+  129160,
+  129167,
+  129198,
+  129199,
+  129202,
+  129279,
+  129620,
+  129631,
+  129646,
+  129647,
+  129661,
+  129663,
+  129673,
+  129679,
+  129726,
+  129726,
+  129734,
+  129741,
+  129756,
+  129759,
+  129769,
+  129775,
+  129785,
+  129791,
+  129939,
+  129939,
+  129995,
+  130031,
+  130042,
+  131069,
+  173792,
+  173823,
+  177978,
+  177983,
+  178206,
+  178207,
+  183970,
+  183983,
+  191457,
+  194559,
+  195102,
+  196605,
+  201547,
+  201551,
+  205744,
+  262141,
+  262144,
+  327677,
+  327680,
+  393213,
+  393216,
+  458749,
+  458752,
+  524285,
+  524288,
+  589821,
+  589824,
+  655357,
+  655360,
+  720893,
+  720896,
+  786429,
+  786432,
+  851965,
+  851968,
+  917501,
+  917504,
+  917504,
+  917506,
+  917535,
+  917632,
+  917759,
+  918e3,
+  983037
+]);
+
 // packages/protocol-types/src/text.ts
 function assertUnicodeScalarString(value, path) {
   for (let index3 = 0; index3 < value.length; index3 += 1) {
@@ -565,6 +1997,72 @@ function assertUnicodeScalarString(value, path) {
     }
   }
   return value;
+}
+var runtimeNormalizesUnicode15 = "\u0300\u{10EFD}".normalize("NFC") === "\u{10EFD}\u0300";
+var unicode15UnassignedLowPlanes = new Uint32Array(131072 / 32);
+for (let index3 = 0; index3 < UNICODE_15_UNASSIGNED_RANGES.length; index3 += 2) {
+  const first = UNICODE_15_UNASSIGNED_RANGES[index3] ?? 0;
+  const last = Math.min(UNICODE_15_UNASSIGNED_RANGES[index3 + 1] ?? 0, 131071);
+  for (let codePoint = first; codePoint <= last; ) {
+    const word = codePoint >>> 5;
+    const bit = codePoint & 31;
+    const span = Math.min(32 - bit, last - codePoint + 1);
+    const mask = span === 32 ? 4294967295 : (1 << span) - 1 << bit;
+    unicode15UnassignedLowPlanes[word] = (unicode15UnassignedLowPlanes[word] ?? 0) | mask;
+    codePoint += span;
+  }
+}
+var atOrAboveFirstUnassigned = /[^\0-\u{377}]/u;
+function unassignedInUnicode15(codePoint) {
+  if (codePoint <= 131071) {
+    return ((unicode15UnassignedLowPlanes[codePoint >>> 5] ?? 0) & 1 << (codePoint & 31)) !== 0;
+  }
+  let low = 0;
+  let high = UNICODE_15_UNASSIGNED_RANGES.length / 2;
+  while (low < high) {
+    const middle = low + high >>> 1;
+    if ((UNICODE_15_UNASSIGNED_RANGES[middle * 2 + 1] ?? 0) < codePoint) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return (UNICODE_15_UNASSIGNED_RANGES[low * 2] ?? Number.POSITIVE_INFINITY) <= codePoint;
+}
+function normalizeCanonicalText(value) {
+  if (!runtimeNormalizesUnicode15) {
+    throw new Error("canonical text requires a Unicode 15.0.0 or later normalizer");
+  }
+  if (!atOrAboveFirstUnassigned.test(value)) {
+    return value.normalize("NFC");
+  }
+  let pieces;
+  let segmentStart = 0;
+  for (let index3 = 0; index3 < value.length; index3 += 1) {
+    let codePoint = value.charCodeAt(index3);
+    let width = 1;
+    if (codePoint >= 55296 && codePoint <= 56319) {
+      const following = value.charCodeAt(index3 + 1);
+      if (following >= 56320 && following <= 57343) {
+        codePoint = 65536 + (codePoint - 55296 << 10) + (following - 56320);
+        width = 2;
+      }
+    }
+    if (unassignedInUnicode15(codePoint)) {
+      pieces ??= [];
+      pieces.push(value.slice(segmentStart, index3).normalize("NFC"), value.slice(index3, index3 + width));
+      segmentStart = index3 + width;
+    }
+    index3 += width - 1;
+  }
+  if (pieces === void 0) {
+    return value.normalize("NFC");
+  }
+  pieces.push(value.slice(segmentStart).normalize("NFC"));
+  return pieces.join("");
+}
+function isCanonicalText(value) {
+  return normalizeCanonicalText(value) === value;
 }
 
 // packages/protocol-types/src/cbor.ts
@@ -591,7 +2089,7 @@ function normalize(value, path, depth, maxDepth, itemBudget, seen) {
   }
   if (typeof value === "string") {
     assertUnicodeScalarString(value, path);
-    return value.normalize("NFC");
+    return normalizeCanonicalText(value);
   }
   if (typeof value === "number") {
     if (Object.is(value, -0)) {
@@ -689,7 +2187,7 @@ function normalize(value, path, depth, maxDepth, itemBudget, seen) {
     }
     itemBudget.items += 1;
     assertUnicodeScalarString(key, `${path}.${key}`);
-    const normalizedKey = key.normalize("NFC");
+    const normalizedKey = normalizeCanonicalText(key);
     if (normalizedKeys.has(normalizedKey)) {
       validationError(path, `duplicate normalized key ${JSON.stringify(normalizedKey)}`);
     }
@@ -915,7 +2413,7 @@ async function digestStructuredValue(domain, schemaVersion, normalizedPayload) {
     validationError("$domain", "must be a non-empty string");
   }
   assertUnicodeScalarString(domain, "$domain");
-  if (domain !== domain.normalize("NFC")) {
+  if (!isCanonicalText(domain)) {
     validationError("$domain", "must be NFC-normalized");
   }
   if (!Number.isSafeInteger(schemaVersion) || schemaVersion < 1) {
@@ -985,7 +2483,7 @@ function nfcString(value, path, options) {
     validationError(path, "must be a string");
   }
   assertUnicodeScalarString(value, path);
-  if (value !== value.normalize("NFC")) {
+  if (!isCanonicalText(value)) {
     validationError(path, "must be NFC-normalized");
   }
   if (options.allowEmpty !== true && value.length === 0) {
@@ -1256,7 +2754,7 @@ async function validateEngineStepResult(value) {
 }
 
 // workers/pi-runtime/src/codec.ts
-var textDecoder2 = new TextDecoder("utf-8", { fatal: true });
+var textDecoder2 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 var CanonicalCborReader = class {
   #bytes;
   #maxDepth;
@@ -1313,7 +2811,7 @@ var CanonicalCborReader = class {
       if (major === 2) return value;
       try {
         const text = textDecoder2.decode(value);
-        if (text !== text.normalize("NFC")) {
+        if (!isCanonicalText(text)) {
           throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR text is not NFC");
         }
         return text;
@@ -1432,7 +2930,7 @@ function exactRecord2(value, required, optional, path, code) {
   return record;
 }
 function boundedIdentifier(value, path, code) {
-  if (typeof value !== "string" || value.length === 0 || value !== value.normalize("NFC") || textEncoder3.encode(value).byteLength > 256 || /\p{Cc}/u.test(value)) {
+  if (typeof value !== "string" || value.length === 0 || !isCanonicalText(value) || textEncoder3.encode(value).byteLength > 256 || /\p{Cc}/u.test(value)) {
     validationFailure(code, `${path} must be a non-empty bounded NFC identifier`);
   }
   return value;
@@ -1624,6 +3122,11 @@ var PATCHABLE_HOOKS = [
 ];
 var REQUEST_PATCH_FIELDS = ["operation", "replayPolicy", "payload"];
 var RESULT_PATCH_FIELDS = ["result"];
+function throwIfAborted(signal) {
+  if (!signal.aborted) return;
+  if (signal.reason instanceof BoundaryFault) throw signal.reason;
+  throw new BoundaryFault("TURN_ABORTED", "turn was aborted", { cause: signal.reason });
+}
 var HookDispatcher = class {
   #identity;
   #maxOutputBytes;
@@ -1850,10 +3353,12 @@ var HookDispatcher = class {
   }
   async #runVoidHook(hook, event) {
     for (const extension of this.#active) {
+      throwIfAborted(event.signal);
       const callback = extension.instance[hook];
       if (callback === void 0) continue;
       try {
         const result = await callback.call(extension.instance, frozenSignalContext(event));
+        throwIfAborted(event.signal);
         if (result !== void 0) {
           throw new BoundaryFault(
             "EXTENSION_OUTPUT_INVALID",
@@ -1861,6 +3366,7 @@ var HookDispatcher = class {
           );
         }
       } catch (error) {
+        throwIfAborted(event.signal);
         if (error instanceof BoundaryFault) throw error;
         throw new BoundaryFault(
           "EXTENSION_HOOK_FAILED",
@@ -1873,6 +3379,7 @@ var HookDispatcher = class {
   async #patchRequest(hook, turnId, initial, signal) {
     let request = frozenProtocolClone(initial);
     for (const extension of this.#active) {
+      throwIfAborted(signal);
       const callback = extension.instance[hook];
       if (callback === void 0) continue;
       let output;
@@ -1887,12 +3394,14 @@ var HookDispatcher = class {
           })
         );
       } catch (error) {
+        throwIfAborted(signal);
         throw new BoundaryFault(
           "EXTENSION_HOOK_FAILED",
           `extension ${extension.manifest.id} failed in ${hook}`,
           { cause: error }
         );
       }
+      throwIfAborted(signal);
       if (output === void 0) continue;
       const patch = exactRecord2(
         output,
@@ -1941,6 +3450,7 @@ var HookDispatcher = class {
   async #patchResult(hook, turnId, request, initial, signal) {
     let result = frozenProtocolClone(initial);
     for (const extension of this.#active) {
+      throwIfAborted(signal);
       const callback = extension.instance[hook];
       if (callback === void 0) continue;
       let output;
@@ -1956,12 +3466,14 @@ var HookDispatcher = class {
           })
         );
       } catch (error) {
+        throwIfAborted(signal);
         throw new BoundaryFault(
           "EXTENSION_HOOK_FAILED",
           `extension ${extension.manifest.id} failed in ${hook}`,
           { cause: error }
         );
       }
+      throwIfAborted(signal);
       if (output === void 0) continue;
       const patch = exactRecord2(
         output,
@@ -2788,7 +4300,7 @@ var LowLevelPiAgentEngine = class {
           ...initial.completedTools,
           { request: awaiting.request, settlement: outcome }
         ];
-        if (initial.pendingTools.length > 0) {
+        if (initial.pendingTools.length > 0 && outcome.kind === "success") {
           return this.#issueToolBoundary(
             turnId,
             coreState,
@@ -16039,7 +17551,7 @@ function walkPiJson(value, path, depth, traversal) {
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "string") {
     assertUnicodeScalarString(value, path);
-    return value.normalize("NFC");
+    return normalizeCanonicalText(value);
   }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) invalid(path, "must be a finite JSON number");
@@ -16092,7 +17604,7 @@ function walkPiJson(value, path, depth, traversal) {
       invalid(`${path}.${key}`, "must be an enumerable data property");
     }
     assertUnicodeScalarString(key, path);
-    const normalizedKey = key.normalize("NFC");
+    const normalizedKey = normalizeCanonicalText(key);
     if (normalizedKeys.has(normalizedKey)) invalid(path, `has duplicate normalized key ${JSON.stringify(normalizedKey)}`);
     normalizedKeys.add(normalizedKey);
     entries.push([normalizedKey, descriptor.value]);
@@ -16131,10 +17643,95 @@ function decodePiJson(value) {
   return walkPiJson(value, "$", 0, { mode: "decode", seen: /* @__PURE__ */ new WeakSet(), items: 0 });
 }
 
+// workers/pi-runtime/src/pi-tool-details-codec.ts
+var PI_AGENT_CORE_TOOL_DETAILS_ENCODING = "pi-tool-details-json-v1";
+var maximumValueBytes = 4 << 20;
+function ownDataField(value, field) {
+  if (value === null || typeof value !== "object") return void 0;
+  const descriptor = Object.getOwnPropertyDescriptor(value, field);
+  return descriptor !== void 0 && "value" in descriptor ? descriptor.value : void 0;
+}
+function hasRawDetailsNumber(details) {
+  let source;
+  try {
+    source = validatePiJson(details);
+  } catch {
+    return false;
+  }
+  const pending = [source];
+  while (pending.length > 0) {
+    const value = pending.pop();
+    if (typeof value === "number" && !Number.isSafeInteger(value)) return true;
+    if (value !== null && typeof value === "object") {
+      for (const entry of Object.values(value)) pending.push(entry);
+    }
+  }
+  return false;
+}
+function detailsFields(message, encode) {
+  if (message.detailsEncoding !== void 0) {
+    if (message.detailsEncoding !== PI_AGENT_CORE_TOOL_DETAILS_ENCODING || message.details === void 0) {
+      throw new PiRuntimeError("INVALID_CONTEXT", "Pi tool details encoding is unsupported or missing details");
+    }
+    return { ...message, details: encode ? encodePiJson(message.details) : decodePiJson(message.details) };
+  }
+  if (encode && message.details !== void 0 && hasRawDetailsNumber(message.details)) {
+    return { ...message, detailsEncoding: PI_AGENT_CORE_TOOL_DETAILS_ENCODING, details: encodePiJson(message.details) };
+  }
+  return message;
+}
+function encodePiAgentCoreToolResult(value) {
+  const result = exactRecord2(
+    value,
+    ["version", "toolCallId", "toolName", "content", "isError", "timestamp"],
+    ["details"],
+    "piTool.result",
+    "INVALID_CONTEXT"
+  );
+  if (result.version !== 1) throw new PiRuntimeError("INVALID_CONTEXT", "Pi tool result version is unsupported");
+  return boundedProtocolValue({
+    ...result,
+    ...result.details === void 0 ? {} : {
+      detailsEncoding: PI_AGENT_CORE_TOOL_DETAILS_ENCODING,
+      details: encodePiJson(result.details)
+    }
+  }, maximumValueBytes, "piTool.encodedResult", "INVALID_CONTEXT");
+}
+function decodePiAgentCoreToolResultMessage(value) {
+  const message = exactRecord2(
+    value,
+    ["role", "toolCallId", "toolName", "content", "isError", "timestamp"],
+    ["details", "detailsEncoding"],
+    "piTool.message",
+    "INVALID_CONTEXT"
+  );
+  return detailsFields(message, false);
+}
+function encodePiAgentCoreToolResultMessage(value) {
+  const message = exactRecord2(
+    value,
+    ["role", "toolCallId", "toolName", "content", "isError", "timestamp"],
+    ["details", "detailsEncoding"],
+    "piTool.message",
+    "INVALID_CONTEXT"
+  );
+  return detailsFields(message, true);
+}
+function normalizePiAgentCoreToolSettlement(value, request) {
+  const payload = request?.payload;
+  const call = ownDataField(payload, "toolCall");
+  const outcome = ownDataField(value, "outcome");
+  const result = ownDataField(outcome, "result");
+  if (request?.service !== "external-tool" || request.operation !== "call" || ownDataField(payload, "protocol") !== "pi-agent-core" || ownDataField(payload, "version") !== 1 || ownDataField(value, "requestDigest") !== request.requestDigest || ownDataField(outcome, "kind") !== "success" || ownDataField(result, "version") !== 1 || ownDataField(result, "detailsEncoding") !== void 0 || ownDataField(call, "type") !== "toolCall" || typeof ownDataField(call, "id") !== "string" || typeof ownDataField(call, "name") !== "string" || ownDataField(result, "toolCallId") !== ownDataField(call, "id") || ownDataField(result, "toolName") !== ownDataField(call, "name") || !hasRawDetailsNumber(ownDataField(result, "details"))) return value;
+  const settlement = exactRecord2(value, ["requestDigest", "outcome"], [], "piTool.engineSettlement", "INVALID_CONTEXT");
+  const success = exactRecord2(settlement.outcome, ["kind", "result"], [], "piTool.outcome", "INVALID_CONTEXT");
+  return { ...settlement, outcome: { ...success, result: encodePiAgentCoreToolResult(success.result) } };
+}
+
 // workers/pi-runtime/src/pi-cost-codec.ts
 var PI_AGENT_CORE_MODEL_PROTOCOL_VERSION = 2;
 var PI_AGENT_CORE_COST_ENCODING = "pi-cost-decimal-v1";
-var maximumValueBytes = 4 << 20;
+var maximumValueBytes2 = 4 << 20;
 var costFields = ["input", "output", "cacheRead", "cacheWrite", "total"];
 var PiToolArgumentsEncodingError = class extends PiRuntimeError {
   constructor(cause) {
@@ -16226,10 +17823,10 @@ function encodePiAgentCoreAssistantMessage(value) {
     ...message,
     content: assistantContent(message.content, true),
     usage: { ...usage, cost: { encoding: PI_AGENT_CORE_COST_ENCODING, ...encodedCost } }
-  }, maximumValueBytes, "piModel.encodedMessage", "INVALID_CONTEXT");
+  }, maximumValueBytes2, "piModel.encodedMessage", "INVALID_CONTEXT");
 }
 function decodePiAgentCoreAssistantMessage(value) {
-  const normalized = boundedProtocolValue(value, maximumValueBytes, "piModel.message", "INVALID_CONTEXT");
+  const normalized = boundedProtocolValue(value, maximumValueBytes2, "piModel.message", "INVALID_CONTEXT");
   const { message, usage, cost } = assistantRecords(normalized);
   let decode;
   if (cost.encoding === void 0) {
@@ -16281,23 +17878,23 @@ function decodePiAgentCoreModelSettlement(value) {
 function encodePiAgentCoreModelContext(value) {
   return boundedProtocolValue({
     ...value,
-    messages: value.messages.map((message) => message.role === "assistant" ? encodePiAgentCoreAssistantMessage(message) : message),
+    messages: value.messages.map((message) => message.role === "assistant" ? encodePiAgentCoreAssistantMessage(message) : message.role === "toolResult" ? encodePiAgentCoreToolResultMessage(message) : message),
     ...value.tools === void 0 ? {} : { tools: contextTools(value.tools, true) }
-  }, maximumValueBytes, "piModel.context", "INVALID_CONTEXT");
+  }, maximumValueBytes2, "piModel.context", "INVALID_CONTEXT");
 }
 function decodePiAgentCoreModelContext(value) {
-  const normalized = boundedProtocolValue(value, maximumValueBytes, "piModel.context", "INVALID_CONTEXT");
+  const normalized = boundedProtocolValue(value, maximumValueBytes2, "piModel.context", "INVALID_CONTEXT");
   const context = exactRecord2(normalized, ["messages"], ["systemPrompt", "tools"], "piModel.context", "INVALID_CONTEXT");
   if (!Array.isArray(context.messages)) {
     throw new PiRuntimeError("INVALID_CONTEXT", "Pi model context messages must be an array");
   }
   return {
     ...context,
-    messages: context.messages.map((message) => message !== null && typeof message === "object" && message.role === "assistant" ? decodePiAgentCoreAssistantMessage(message) : message),
+    messages: context.messages.map((message) => message !== null && typeof message === "object" && message.role === "assistant" ? decodePiAgentCoreAssistantMessage(message) : message !== null && typeof message === "object" && message.role === "toolResult" ? decodePiAgentCoreToolResultMessage(message) : message),
     ...context.tools === void 0 ? {} : { tools: contextTools(context.tools, false) }
   };
 }
-function ownDataField(value, field) {
+function ownDataField2(value, field) {
   if (value === null || typeof value !== "object") return void 0;
   const descriptor = Object.getOwnPropertyDescriptor(value, field);
   return descriptor !== void 0 && "value" in descriptor ? descriptor.value : void 0;
@@ -16305,14 +17902,14 @@ function ownDataField(value, field) {
 function hasRawToolArgumentNumber(message) {
   let content;
   try {
-    content = validatePiJson(ownDataField(message, "content"));
+    content = validatePiJson(ownDataField2(message, "content"));
   } catch {
     return false;
   }
   if (!Array.isArray(content)) return false;
   for (const block of content) {
-    if (ownDataField(block, "type") !== "toolCall") continue;
-    const pending = [ownDataField(block, "arguments")];
+    if (ownDataField2(block, "type") !== "toolCall") continue;
+    const pending = [ownDataField2(block, "arguments")];
     while (pending.length > 0) {
       const value = pending.pop();
       if (typeof value === "number" && !Number.isSafeInteger(value)) return true;
@@ -16324,12 +17921,14 @@ function hasRawToolArgumentNumber(message) {
   return false;
 }
 function normalizePiAgentCoreSettlement(value, request) {
+  const toolSettlement = normalizePiAgentCoreToolSettlement(value, request);
+  if (toolSettlement !== value) return toolSettlement;
   const payload = request?.payload;
   if (request?.service !== "model" || request.operation !== "complete" || payload === null || typeof payload !== "object" || Array.isArray(payload) || payload instanceof Uint8Array || payload.protocol !== "pi-agent-core" || payload.version !== 1 && payload.version !== PI_AGENT_CORE_MODEL_PROTOCOL_VERSION) return value;
-  const message = ownDataField(ownDataField(ownDataField(value, "outcome"), "result"), "message");
-  const cost = ownDataField(ownDataField(message, "usage"), "cost");
+  const message = ownDataField2(ownDataField2(ownDataField2(value, "outcome"), "result"), "message");
+  const cost = ownDataField2(ownDataField2(message, "usage"), "cost");
   const rawCost = costFields.some((field) => {
-    const number = ownDataField(cost, field);
+    const number = ownDataField2(cost, field);
     return typeof number === "number" && !Number.isSafeInteger(number);
   });
   if (!rawCost && !hasRawToolArgumentNumber(message)) return value;
@@ -16349,6 +17948,26 @@ var PI_AGENT_CORE_PACKAGE_VERSION = "0.84.3";
 var PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2;
 var PI_AGENT_CORE_STATE_VERSION = 2;
 var maximumAdapterValueBytes = 4 << 20;
+var maximumErrorMessageBytes = 256;
+var errorMessageEncoder = new TextEncoder();
+function boundedPiErrorMessage(value, fallback) {
+  const codePoints = Array.from(
+    normalizeCanonicalText(value).replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim()
+  );
+  let bytes = 0;
+  let end = 0;
+  while (end < codePoints.length) {
+    const size = errorMessageEncoder.encode(codePoints[end]).byteLength;
+    if (bytes + size > maximumErrorMessageBytes) break;
+    bytes += size;
+    end += 1;
+  }
+  let message = codePoints.slice(0, end).join("").trimEnd();
+  while (message.length > 0 && !isCanonicalText(message)) {
+    message = Array.from(message).slice(0, -1).join("").trimEnd();
+  }
+  return message.length === 0 ? fallback : message;
+}
 function createPiAgentCoreInitialState() {
   return {
     version: PI_AGENT_CORE_STATE_VERSION,
@@ -16826,7 +18445,7 @@ function createPiAgentCoreFactory(configuration) {
           }
           const stopReason = messageRecord.stopReason;
           if (stopReason === "aborted" || stopReason === "error") {
-            const message = typeof messageRecord.errorMessage === "string" ? messageRecord.errorMessage : `Pi model ${stopReason}`;
+            const message = typeof messageRecord.errorMessage === "string" ? boundedPiErrorMessage(messageRecord.errorMessage, `Pi model ${stopReason}`) : `Pi model ${stopReason}`;
             return {
               kind: "turn_error",
               state: {
@@ -17071,7 +18690,9 @@ function createPiAgentCoreFactory(configuration) {
           };
         }
         if (context.input.kind === "tool_settlements") {
-          if (state2.phase !== "waiting_tools" || state2.pendingToolCalls.length === 0 || context.input.results.length !== state2.pendingToolCalls.length) {
+          const results = context.input.results;
+          const stoppedAtFailure = results.length > 0 && results.length < state2.pendingToolCalls.length && results[results.length - 1].settlement.kind !== "success";
+          if (state2.phase !== "waiting_tools" || state2.pendingToolCalls.length === 0 || results.length !== state2.pendingToolCalls.length && !stoppedAtFailure) {
             return {
               kind: "turn_error",
               state: { ...state2, phase: "failed" },
@@ -17106,7 +18727,7 @@ function createPiAgentCoreFactory(configuration) {
             const resultRecord = exactRecord2(
               entry.settlement.result,
               ["version", "toolCallId", "toolName", "content", "isError", "timestamp"],
-              ["details"],
+              ["details", "detailsEncoding"],
               `piAgentCore.toolSettlements[${index3}].result`,
               "CORE_OUTPUT_INVALID"
             );
@@ -17187,6 +18808,7 @@ function createPiAgentCoreFactory(configuration) {
               toolName: resultRecord.toolName,
               content,
               ...resultRecord.details === void 0 ? {} : { details: normalizeProtocolValue(resultRecord.details) },
+              ...resultRecord.detailsEncoding === void 0 ? {} : { detailsEncoding: resultRecord.detailsEncoding },
               isError: resultRecord.isError,
               timestamp: timestamp3
             }));
