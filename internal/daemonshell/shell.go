@@ -268,7 +268,9 @@ func Execute(ctx context.Context, arguments []string, profile Profile, dependenc
 	socketPath := singleStringValue{name: "control socket", value: profile.defaultSocketPath}
 	var platformdUIDs uidValues
 	var platformctlUIDs uidValues
+	var socketGroup controlrpc.OptionalNumericID
 	flags.Var(&socketPath, "socket", "canonical absolute diagnostic control socket path")
+	flags.Var(&socketGroup, "socket-group", "numeric GID to share the control socket with (mode 0660); peers are still admitted only by UID")
 	flags.Var(&platformdUIDs, "allow-platformd-uid", "peer UID allowed to authenticate as platformd; may be repeated")
 	flags.Var(&platformctlUIDs, "allow-platformctl-uid", "peer UID allowed to authenticate as platformctl; may be repeated")
 	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 {
@@ -301,6 +303,7 @@ func Execute(ctx context.Context, arguments []string, profile Profile, dependenc
 	}
 	server, listenErr := dependencies.Listen(ctx, ListenerConfig{Control: controlrpc.ServerConfig{
 		SocketPath:         socketPath.value,
+		SocketGroupGID:     socketGroup.Value(),
 		PeerUIDAuthorities: authorities,
 		ServerPeer:         profile.serverPeer,
 		CapabilityProvider: profile.CapabilityProvider(),

@@ -47,6 +47,10 @@ type Endpoint struct {
 	Name               string
 	SocketPath         string
 	ExpectedServerPeer v1.ProtocolPeer
+	// ExpectedServerUID and SocketGroupGID are the optional socket owner pin
+	// and accepted socket group passed to controlrpc.ClientConfig.
+	ExpectedServerUID *uint32
+	SocketGroupGID    *uint32
 }
 
 // Query obtains one authenticated capability response. Tests and composed
@@ -100,6 +104,8 @@ func ControlRPCQuery(ctx context.Context, endpoint Endpoint) (*v1.GetCapabilitie
 		SocketPath:         endpoint.SocketPath,
 		Peer:               v1.ProtocolPeer_PROTOCOL_PEER_PLATFORMCTL,
 		ExpectedServerPeer: endpoint.ExpectedServerPeer,
+		ExpectedServerUID:  endpoint.ExpectedServerUID,
+		SocketGroupGID:     endpoint.SocketGroupGID,
 	})
 	if err != nil {
 		return nil, err
@@ -203,6 +209,8 @@ func canonicalEndpoints(configured []Endpoint) ([]Endpoint, error) {
 			return nil, fmt.Errorf("doctoruds: daemon socket path is duplicated")
 		}
 		paths[endpoint.SocketPath] = struct{}{}
+		endpoint.ExpectedServerUID = cloneID(endpoint.ExpectedServerUID)
+		endpoint.SocketGroupGID = cloneID(endpoint.SocketGroupGID)
 		byName[endpoint.Name] = endpoint
 	}
 
@@ -215,6 +223,14 @@ func canonicalEndpoints(configured []Endpoint) ([]Endpoint, error) {
 		canonical = append(canonical, endpoint)
 	}
 	return canonical, nil
+}
+
+func cloneID(id *uint32) *uint32 {
+	if id == nil {
+		return nil
+	}
+	value := *id
+	return &value
 }
 
 func canonicalSocketPath(path string) bool {

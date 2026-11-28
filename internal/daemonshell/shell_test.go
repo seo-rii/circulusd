@@ -180,6 +180,34 @@ func TestExecuteBuildsRoleBoundControlListenerWithExplicitUIDs(t *testing.T) {
 			}) {
 			t.Fatalf("listener config = %+v", captured)
 		}
+		if captured.Control.SocketGroupGID != nil {
+			t.Fatalf("socket group = %d, want owner-only socket by default", *captured.Control.SocketGroupGID)
+		}
+	})
+
+	t.Run("socket group shares the socket without granting authority", func(t *testing.T) {
+		t.Parallel()
+
+		var captured ListenerConfig
+		dependencies := Dependencies{
+			Stderr: &bytes.Buffer{},
+			Listen: func(_ context.Context, config ListenerConfig) (Server, error) {
+				captured = config
+				return &returningServer{}, nil
+			},
+		}
+		arguments := []string{"--socket-group", "990", "--allow-platformd-uid", "1001"}
+		if exitCode := Execute(context.Background(), arguments, AgentdProfile(), dependencies); exitCode != 0 {
+			t.Fatalf("Execute() = %d, want 0", exitCode)
+		}
+		if captured.Control.SocketGroupGID == nil || *captured.Control.SocketGroupGID != 990 {
+			t.Fatalf("socket group = %v, want 990", captured.Control.SocketGroupGID)
+		}
+		if !reflect.DeepEqual(captured.Control.PeerUIDAuthorities, []controlrpc.PeerUIDAuthority{
+			{UID: 1001, Peer: v1.ProtocolPeer_PROTOCOL_PEER_PLATFORMD},
+		}) {
+			t.Fatalf("peer UID authorities = %+v", captured.Control.PeerUIDAuthorities)
+		}
 	})
 
 	t.Run("one explicit role grants no implicit peer", func(t *testing.T) {
@@ -273,6 +301,11 @@ func TestExecuteRejectsInvalidAndDuplicateFlagsBeforeListening(t *testing.T) {
 		{name: "overflow UID", arguments: []string{"--allow-platformd-uid", "4294967296"}},
 		{name: "duplicate platformd UID", arguments: []string{"--allow-platformd-uid", "7", "--allow-platformd-uid", "7"}},
 		{name: "duplicate platformctl UID", arguments: []string{"--allow-platformctl-uid", "8", "--allow-platformctl-uid", "8"}},
+		{name: "socket group name", arguments: []string{"--allow-platformd-uid", "1", "--socket-group", "pi-platform"}},
+		{name: "negative socket group", arguments: []string{"--allow-platformd-uid", "1", "--socket-group", "-1"}},
+		{name: "noncanonical socket group", arguments: []string{"--allow-platformd-uid", "1", "--socket-group", "0990"}},
+		{name: "no-ID socket group", arguments: []string{"--allow-platformd-uid", "1", "--socket-group", "4294967295"}},
+		{name: "duplicate socket group", arguments: []string{"--allow-platformd-uid", "1", "--socket-group", "1", "--socket-group", "2"}},
 	}
 	tooMany := make([]string, 0, 2*65)
 	for uid := 0; uid < 65; uid++ {

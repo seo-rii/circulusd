@@ -192,6 +192,10 @@ func TestPlatformdRejectsInvalidCLIWithoutReplacingExistingPaths(t *testing.T) {
 		{name: "relative socket", arguments: []string{"--socket", "platformd.sock"}},
 		{name: "invalid UID", arguments: []string{"--allow-uid", "not-a-uid"}},
 		{name: "duplicate UID", arguments: []string{"--allow-uid", "1000", "--allow-uid", "1000"}},
+		{name: "socket group name", arguments: []string{"--socket-group", "pi-platform"}},
+		{name: "noncanonical socket group", arguments: []string{"--socket-group", "+990"}},
+		{name: "no-ID socket group", arguments: []string{"--socket-group", "4294967295"}},
+		{name: "duplicate socket group", arguments: []string{"--socket-group", "990", "--socket-group", "990"}},
 		{name: "unexpected argument", arguments: []string{"unexpected"}},
 		{name: "unknown flag", arguments: []string{"--unknown"}},
 	}
@@ -612,6 +616,39 @@ func TestPlatformdListenFailureClosesBootstrapRuntime(t *testing.T) {
 	}
 	if server.closes != 1 || publicServer.closes != 1 || runtime.closes != 1 {
 		t.Fatalf("close counts = control %d public %d runtime %d, want one each", server.closes, publicServer.closes, runtime.closes)
+	}
+}
+
+func TestPlatformdForwardsControlSocketGroup(t *testing.T) {
+	for name, test := range map[string]struct {
+		arguments []string
+		group     *uint32
+	}{
+		"owner-only by default": {arguments: []string{"--allow-uid", "1000"}},
+		"explicit group":        {arguments: []string{"--allow-uid", "1000", "--socket-group", "990"}, group: func() *uint32 { value := uint32(990); return &value }()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var captured controlrpc.ServerConfig
+			dependencies := defaultDependencies()
+			dependencies.stderr = &bytes.Buffer{}
+			dependencies.bootstrap = func(context.Context, statebootstrap.Files) (stateRuntime, error) {
+				return &recordingRuntime{}, nil
+			}
+			dependencies.listen = func(config controlrpc.ServerConfig) (controlServer, error) {
+				captured = config
+				return nil, errors.New("stop after capture")
+			}
+			if exitCode := execute(context.Background(), test.arguments, dependencies); exitCode != 1 {
+				t.Fatalf("execute() = %d, want 1", exitCode)
+			}
+			if (captured.SocketGroupGID == nil) != (test.group == nil) ||
+				test.group != nil && *captured.SocketGroupGID != *test.group {
+				t.Fatalf("socket group = %v, want %v", captured.SocketGroupGID, test.group)
+			}
+			if len(captured.AllowedUIDs) != 1 || captured.AllowedUIDs[0] != 1000 {
+				t.Fatalf("allowed UIDs = %v, want [1000]", captured.AllowedUIDs)
+			}
+		})
 	}
 }
 

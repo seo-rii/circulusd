@@ -154,6 +154,8 @@ func executeDevelopment(ctx context.Context, arguments []string, dependencies de
 	socketPath := flags.String("socket", defaultDevelopmentControlSocket, "canonical absolute diagnostic control socket path")
 	var allowedUIDs developmentUIDValues
 	flags.Var(&allowedUIDs, "allow-uid", "peer UID allowed to use the diagnostic control socket; may be repeated")
+	var socketGroup controlrpc.OptionalNumericID
+	flags.Var(&socketGroup, "socket-group", "numeric GID to share the diagnostic control socket with (mode 0660); peers are still admitted only by UID")
 	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 {
 		return 2
 	}
@@ -223,6 +225,7 @@ func executeDevelopment(ctx context.Context, arguments []string, dependencies de
 
 	control, err := dependencies.listenControl(controlrpc.ServerConfig{
 		SocketPath:         *socketPath,
+		SocketGroupGID:     socketGroup.Value(),
 		AllowedUIDs:        append([]uint32(nil), allowedUIDs.values...),
 		AllowedPeers:       []v1.ProtocolPeer{v1.ProtocolPeer_PROTOCOL_PEER_PLATFORMCTL},
 		CapabilityProvider: dependencies.capabilityProvider,

@@ -394,6 +394,8 @@ func TestPlatformdDevRejectsProductionInputsBeforeBootstrapOrListen(t *testing.T
 		{name: "relative socket", arguments: []string{"--socket", "platformd-dev.sock"}},
 		{name: "root socket", arguments: []string{"--socket", "/"}},
 		{name: "invalid UID", arguments: []string{"--allow-uid", "01"}},
+		{name: "invalid socket group", arguments: []string{"--socket-group", "pi-platform"}},
+		{name: "duplicate socket group", arguments: []string{"--socket-group", "1", "--socket-group", "1"}},
 		{name: "positional argument", arguments: []string{"unexpected"}},
 	}
 	for _, test := range tests {
@@ -650,7 +652,8 @@ func TestPlatformdDevComposesAndClosesItsSeparateGraphInOrder(t *testing.T) {
 		return application, nil
 	}
 	dependencies.listenControl = func(config controlrpc.ServerConfig) (platformdaemon.Server, error) {
-		if config.SocketPath != "/tmp/platformd-dev-test.sock" || len(config.AllowedUIDs) != 1 || config.AllowedUIDs[0] != 1000 {
+		if config.SocketPath != "/tmp/platformd-dev-test.sock" || len(config.AllowedUIDs) != 1 || config.AllowedUIDs[0] != 1000 ||
+			config.SocketGroupGID == nil || *config.SocketGroupGID != 990 {
 			t.Fatalf("control config = %#v", config)
 		}
 		mu.Lock()
@@ -663,6 +666,7 @@ func TestPlatformdDevComposesAndClosesItsSeparateGraphInOrder(t *testing.T) {
 		"--socket", "/tmp/platformd-dev-test.sock",
 		"--listen", "127.0.0.1:8081",
 		"--allow-uid", "1000",
+		"--socket-group", "990",
 	}, dependencies)
 	if exitCode != 0 {
 		t.Fatalf("executeDevelopment() = %d, want 0; stderr=%q", exitCode, stderr.String())
