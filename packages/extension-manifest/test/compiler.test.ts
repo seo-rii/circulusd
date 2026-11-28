@@ -318,21 +318,21 @@ describe("extension manifest compiler", () => {
   });
 
   it.each([
-    ["function constructor access", '(function () {}).constructor("return 1")();', /constructor/],
-    ["optional constructor access", "const run = () => 1; run?.constructor;", /constructor/],
-    ["literal constructor key", 'const run = () => 1; run["constructor"];', /constructor/],
-    ["template constructor key", "const run = () => 1; run[`constructor`];", /constructor/],
+    ["function constructor call", '(function () {}).constructor("return 1")();', /constructor/],
+    ["arrow constructor call", '(() => 1).constructor("return 1")();', /constructor/],
+    ["optional constructor call", 'const run = () => 1; run?.constructor("return 1");', /constructor/],
+    ["literal constructor key call", 'const run = () => 1; run["constructor"]("return 1");', /constructor/],
+    ["template constructor key call", 'const run = () => 1; run[`constructor`]("return 1");', /constructor/],
+    ["constructor chain", 'const value = {}; value.constructor.constructor;', /constructor/],
+    ["new on a function constructor", 'new (async () => {}).constructor("return 1");', /constructor/],
+    ["function constructor read", "const Ctor = (async () => {}).constructor;", /constructor/],
     ["destructured constructor", "const { constructor: Ctor } = async () => {};", /constructor/],
     ["constructor lookup call", 'Reflect.get(() => 1, "constructor");', /constructor/],
     ["computed global key", 'const name = "x"; globalThis[name];', /global object/],
     ["computed self key", 'const name = "x"; self[name];', /global object/],
-    ["aliased global", "const root = globalThis; root.x;", /global object/],
-    ["global argument", 'Reflect.get(globalThis, "x");', /global object/],
-    ["global spread", "const copy = { ...globalThis };", /global object/],
-    ["global destructuring", "const { x } = globalThis;", /global object/],
-    ["global shorthand", "const holder = { globalThis };", /global object/],
+    ["reflective global lookup", 'const name = "x"; Reflect.get(globalThis, name);', /global object/],
     ["nested global alias", 'const name = "x"; globalThis.self[name];', /global object/],
-    ["literal global alias", 'globalThis["window"].x;', /global object/],
+    ["literal nested global alias", 'const name = "x"; globalThis["window"][name];', /global object/],
     ["global valueOf", 'const name = "x"; self.valueOf()[name];', /global object/],
     ["parenthesized global", 'const name = "x"; (globalThis)[name];', /global object/],
   ])("rejects a code-generation route through %s", async (_name, source, reason) => {
@@ -341,19 +341,33 @@ describe("extension manifest compiler", () => {
     ).rejects.toThrow(reason);
   });
 
-  it("keeps constructors, comparisons and static global access allowed", async () => {
+  it("keeps ordinary constructor, self and global object code allowed", async () => {
     const bundleFiles = files({
       "dist/index.mjs": [
         'import { render } from "./render.mjs";',
-        "class Box { constructor(value) { this.value = value; } }",
+        "class Box { constructor(value) { this.value = value; } clone() { return new this.constructor(this.value); } }",
+        "class Failure extends Error { constructor(message) { super(message); this.name = this.constructor.name; } }",
+        "const isPlain = (value) => value.constructor === Object;",
+        "const typeName = (value) => Object.getPrototypeOf(value).constructor.name;",
+        "const copy = (value) => new value.constructor(value);",
+        'const UNSAFE = new Set(["__proto__", "prototype", "constructor"]);',
         'const safeKey = (key) => key !== "__proto__" && key !== "constructor";',
+        'const hasOwnConstructor = (o) => "constructor" in o || Object.hasOwn(o, "constructor");',
+        'const keys = { "constructor": 1 };',
         'const label = (key) => { switch (key) { case "constructor": return 1; default: return 0; } };',
-        'const hasFetch = typeof globalThis.fetch === "function" && typeof self !== "undefined";',
+        "function later(cb) { var self = this; return () => cb(self); }",
+        "function local() { const self = { ready: true }; return self; }",
+        "function show(global) { return String(global); }",
+        'function pick() { const global = true; return global ? "g" : ""; }',
+        'const hasFetch = "fetch" in globalThis && typeof globalThis.fetch === "function";',
+        "const isRoot = (value) => value === globalThis;",
+        'const root = typeof globalThis !== "undefined" ? globalThis : self;',
         'const log = globalThis.console?.log ?? globalThis["console"].log;',
+        "const first = (list) => self[0] ?? list[0];",
         "const flags = /x/g.global;",
         "const { window: view, self: owner } = { window: 1, self: 2 };",
         "function bind(self) { return self.value; }",
-        "export { Box, safeKey, label, hasFetch, log, flags, view, owner, bind, render };",
+        "export { Box, Failure, isPlain, typeName, copy, UNSAFE, safeKey, hasOwnConstructor, keys, label, later, local, show, pick, hasFetch, isRoot, root, log, first, flags, view, owner, bind, render };",
         "",
       ].join("\n"),
     });
