@@ -84,6 +84,24 @@ func (store *credentials) CommitPAT(_ context.Context, id string, version uint64
 	store.audits = append(store.audits, event)
 	return nil
 }
+func (store *credentials) RevokePAT(_ context.Context, id string, at time.Time) (auth.PATRecord, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.err != nil {
+		return auth.PATRecord{}, store.err
+	}
+	current, ok := store.records[id]
+	if !ok {
+		return auth.PATRecord{}, auth.ErrPATNotFound
+	}
+	next, err := auth.ApplyPATRevocation(current, at)
+	if err != nil || current.RevokedAt != nil {
+		return next, err
+	}
+	store.records[id] = next
+	store.audits = append(store.audits, auth.PATAuditEvent{At: *next.RevokedAt, Kind: auth.PATAuditRevoked, PATID: id, TenantID: next.TenantID, UserID: next.UserID})
+	return next, nil
+}
 
 type state struct {
 	*contract.ProductionProofs
@@ -207,7 +225,8 @@ func TestQualifiedPublicGraphConnectsPATAdmissionReplayAndSSE(t *testing.T) {
 	if response.Code != 200 || !strings.Contains(response.Body.String(), "id: 1\nevent: turn.accepted\n") || len(f.state.reads) != 1 {
 		t.Fatalf("SSE=%d/%s", response.Code, response.Body)
 	}
-	if f.state.factories != 1 || len(f.store.audits) != 4 || f.store.audits[3].Scope != "events:read" || f.state.reads[0].Authorization.Operation != sessionevent.OperationReadEvents {
+	if f.state.factories != 1 || len(f.store.audits) != 2 || f.store.audits[1].Kind != auth.PATAuditUsed || f.store.audits[1].Scope != "turns:create" ||
+		f.state.reads[0].Authorization.Operation != sessionevent.OperationReadEvents {
 		t.Fatal("actual credential/audit/ACL paths not used")
 	}
 }
@@ -255,7 +274,7 @@ func TestAuthenticationAndCurrentACLFailuresPreventSessionIO(t *testing.T) {
 			case "audit-failure":
 				f.store.err = errors.New("private audit storage diagnostic")
 			case "revoked":
-				_, err = f.pat.Revoke(context.Background(), f.record.ID, f.record.Version)
+				_, err = f.pat.Revoke(context.Background(), f.record.ID)
 			}
 			if err != nil {
 				t.Fatal(err)

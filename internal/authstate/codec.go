@@ -1,7 +1,6 @@
 package authstate
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"slices"
 	"sort"
@@ -12,67 +11,79 @@ import (
 
 	"github.com/hancomac/circulusd/internal/auth"
 	"github.com/hancomac/circulusd/internal/canonical"
+	"github.com/hancomac/circulusd/internal/celld"
 	"github.com/hancomac/circulusd/internal/identity"
 	"golang.org/x/text/unicode/norm"
 )
 
 const (
-	maximumInteger      = uint64(9_007_199_254_740_991)
-	maximumRecords      = 4096
-	maximumAuditEntries = 65_536
-	maximumStateBytes   = 16 << 20
-	zeroDigest          = "sha256:" + "0000000000000000000000000000000000000000000000000000000000000000"
+	maximumInteger    = uint64(9_007_199_254_740_991)
+	maximumRecords    = 4096
+	maximumStateBytes = 16 << 20
+	zeroDigest        = "sha256:" + "0000000000000000000000000000000000000000000000000000000000000000"
 )
 
-type limits struct{ records, auditEntries, stateBytes int }
+type limits struct{ records, segmentEntries, stateBytes int }
 
 func configuredLimits(config Config) (limits, error) {
-	result := limits{config.MaximumRecords, config.MaximumAuditEntries, config.MaximumStateBytes}
+	result := limits{config.MaximumRecords, config.AuditSegmentEntries, config.MaximumStateBytes}
 	if result.records == 0 {
 		result.records = maximumRecords
 	}
-	if result.auditEntries == 0 {
-		result.auditEntries = maximumAuditEntries
+	if result.segmentEntries == 0 {
+		result.segmentEntries = defaultAuditSegmentEntries
 	}
 	if result.stateBytes == 0 {
 		result.stateBytes = maximumStateBytes
 	}
-	if result.records < 1 || result.records > maximumRecords || result.auditEntries < 1 || result.auditEntries > maximumAuditEntries ||
-		result.stateBytes < 1024 || result.stateBytes > maximumStateBytes {
+	if result.records < 1 || result.records > maximumRecords || result.segmentEntries < 1 || result.segmentEntries > maximumAuditSegmentEntries ||
+		result.stateBytes > maximumStateBytes || result.stateBytes < growthReserve(result, 1)+1024 {
 		return limits{}, ErrInvalidConfiguration
 	}
 	return result, nil
 }
 
+// durableState is one decoded credential object: every current PAT record and
+// the open audit tail after the last sealed segment.
 type durableState struct {
-	tenantID  string
-	rawDigest [32]byte
-	records   []auth.PATRecord
-	audit     []AuditEntry
+	tenantID string
+	records  []auth.PATRecord
+	chain    auditChain
+	audit    []AuditEntry
 }
 
-func (state *durableState) headDigest() string {
-	if len(state.audit) == 0 {
-		return zeroDigest
-	}
-	return state.audit[len(state.audit)-1].Digest
-}
-
-func (state *durableState) appendAudit(event auth.PATAuditEvent, version uint64, now time.Time, bound limits) error {
-	if len(state.audit) >= bound.auditEntries {
+func (state *durableState) appendAudit(event auth.PATAuditEvent, version uint64, now time.Time) error {
+	if state.chain.headSequence >= maximumInteger || state.chain.tailLength() >= state.chain.segmentEntries {
 		return ErrCapacity
 	}
-	if !validNow(now) || (len(state.audit) > 0 && now.Before(state.audit[len(state.audit)-1].CommittedAt)) {
+	if !validNow(now) || (state.chain.headSequence > 0 && now.Before(state.chain.headCommittedAt)) {
 		return ErrUnavailable
 	}
-	entry := AuditEntry{Sequence: uint64(len(state.audit) + 1), PreviousDigest: state.headDigest(), CredentialVersion: version,
+	entry := AuditEntry{Sequence: state.chain.headSequence + 1, PreviousDigest: state.chain.headDigest, CredentialVersion: version,
 		CommittedAt: now, Event: event}
-	digest, err := canonical.StructuredDigest("circulusd.auth.pat-audit-entry", 1, auditValue(entry, false))
+	digest, err := canonical.StructuredDigest(patAuditDomain, 1, auditValue(entry, false))
 	if err != nil {
 		return ErrInvalidRequest
 	}
 	entry.Digest = digest
 	state.audit = append(state.audit, entry)
+	state.chain.headSequence, state.chain.headDigest, state.chain.headCommittedAt = entry.Sequence, digest, now
+	return nil
+}
+
+// sealIfFull moves a full open tail into its immutable segment receipt.
+func (state *durableState) sealIfFull(tx celld.Transaction, objectID string) error {
+	if state.chain.tailLength() < state.chain.segmentEntries {
+		return nil
+	}
+	entries := make(canonical.Array, len(state.audit))
+	for i, entry := range state.audit {
+		entries[i] = auditValue(entry, true)
+	}
+	if err := state.chain.sealSegment(tx, objectID, state.tenantID, entries, state.audit[len(state.audit)-1].Digest); err != nil {
+		return err
+	}
+	state.audit = nil
 	return nil
 }
 
@@ -89,8 +100,8 @@ func encodeState(state *durableState, bound limits) ([]byte, error) {
 	for i, entry := range state.audit {
 		audit[i] = auditValue(entry, true)
 	}
-	bytes, err := canonical.Encode(canonical.Map{"version": int64(1), "tenantId": state.tenantID,
-		"records": records, "audit": audit, "headSequence": uint64(len(state.audit)), "headDigest": state.headDigest()}, stateOptions(bound))
+	bytes, err := canonical.Encode(canonical.Map{"version": stateSchemaVersion, "tenantId": state.tenantID,
+		"records": records, "chain": state.chain.value(), "audit": audit}, stateOptions(bound))
 	if err != nil {
 		return nil, ErrCapacity
 	}
@@ -99,7 +110,7 @@ func encodeState(state *durableState, bound limits) ([]byte, error) {
 
 func decodeState(bytes []byte, tenant string, bound limits) (*durableState, error) {
 	if len(bytes) == 0 {
-		return &durableState{tenantID: tenant, rawDigest: sha256.Sum256(bytes)}, nil
+		return &durableState{tenantID: tenant, chain: newChain(bound.segmentEntries)}, nil
 	}
 	if len(bytes) > bound.stateBytes {
 		return nil, ErrCapacity
@@ -108,20 +119,26 @@ func decodeState(bytes []byte, tenant string, bound limits) (*durableState, erro
 	if err != nil {
 		return nil, ErrCorruptState
 	}
-	m, ok := exactMap(value, "version", "tenantId", "records", "audit", "headSequence", "headDigest")
-	if !ok || m["version"] != int64(1) || m["tenantId"] != tenant {
+	if m, ok := value.(canonical.Map); ok && m["tenantId"] == tenant && m["version"] != stateSchemaVersion {
+		return nil, ErrUnsupportedSchema
+	}
+	m, ok := exactMap(value, "version", "tenantId", "records", "chain", "audit")
+	if !ok || m["version"] != stateSchemaVersion || m["tenantId"] != tenant {
 		return nil, ErrCorruptState
+	}
+	chain, err := parseChain(m["chain"])
+	if err != nil {
+		return nil, err
 	}
 	records, ok := m["records"].(canonical.Array)
 	if !ok || len(records) > bound.records {
 		return nil, ErrCorruptState
 	}
 	audit, ok := m["audit"].(canonical.Array)
-	if !ok || len(audit) > bound.auditEntries {
+	if !ok || uint64(len(audit)) != chain.tailLength() {
 		return nil, ErrCorruptState
 	}
-	state := &durableState{tenantID: tenant, records: make([]auth.PATRecord, len(records)), audit: make([]AuditEntry, len(audit))}
-	state.rawDigest = sha256.Sum256(bytes)
+	state := &durableState{tenantID: tenant, chain: chain, records: make([]auth.PATRecord, len(records)), audit: make([]AuditEntry, len(audit))}
 	for i, value := range records {
 		record, err := parseRecord(value)
 		if err != nil {
@@ -136,10 +153,6 @@ func decodeState(bytes []byte, tenant string, bound limits) (*durableState, erro
 		}
 		state.audit[i] = entry
 	}
-	sequence, ok := integer(m["headSequence"])
-	if !ok || sequence != uint64(len(state.audit)) || m["headDigest"] != state.headDigest() {
-		return nil, ErrCorruptState
-	}
 	if err := validateState(state, bound); err != nil {
 		return nil, err
 	}
@@ -150,9 +163,15 @@ func stateOptions(bound limits) canonical.Options {
 	return canonical.Options{MaxBytes: bound.stateBytes, MaxDepth: 12, MaxItems: 1_000_000}
 }
 
+// validateState checks every current record and the open audit tail. Sealed
+// rows are immutable receipts verified when read; the state no longer replays
+// a record's full history, so each record's latest open row must match it.
 func validateState(state *durableState, bound limits) error {
-	if len(state.records) > bound.records || len(state.audit) > bound.auditEntries {
+	if len(state.records) > bound.records {
 		return ErrCapacity
+	}
+	if !state.chain.valid() || uint64(len(state.audit)) != state.chain.tailLength() {
+		return ErrCorruptState
 	}
 	records := make(map[string]auth.PATRecord, len(state.records))
 	digests := make(map[string]bool, len(state.records))
@@ -163,62 +182,72 @@ func validateState(state *durableState, bound limits) error {
 		records[record.ID], digests[record.Digest] = record, true
 	}
 	type occurrence struct {
-		version, uses    uint64
-		issued, lastUsed time.Time
-		revoked          *time.Time
+		version  uint64
+		kind     auth.PATAuditKind
+		at       time.Time
+		lastUsed time.Time
 	}
-	seen := make(map[string]*occurrence, len(records))
-	previous := zeroDigest
+	seen := make(map[string]*occurrence)
+	previous := state.chain.sealedDigest
 	var committed time.Time
 	for i, entry := range state.audit {
 		record, found := records[entry.Event.PATID]
-		if !found || !matchesEvent(record, entry.Event) || entry.Sequence != uint64(i+1) ||
+		if !found || !matchesEvent(record, entry.Event) || entry.Sequence != state.chain.sealedSequence+uint64(i+1) ||
 			entry.PreviousDigest != previous || !validDigest(entry.Digest) || !validNow(entry.CommittedAt) ||
-			entry.CommittedAt.Before(entry.Event.At) || (!committed.IsZero() && entry.CommittedAt.Before(committed)) {
+			entry.CommittedAt.Before(entry.Event.At) || (!committed.IsZero() && entry.CommittedAt.Before(committed)) ||
+			entry.CredentialVersion < 1 || entry.CredentialVersion > record.Version {
 			return ErrCorruptState
 		}
-		digest, err := canonical.StructuredDigest("circulusd.auth.pat-audit-entry", 1, auditValue(entry, false))
+		digest, err := canonical.StructuredDigest(patAuditDomain, 1, auditValue(entry, false))
 		if err != nil || digest != entry.Digest {
 			return ErrCorruptState
 		}
 		history := seen[record.ID]
+		if history != nil && (entry.CredentialVersion != history.version+1 || history.kind == auth.PATAuditRevoked) {
+			return ErrCorruptState
+		}
 		if history == nil {
 			history = &occurrence{}
 			seen[record.ID] = history
 		}
-		if entry.CredentialVersion != history.version+1 {
-			return ErrCorruptState
-		}
 		switch entry.Event.Kind {
 		case auth.PATAuditIssued:
-			if history.version != 0 || entry.Event.Scope != "" || !entry.Event.At.Equal(record.IssuedAt) {
+			if entry.CredentialVersion != 1 || entry.Event.Scope != "" || !entry.Event.At.Equal(record.IssuedAt) {
 				return ErrCorruptState
 			}
-			history.issued = entry.Event.At
 		case auth.PATAuditUsed:
-			if history.version == 0 || history.revoked != nil || !slices.Contains(record.Scopes, entry.Event.Scope) ||
-				entry.Event.At.Before(history.issued) || entry.Event.At.Before(history.lastUsed) || !entry.Event.At.Before(record.ExpiresAt) {
+			if entry.CredentialVersion < 2 || !slices.Contains(record.Scopes, entry.Event.Scope) || entry.Event.At.Before(record.IssuedAt) ||
+				entry.Event.At.Before(history.lastUsed) || !entry.Event.At.Before(record.ExpiresAt) {
 				return ErrCorruptState
 			}
-			history.uses++
 			history.lastUsed = entry.Event.At
 		case auth.PATAuditRevoked:
-			if history.version == 0 || history.revoked != nil || entry.Event.Scope != "" || entry.Event.At.Before(history.issued) || entry.Event.At.Before(history.lastUsed) {
+			if entry.CredentialVersion < 2 || entry.Event.Scope != "" || entry.Event.At.Before(record.IssuedAt) || entry.Event.At.Before(history.lastUsed) {
 				return ErrCorruptState
 			}
-			at := entry.Event.At
-			history.revoked = &at
 		default:
 			return ErrCorruptState
 		}
-		history.version++
+		history.version, history.kind, history.at = entry.CredentialVersion, entry.Event.Kind, entry.Event.At
 		previous, committed = entry.Digest, entry.CommittedAt
 	}
-	for id, record := range records {
-		history := seen[id]
-		if history == nil || history.version != record.Version || history.uses != record.UseCount ||
-			!history.lastUsed.Equal(record.LastUsedAt) || !equalOptionalTime(history.revoked, record.RevokedAt) {
+	if len(state.audit) > 0 && (previous != state.chain.headDigest || !committed.Equal(state.chain.headCommittedAt)) {
+		return ErrCorruptState
+	}
+	for id, history := range seen {
+		record := records[id]
+		if history.version != record.Version {
 			return ErrCorruptState
+		}
+		switch history.kind {
+		case auth.PATAuditUsed:
+			if record.RevokedAt != nil || !history.at.Equal(record.LastUsedAt) {
+				return ErrCorruptState
+			}
+		case auth.PATAuditRevoked:
+			if record.RevokedAt == nil || !history.at.Equal(*record.RevokedAt) {
+				return ErrCorruptState
+			}
 		}
 	}
 	return nil
