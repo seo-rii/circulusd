@@ -30,12 +30,13 @@ type fileSource struct {
 	directory                                        string
 	mu                                               sync.Mutex
 	failWrite, failBarrier, skipCallback, wrongToken bool
-	transactions                                     atomic.Int32
+	transactions, receiptWrites                      atomic.Int32
 }
 
 type diskFrame struct {
 	Revision uint64
 	State    []byte
+	Receipts map[string]celld.StoredReceipt
 }
 
 func (source *fileSource) path(object string) string {
@@ -71,16 +72,23 @@ func (source *fileSource) Transaction(ctx context.Context, object string, callba
 	if source.skipCallback {
 		return celld.CommitToken{ObjectID: object, Revision: 1}, nil
 	}
-	tx := &fileTransaction{state: bytes.Clone(frame.State), failWrite: source.failWrite}
+	tx := &fileTransaction{state: bytes.Clone(frame.State), failWrite: source.failWrite, receipts: frame.Receipts, staged: map[string]celld.StoredReceipt{}}
 	if err := callback(tx); err != nil {
 		return celld.CommitToken{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return celld.CommitToken{}, err
 	}
-	if tx.changed || frame.Revision == 0 {
+	if tx.changed || len(tx.staged) != 0 || frame.Revision == 0 {
 		frame.Revision++
 		frame.State = tx.state
+		if len(tx.staged) != 0 && frame.Receipts == nil {
+			frame.Receipts = map[string]celld.StoredReceipt{}
+		}
+		for id, receipt := range tx.staged {
+			frame.Receipts[id] = receipt
+			source.receiptWrites.Add(1)
+		}
 		if err := source.persist(object, frame); err != nil {
 			return celld.CommitToken{}, err
 		}
@@ -143,11 +151,17 @@ func (source *fileSource) DurabilityBarrier(ctx context.Context, token celld.Com
 type fileTransaction struct {
 	state              []byte
 	changed, failWrite bool
+	receipts, staged   map[string]celld.StoredReceipt
 }
 
 func (tx *fileTransaction) ReadState() ([]byte, error) { return bytes.Clone(tx.state), nil }
-func (*fileTransaction) LookupReceipt(string) (celld.StoredReceipt, bool, error) {
-	return celld.StoredReceipt{}, false, nil
+func (tx *fileTransaction) LookupReceipt(id string) (celld.StoredReceipt, bool, error) {
+	receipt, ok := tx.staged[id]
+	if !ok {
+		receipt, ok = tx.receipts[id]
+	}
+	receipt.Response = bytes.Clone(receipt.Response)
+	return receipt, ok, nil
 }
 func (tx *fileTransaction) WriteState(state []byte) error {
 	if tx.failWrite {
@@ -157,8 +171,19 @@ func (tx *fileTransaction) WriteState(state []byte) error {
 	tx.changed = true
 	return nil
 }
-func (*fileTransaction) WriteReceipt(string, celld.StoredReceipt) error {
-	return errors.New("unexpected receipt")
+func (tx *fileTransaction) WriteReceipt(id string, receipt celld.StoredReceipt) error {
+	if tx.failWrite {
+		return errors.New("private-native-credential-diagnostic")
+	}
+	if existing, ok := tx.receipts[id]; ok {
+		if existing.CommandDigest != receipt.CommandDigest || !bytes.Equal(existing.Response, receipt.Response) {
+			return celld.ErrIdempotencyConflict
+		}
+		return nil
+	}
+	receipt.Response = bytes.Clone(receipt.Response)
+	tx.staged[id] = receipt
+	return nil
 }
 
 type fixture struct {
@@ -183,7 +208,7 @@ func newFixture(t *testing.T, bound int) *fixture {
 	source := &fileSource{ProductionProofs: p, directory: t.TempDir()}
 	f := &fixture{source: source, tenant: typedID(t, identity.Tenant), user: typedID(t, identity.Subject)}
 	f.now.Store(time.Unix(2_000_000_000, 123).UnixNano())
-	store, err := New(Config{Source: proof.Verify[Source](t, p, source, []dependency.AtomicGroup{AtomicCredentialAudit}), TenantID: f.tenant, Now: f.clock, MaximumAuditEntries: bound})
+	store, err := New(Config{Source: proof.Verify[Source](t, p, source, []dependency.AtomicGroup{AtomicCredentialAudit}), TenantID: f.tenant, Now: f.clock, AuditSegmentEntries: bound})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +258,7 @@ func TestNativeCredentialQualificationIsIndependentAndRequired(t *testing.T) {
 		case "records":
 			config.MaximumRecords = -1
 		case "audit":
-			config.MaximumAuditEntries = maximumAuditEntries + 1
+			config.AuditSegmentEntries = maximumAuditSegmentEntries + 1
 		case "bytes":
 			config.MaximumStateBytes = maximumStateBytes + 1
 		}
@@ -269,16 +294,15 @@ func TestPATServiceDurableCurrentRecordAtomicAuditAndReopen(t *testing.T) {
 	}
 	f.now.Add(int64(time.Second))
 	service := newService(t, reopened, f.clock)
-	if _, err := service.Revoke(context.Background(), record.ID, 2); err != nil {
+	if _, err := service.Revoke(context.Background(), record.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.Authenticate(context.Background(), token, "turns:create"); !errors.Is(err, auth.ErrCredentialRevoked) {
 		t.Fatal(err)
 	}
 	page, err := reopened.ReadAudit(context.Background(), 0, 2)
-	frame, snapshotErr := source.read(reopened.objectID)
-	if snapshotErr != nil || page.TenantID != f.tenant || page.ObjectID != reopened.objectID || page.StateDigest != sha256.Sum256(frame.State) {
-		t.Fatal("audit snapshot was relabeled or does not bind the exact source bytes", snapshotErr)
+	if page.TenantID != f.tenant || page.ObjectID != reopened.objectID || page.Retained != (AuditAnchor{Digest: zeroDigest}) {
+		t.Fatal("audit page was relabeled")
 	}
 	if err != nil || len(page.Entries) != 2 || page.HeadSequence != 3 || page.Entries[0].PreviousDigest != zeroDigest ||
 		page.Entries[1].PreviousDigest != page.Entries[0].Digest || page.Entries[1].Event.Scope != "turns:create" {
@@ -311,7 +335,7 @@ func TestPATAuthenticationCannotOutrunRevocationOrExpiry(t *testing.T) {
 			case "expiry":
 				f.now.Add(int64(time.Hour))
 			case "revoked":
-				if _, err := f.service.Revoke(context.Background(), record.ID, record.Version); err != nil {
+				if _, err := f.service.Revoke(context.Background(), record.ID); err != nil {
 					t.Fatal(err)
 				}
 				want = auth.ErrPATVersionConflict
@@ -352,16 +376,18 @@ func TestPATAuthenticationCannotOutrunRevocationOrExpiry(t *testing.T) {
 }
 
 func TestAtomicOutboxFailureAndUnconfirmedDurabilityReturnNoPrincipal(t *testing.T) {
-	for _, mode := range []string{"write", "capacity", "barrier", "no-callback", "wrong-token"} {
+	for _, mode := range []string{"write", "seal", "barrier", "no-callback", "wrong-token"} {
 		t.Run(mode, func(t *testing.T) {
+			// "seal": the use fills a two-row segment, so the failing write is
+			// the segment receipt staged before the state.
 			bound := 0
-			if mode == "capacity" {
-				bound = 1
+			if mode == "seal" {
+				bound = 2
 			}
 			f := newFixture(t, bound)
 			token, record := issue(t, f)
 			switch mode {
-			case "write":
+			case "write", "seal":
 				f.source.failWrite = true
 			case "barrier":
 				f.source.failBarrier = true
@@ -398,6 +424,7 @@ func TestAtomicOutboxFailureAndUnconfirmedDurabilityReturnNoPrincipal(t *testing
 func TestConcurrentAuthenticationHasContiguousVersionedAudit(t *testing.T) {
 	f := newFixture(t, 0)
 	token, record := issue(t, f)
+	f.now.Add(int64(time.Second))
 	var wg sync.WaitGroup
 	errorsCh := make(chan error, 12)
 	for range 12 {
@@ -415,12 +442,19 @@ func TestConcurrentAuthenticationHasContiguousVersionedAudit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Twelve concurrent uses in one audit interval record exactly one use.
 	current, err := f.store.LoadPATByID(context.Background(), record.ID)
-	if err != nil || current.UseCount != 12 || current.Version != 13 {
-		t.Fatal("CAS authentication lost writes", err)
+	if err != nil || current.UseCount != 1 || current.Version != 2 {
+		t.Fatal("CAS authentication lost or duplicated writes", err)
+	}
+	for range 3 {
+		f.now.Add(int64(auth.DefaultPATUseAuditInterval))
+		if _, err := f.service.Authenticate(context.Background(), token, "turns:create"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	page, err := f.store.ReadAudit(context.Background(), 0, 1024)
-	if err != nil || len(page.Entries) != 13 {
+	if err != nil || len(page.Entries) != 5 {
 		t.Fatal(err)
 	}
 	for i, entry := range page.Entries {
@@ -450,15 +484,15 @@ func TestTamperedDurableCredentialsAndAuditFailClosedWithoutDiagnostics(t *testi
 			case "event":
 				state["audit"].(canonical.Array)[0].(canonical.Map)["event"].(canonical.Map)["userId"] = "different"
 			case "head":
-				state["headDigest"] = record.Digest
+				state["chain"].(canonical.Map)["headDigest"] = record.Digest
 			case "scope":
 				state["records"].(canonical.Array)[0].(canonical.Map)["tenantId"] = "different"
 			case "duplicate":
 				state["records"] = append(state["records"].(canonical.Array), state["records"].(canonical.Array)[0])
 			case "schema":
-				state["version"] = int64(2)
+				state["version"] = int64(1)
 			case "malformed":
-				state["headDigest"] = canonical.Map{"bad": canonical.Array{true}}
+				state["chain"] = canonical.Map{"bad": canonical.Array{true}}
 			}
 			frame.State, err = canonical.Encode(state, canonical.DefaultOptions())
 			if err != nil {
@@ -467,7 +501,11 @@ func TestTamperedDurableCredentialsAndAuditFailClosedWithoutDiagnostics(t *testi
 			if err := f.source.persist(f.store.objectID, frame); err != nil {
 				t.Fatal(err)
 			}
-			if result, err := f.store.LoadPATByID(context.Background(), record.ID); !errors.Is(err, ErrCorruptState) || result.ID != "" {
+			want := ErrCorruptState
+			if mode == "schema" {
+				want = ErrUnsupportedSchema
+			}
+			if result, err := f.store.LoadPATByID(context.Background(), record.ID); !errors.Is(err, want) || result.ID != "" {
 				t.Fatal("corruption accepted", err)
 			}
 		})
@@ -491,8 +529,9 @@ func TestCredentialSnapshotBoundsRejectBeforeNativeIO(t *testing.T) {
 		t.Fatal("unbounded caller snapshot reached native storage")
 	}
 	snapshot, err := f.store.ReadAuditSnapshot(context.Background())
-	frame, frameErr := f.source.read(f.store.objectID)
-	if err != nil || frameErr != nil || snapshot.TenantID != f.tenant || snapshot.ObjectID != f.store.objectID || snapshot.StateDigest != sha256.Sum256(frame.State) || snapshot.HeadSequence != 1 {
-		t.Fatal("checkpoint snapshot lost original identity or state bytes", err, frameErr)
+	page, pageErr := f.store.ReadAudit(context.Background(), 0, 1)
+	if err != nil || pageErr != nil || snapshot.TenantID != f.tenant || snapshot.ObjectID != f.store.objectID || snapshot.HeadSequence != 1 ||
+		snapshot.HeadDigest != page.Entries[0].Digest || snapshot.Retained != (AuditAnchor{Digest: zeroDigest}) {
+		t.Fatal("checkpoint snapshot lost original identity or head", err, pageErr)
 	}
 }

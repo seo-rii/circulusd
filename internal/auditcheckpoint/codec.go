@@ -14,12 +14,14 @@ import (
 	"github.com/hancomac/circulusd/internal/identity"
 )
 
+// Version 2 claims attest a chain prefix (headSequence, headDigest) and no
+// longer bind the whole object's state digest, which every append changed.
 const (
 	MaximumCheckpointBytes  = 8192
-	maximumAuditStateBytes  = 16 << 20
-	maximumAuditSequence    = 65_536
-	checkpointProtocol      = "circulus.audit-checkpoint.v1"
+	maximumAuditSequence    = 9_007_199_254_740_991
+	checkpointProtocol      = "circulus.audit-checkpoint.v2"
 	checkpointSigningDomain = "circulusd.auth.audit-checkpoint"
+	checkpointSchema        = int64(2)
 	zeroHeadDigest          = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 )
 
@@ -46,7 +48,7 @@ func signingPayload(claims Claims) ([]byte, [32]byte, error) {
 	if err != nil {
 		return nil, [32]byte{}, ErrInvalidCheckpoint
 	}
-	frame, err := canonical.Encode(canonical.Array{"circulusd.hash", int64(1), checkpointSigningDomain, int64(1), value}, checkpointOptions())
+	frame, err := canonical.Encode(canonical.Array{"circulusd.hash", int64(1), checkpointSigningDomain, checkpointSchema, value}, checkpointOptions())
 	if err != nil {
 		return nil, [32]byte{}, ErrInvalidCheckpoint
 	}
@@ -69,7 +71,7 @@ func Encode(checkpoint Checkpoint) ([]byte, error) {
 	if err != nil || digest != checkpoint.SigningDigest || len(checkpoint.Signature) != ed25519.SignatureSize {
 		return nil, ErrInvalidCheckpoint
 	}
-	encoded, err := canonical.Encode(canonical.Map{"protocol": checkpointProtocol, "version": int64(1),
+	encoded, err := canonical.Encode(canonical.Map{"protocol": checkpointProtocol, "version": checkpointSchema,
 		"claims": canonical.Bytes(claims), "signingDigest": canonical.Bytes(digest[:]),
 		"signature": canonical.Bytes(checkpoint.Signature)}, checkpointOptions())
 	if err != nil {
@@ -87,7 +89,7 @@ func Decode(encoded []byte, publicKey ed25519.PublicKey) (Checkpoint, error) {
 		return Checkpoint{}, ErrInvalidCheckpoint
 	}
 	m, ok := value.(canonical.Map)
-	if !ok || len(m) != 5 || m["protocol"] != checkpointProtocol || m["version"] != int64(1) {
+	if !ok || len(m) != 5 || m["protocol"] != checkpointProtocol || m["version"] != checkpointSchema {
 		return Checkpoint{}, ErrInvalidCheckpoint
 	}
 	body, bodyOK := m["claims"].(canonical.Bytes)
@@ -112,7 +114,7 @@ func claimsValue(c Claims) canonical.Map {
 	return canonical.Map{"auditGroup": c.AuditGroup, "tenantId": c.TenantID, "objectId": c.ObjectID, "sourceInstanceId": c.SourceInstanceID,
 		"transactionDomainId": c.TransactionDomainID, "sourceBuildDigest": c.SourceBuildDigest,
 		"sourceApplicationDigest": c.SourceApplicationDigest, "headSequence": c.HeadSequence,
-		"headDigest": c.HeadDigest, "stateDigest": canonical.Bytes(c.StateDigest[:]), "signerKeyId": c.SignerKeyID,
+		"headDigest": c.HeadDigest, "signerKeyId": c.SignerKeyID,
 		"signerInstanceId": c.SignerInstanceID, "signerTransactionDomainId": c.SignerTransactionDomainID,
 		"signerBuildDigest": c.SignerBuildDigest, "signerApplicationDigest": c.SignerApplicationDigest}
 }
@@ -123,7 +125,7 @@ func decodeClaims(encoded []byte) (Claims, error) {
 		return Claims{}, ErrInvalidCheckpoint
 	}
 	m, ok := value.(canonical.Map)
-	if !ok || len(m) != 15 {
+	if !ok || len(m) != 14 {
 		return Claims{}, ErrInvalidCheckpoint
 	}
 	var c Claims
@@ -140,12 +142,10 @@ func decodeClaims(encoded []byte) (Claims, error) {
 		*target = text
 	}
 	sequence, ok := m["headSequence"].(int64)
-	digest, digestOK := m["stateDigest"].(canonical.Bytes)
-	if !ok || sequence < 0 || !digestOK || len(digest) != 32 {
+	if !ok || sequence < 0 {
 		return Claims{}, ErrInvalidCheckpoint
 	}
 	c.HeadSequence = uint64(sequence)
-	copy(c.StateDigest[:], digest)
 	if !validClaims(c) {
 		return Claims{}, ErrInvalidCheckpoint
 	}
@@ -159,7 +159,7 @@ func validClaims(c Claims) bool {
 	}
 	if _, err := identity.Parse(identity.Tenant, c.TenantID); err != nil || c.ObjectID != auditObjectID(group, c.TenantID) ||
 		c.HeadSequence > maximumAuditSequence || !validDigest(c.HeadDigest) ||
-		(c.HeadSequence == 0) != (c.HeadDigest == zeroHeadDigest) || c.StateDigest == ([32]byte{}) {
+		(c.HeadSequence == 0) != (c.HeadDigest == zeroHeadDigest) {
 		return false
 	}
 	for _, value := range []string{c.SourceInstanceID, c.TransactionDomainID, c.SignerKeyID, c.SignerInstanceID, c.SignerTransactionDomainID} {
@@ -187,30 +187,4 @@ func validDigest(text string) bool {
 
 func checkpointOptions() canonical.Options {
 	return canonical.Options{MaxBytes: MaximumCheckpointBytes, MaxDepth: 4, MaxItems: 128}
-}
-
-func matchesHead(state []byte, c Claims) bool {
-	if len(state) == 0 {
-		return c.HeadSequence == 0 && c.HeadDigest == zeroHeadDigest
-	}
-	value, err := canonical.Decode(state, canonical.Options{MaxBytes: maximumAuditStateBytes, MaxDepth: 12, MaxItems: 1_000_000})
-	if err != nil {
-		return false
-	}
-	m, ok := value.(canonical.Map)
-	if !ok || m["version"] != int64(1) || m["tenantId"] != c.TenantID ||
-		m["headSequence"] != int64(c.HeadSequence) || m["headDigest"] != c.HeadDigest {
-		return false
-	}
-	audit, ok := m["audit"].(canonical.Array)
-	if !ok || uint64(len(audit)) != c.HeadSequence {
-		return false
-	}
-	if dependency.AtomicGroup(c.AuditGroup) == authstate.AtomicCredentialAudit {
-		_, recordsOK := m["records"].(canonical.Array)
-		return len(m) == 6 && recordsOK
-	}
-	_, accountsOK := m["accounts"].(canonical.Array)
-	_, policyOK := m["policy"].(canonical.Map)
-	return len(m) == 7 && accountsOK && policyOK
 }
