@@ -121,3 +121,84 @@ func TestSessionBrokerSignedTransportAndInvalidUnion(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionBrokerDescriptorNamesExactlyTheBodyUnion(t *testing.T) {
+	start := strings.Index(brokerIngressDescriptor, "|operations=") + len("|operations=")
+	end := strings.Index(brokerIngressDescriptor, "|fields=")
+	operations := strings.Split(brokerIngressDescriptor[start:end], ",")
+	if len(operations) != len(brokerBodyFields) {
+		t.Fatalf("descriptor names %d operations, body table has %d", len(operations), len(brokerBodyFields))
+	}
+	for _, operation := range operations {
+		if _, ok := brokerBodyFields[operation]; !ok {
+			t.Fatalf("descriptor operation %s has no body fields", operation)
+		}
+	}
+	// Byte-identical to workers/state-app/src/host/ingress.ts BROKER_BODY_FIELDS.
+	for operation, fields := range map[string][]string{
+		"renew-lease":    {"turnId", "fence", "operationKey", "nowUnixMs"},
+		"request-abort":  {"turnId", "operationKey", "abortReason"},
+		"finalize-abort": {"turnId", "operationKey"},
+	} {
+		if strings.Join(brokerBodyFields[operation], ",") != strings.Join(fields, ",") {
+			t.Fatalf("%s fields = %v", operation, brokerBodyFields[operation])
+		}
+	}
+}
+
+func TestSessionBrokerTurnControlRoundTripsOverTheSignedTransport(t *testing.T) {
+	root := bytes.Repeat([]byte{4}, 32)
+	turn := validID("turn", 1)
+	fence := canonical.Map{"turnLeaseGeneration": int64(3), "placementGeneration": int64(4), "sandboxGeneration": int64(5), "authorizationGeneration": int64(1)}
+	requests := map[string]canonical.Map{
+		"renew-lease":    {"turnId": turn, "fence": fence, "operationKey": "renew-1", "nowUnixMs": int64(1_900_000_000_000)},
+		"request-abort":  {"turnId": turn, "operationKey": "abort-1", "abortReason": "user-cancel"},
+		"finalize-abort": {"turnId": turn, "operationKey": "finalize-1"},
+	}
+	var seen atomic.Int32
+	endpoint := startLoopbackHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := mustReadRequest(t, r)
+		value, err := canonical.Decode(body, canonical.DefaultOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := value.(canonical.Map)
+		operation, _ := request["operation"].(string)
+		sent, ok := requests[operation]
+		if !ok || request["schemaDigest"] != brokerIngressSchemaDigest || r.Header.Get(keyIDHeader) != "broker" || r.URL.Path != brokerIngressPath {
+			t.Errorf("unexpected operation %q", operation)
+		}
+		encodedSent, _ := canonical.Encode(sent, canonical.DefaultOptions())
+		encodedBody, _ := canonical.Encode(request["body"], canonical.DefaultOptions())
+		if !bytes.Equal(encodedSent, encodedBody) {
+			t.Errorf("%s body changed in transit", operation)
+		}
+		seen.Add(1)
+		id := request["requestId"].(string)
+		response, err := canonical.Encode(canonical.Map{"protocol": hostProtocol, "major": int64(1), "minor": int64(0), "schemaDigest": dispatchStartHostSchemaDigest, "requestId": id,
+			"payload": canonical.Map{"ok": true, "result": canonical.Map{"operation": operation}}}, canonical.DefaultOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeWireResponse(w, wireResponse{status: 200, contentType: brokerIngressContentType, keyID: "broker", signature: responseMACFor(root, "broker", id, body, 200, brokerIngressContentType, brokerResponseMACDomain, response), body: response})
+	}))
+	client, err := New(Config{Endpoint: endpoint, KeyID: "read", RootKey: bytes.Repeat([]byte{1}, 32), BrokerKeyID: "broker", BrokerRootKey: root, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	scope := BrokerScope{TenantID: validID("tenant", 1), WorkspaceID: validID("ws", 1), SessionID: validID("sess", 1), ActorSubjectID: validID("subject", 1), ExpectedAuthorizationGeneration: 1}
+	for operation, body := range requests {
+		value, err := client.ExecuteSessionBroker(context.Background(), BrokerRequest{Scope: scope, Operation: operation, Body: body})
+		if err != nil || value.(canonical.Map)["operation"] != operation {
+			t.Fatalf("%s: result=%v err=%v", operation, value, err)
+		}
+		// A snapshot-bound body is not a turn-control body.
+		if _, err := client.ExecuteSessionBroker(context.Background(), BrokerRequest{Scope: scope, Operation: operation, Body: canonical.Map{"snapshot": canonical.Map{}, "operationKey": "x"}}); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("%s accepted a foreign body: %v", operation, err)
+		}
+	}
+	if seen.Load() != int32(len(requests)) {
+		t.Fatalf("transport saw %d requests", seen.Load())
+	}
+}
