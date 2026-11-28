@@ -6,7 +6,17 @@ import { constants, closeSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdi
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { isCanonicalPrimeOrderEd25519PublicKey } from "../workers/state-app/src/control/ed25519-key.ts";
+
+// The Audit cell's own key rule. It is compiled with esbuild, like the bundle
+// below, because importing the TypeScript source directly needs Node's type
+// stripping, which is experimental on the pinned Node and warns on stderr.
+const { isCanonicalPrimeOrderEd25519PublicKey } = await (async () => {
+  const compiled = await build({
+    entryPoints: [fileURLToPath(new URL("../workers/state-app/src/control/ed25519-key.ts", import.meta.url))],
+    bundle: true, format: "esm", platform: "neutral", target: "es2022", write: false, logLevel: "silent" });
+  if (compiled.outputFiles.length !== 1) throw new Error("ed25519-key.ts did not compile to one module");
+  return import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].contents).toString("base64")}`);
+})();
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const celldCommit = "89e4ffc53a14ecb496d2ca5014ff9d19b0061ad9";
