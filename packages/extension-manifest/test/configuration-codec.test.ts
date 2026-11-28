@@ -30,6 +30,19 @@ describe("extension JSON configuration codec", () => {
     expect(new Set(digests).size).toBe(3);
   });
 
+  it("normalizes text with the NFC pinned to Unicode 15.0.0", async () => {
+    // U+105D2 U+0307 is NFC under Unicode 15.0.0, as in Go, but a Unicode
+    // 16.0.0 or later runtime normalizer composes it to U+105C9.
+    const decomposed = "\u{105D2}\u0307";
+    const precomposed = "\u{105C9}";
+    expect(normalizeExtensionJson({ [decomposed]: decomposed })).toEqual({ [decomposed]: decomposed });
+    expect(normalizeExtensionJson({ [precomposed]: precomposed })).toEqual({ [precomposed]: precomposed });
+    expect(normalizeExtensionJson({ [decomposed]: 1, [precomposed]: 2 })).toEqual({ [decomposed]: 1, [precomposed]: 2 });
+    expect(await digestExtensionJson(fixture.domain, { value: decomposed }))
+      .not.toBe(await digestExtensionJson(fixture.domain, { value: precomposed }));
+    expect(normalizeExtensionJson({ "e\u0301": "e\u0301" })).toEqual({ "\u00e9": "\u00e9" });
+  });
+
   it("bounds nested JSON and rejects normalized key collisions and accessors", () => {
     const collision = { "é": 1, "é": 2 };
     expect(() => normalizeExtensionJson(collision)).toThrow(/duplicate normalized/i);

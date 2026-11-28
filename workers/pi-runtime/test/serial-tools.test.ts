@@ -181,4 +181,62 @@ describe("multi-tool serial checkpoint queue", () => {
     expect(leftResult.checkpoint.sessionId).toBe("session_left");
     expect(rightResult.checkpoint.sessionId).toBe("session_right");
   });
+
+  it("stops the tool batch at the first non-success settlement", async () => {
+    let beforeToolCalls = 0;
+    const core = scriptedCore((context, call) => {
+      if (call === 1) {
+        return {
+          kind: "tool_requests",
+          state: { phase: "tools" },
+          requests: ["alpha", "beta", "gamma"].map((operation) => ({
+            service: "external-tool" as const,
+            operation,
+            replayPolicy: "never" as const,
+            payload: {},
+          })),
+        };
+      }
+      expect(call).toBe(3);
+      if (context.input.kind !== "tool_settlements") throw new Error("expected tool settlements");
+      expect(context.input.results.map((entry) => entry.request.operation)).toEqual(["alpha"]);
+      expect(context.input.results[0]?.settlement).toEqual({
+        kind: "error",
+        code: "effect.failed",
+        message: "failed",
+        retryable: false,
+      });
+      return {
+        kind: "turn_error",
+        state: { phase: "failed" },
+        error: { code: "TOOL_FAILED", message: "tool failed", retryable: false },
+      };
+    });
+    const engine = new LowLevelPiAgentEngine(identity("session_tool_failure"), core.factory);
+    engine.registerExtension({
+      manifest: { id: "count-before-tool", priority: 0, tools: [], patchableFields: {} },
+      create: () => ({
+        async beforeToolCall() {
+          beforeToolCalls += 1;
+          return undefined;
+        },
+      }),
+    });
+
+    const alpha = await engine.step({ authority: authority(), checkpoint: await genesis(engine) });
+    if (alpha.kind !== "effect_request") throw new Error("expected alpha request");
+    expect(alpha.request.operation).toBe("alpha");
+    const failed = await engine.step({
+      authority: authority(),
+      checkpoint: alpha.checkpoint,
+      settlement: {
+        requestDigest: alpha.request.requestDigest,
+        outcome: { kind: "error", code: "effect.failed", message: "failed", retryable: false },
+      },
+    });
+
+    expect(failed).toMatchObject({ kind: "turn_error", error: { code: "TOOL_FAILED" } });
+    expect(core.contexts).toHaveLength(2);
+    expect(beforeToolCalls).toBe(1);
+  });
 });

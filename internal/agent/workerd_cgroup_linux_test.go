@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -23,7 +24,7 @@ func TestNewWorkerdCgroupControllerRejectsConfigurationOutsideClosedBounds(t *te
 		RootPath:       "/sys/fs/cgroup/circulusd-workerd",
 		MaximumShards:  1,
 		DrainTimeout:   time.Nanosecond,
-		MemoryMaxBytes: 1,
+		MemoryMaxBytes: uint64(os.Getpagesize()),
 		SwapMaxBytes:   0,
 		CPUMax:         CPUMax{QuotaMicros: 1_000, PeriodMicros: 1_000},
 		PIDsMax:        1,
@@ -41,6 +42,8 @@ func TestNewWorkerdCgroupControllerRejectsConfigurationOutsideClosedBounds(t *te
 		{name: "excessive drain", mutate: func(config *workerdCgroupConfig) { config.DrainTimeout = 30*time.Second + time.Nanosecond }},
 		{name: "zero memory", mutate: func(config *workerdCgroupConfig) { config.MemoryMaxBytes = 0 }},
 		{name: "excessive memory", mutate: func(config *workerdCgroupConfig) { config.MemoryMaxBytes = (1 << 50) + 1 }},
+		{name: "memory below one page", mutate: func(config *workerdCgroupConfig) { config.MemoryMaxBytes = 1 }},
+		{name: "memory not page aligned", mutate: func(config *workerdCgroupConfig) { config.MemoryMaxBytes = uint64(os.Getpagesize()) + 1 }},
 		{name: "nonzero swap", mutate: func(config *workerdCgroupConfig) { config.SwapMaxBytes = 1 }},
 		{name: "zero cpu quota", mutate: func(config *workerdCgroupConfig) { config.CPUMax.QuotaMicros = 0 }},
 		{name: "cpu quota below minimum", mutate: func(config *workerdCgroupConfig) { config.CPUMax.QuotaMicros = 999 }},
@@ -67,7 +70,7 @@ func TestNewWorkerdCgroupControllerAcceptsClosedConfigurationBounds(t *testing.T
 	minimum := validWorkerdCgroupConfig()
 	minimum.MaximumShards = 1
 	minimum.DrainTimeout = time.Nanosecond
-	minimum.MemoryMaxBytes = 1
+	minimum.MemoryMaxBytes = uint64(os.Getpagesize())
 	minimum.CPUMax = CPUMax{QuotaMicros: 1_000, PeriodMicros: 1_000}
 	minimum.PIDsMax = 1
 	maximum := validWorkerdCgroupConfig()
@@ -132,6 +135,12 @@ func TestNewWorkerdCgroupControllerValidatesDelegatedRootFailClosed(t *testing.T
 			backend.inspection.SubtreeControl = "memory\n"
 		}, wantErr: errWorkerdCgroupContract},
 		{name: "existing child cgroup", mutate: func(backend *fakeWorkerdCgroupBackend) { backend.inspection.ChildDirectories = 1 }, wantErr: errWorkerdCgroupContract},
+		{name: "missing cgroup.kill", mutate: func(backend *fakeWorkerdCgroupBackend) { backend.inspection.KillInterface = false }, wantErr: errWorkerdCgroupUnavailable},
+		{name: "missing memory.swap.max", mutate: func(backend *fakeWorkerdCgroupBackend) { backend.inspection.SwapMaxInterface = false }, wantErr: errWorkerdCgroupUnavailable},
+		{name: "existing child dominates missing interface", mutate: func(backend *fakeWorkerdCgroupBackend) {
+			backend.inspection.ChildDirectories = 1
+			backend.inspection.KillInterface = false
+		}, wantErr: errWorkerdCgroupContract},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -177,6 +186,48 @@ func TestWorkerdCgroupProvisionedOpenFailuresNeverBecomeUnavailable(t *testing.T
 				t.Fatalf("close() error = %v, want cached poison", closeErr)
 			}
 		})
+	}
+}
+
+func TestLinuxWorkerdCgroupInspectRootReportsKernelInterfaces(t *testing.T) {
+	membership, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		t.Skipf("read /proc/self/cgroup: %v", err)
+	}
+	line := strings.TrimSuffix(string(membership), "\n")
+	if !strings.HasPrefix(line, "0::/") || strings.Contains(line, "\n") {
+		t.Skip("test process is not in a single cgroup v2 hierarchy")
+	}
+	rootPath := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(line, "0::"))
+	var filesystem unix.Statfs_t
+	if rootPath == "/sys/fs/cgroup" || unix.Statfs(rootPath, &filesystem) != nil || filesystem.Type != unix.CGROUP2_SUPER_MAGIC {
+		t.Skipf("own cgroup %q is not a non-root cgroup v2 directory", rootPath)
+	}
+	if _, err := os.Stat(filepath.Join(rootPath, "cgroup.type")); err != nil {
+		t.Skipf("own cgroup %q has no cgroup.type: %v", rootPath, err)
+	}
+	backend := linuxWorkerdCgroupBackend{}
+	inspection, err := backend.inspectRoot(rootPath)
+	if err != nil {
+		t.Fatalf("inspectRoot(%q) error = %v", rootPath, err)
+	}
+	if err := backend.closeFD(inspection.DirectoryFD); err != nil {
+		t.Fatalf("close inspected root: %v", err)
+	}
+	for _, check := range []struct {
+		name    string
+		present bool
+	}{
+		{name: "cgroup.kill", present: inspection.KillInterface},
+		{name: "memory.swap.max", present: inspection.SwapMaxInterface},
+	} {
+		info, statErr := os.Lstat(filepath.Join(rootPath, check.name))
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("lstat %s: %v", check.name, statErr)
+		}
+		if want := statErr == nil && info.Mode().IsRegular(); check.present != want {
+			t.Fatalf("inspection reports %s present = %v, want %v", check.name, check.present, want)
+		}
 	}
 }
 
@@ -480,6 +531,34 @@ func TestParseWorkerdCgroupCPUStatRejectsMalformedCounters(t *testing.T) {
 		"oversized":            strings.Repeat("x", maximumWorkerdCgroupCounterBytes+1),
 	} {
 		t.Run(name, func(t *testing.T) {
+			if got, parseErr := parseWorkerdCgroupCPUStat(value); got != (workerdCgroupCPUStat{}) || !errors.Is(parseErr, errWorkerdCgroupContract) {
+				t.Fatalf("parseWorkerdCgroupCPUStat(%q) = %+v, %v, want zero, contract error", value, got, parseErr)
+			}
+		})
+	}
+}
+
+func TestParseWorkerdCgroupCPUStatAcceptsKernelDottedCounterNames(t *testing.T) {
+	// Linux 6.0+ with CONFIG_SCHED_CORE=y appends core_sched.force_idle_usec to cgroup v2 cpu.stat.
+	kernel := "usage_usec 9876543\nuser_usec 6543210\nsystem_usec 3333333\nnr_periods 1200\nnr_throttled 17\nthrottled_usec 45678\nnr_bursts 0\nburst_usec 0\ncore_sched.force_idle_usec 0\n"
+	parsed, err := parseWorkerdCgroupCPUStat(kernel)
+	if err != nil {
+		t.Fatalf("parseWorkerdCgroupCPUStat(kernel) error = %v", err)
+	}
+	if parsed != (workerdCgroupCPUStat{UsageMicros: 9876543, UserMicros: 6543210, SystemMicros: 3333333, Periods: 1200, ThrottledPeriods: 17, ThrottledMicros: 45678}) {
+		t.Fatalf("cpu stat = %+v", parsed)
+	}
+	for name, counter := range map[string]string{
+		"leading dot":      ".force_idle_usec 0",
+		"trailing dot":     "core_sched. 0",
+		"consecutive dots": "core_sched..force_idle_usec 0",
+		"only dot":         ". 0",
+		"uppercase":        "core_sched.Force_idle_usec 0",
+		"hyphen":           "core-sched.force_idle_usec 0",
+		"dotted duplicate": "core_sched.force_idle_usec 1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			value := kernel + counter + "\n"
 			if got, parseErr := parseWorkerdCgroupCPUStat(value); got != (workerdCgroupCPUStat{}) || !errors.Is(parseErr, errWorkerdCgroupContract) {
 				t.Fatalf("parseWorkerdCgroupCPUStat(%q) = %+v, %v, want zero, contract error", value, got, parseErr)
 			}
@@ -932,6 +1011,52 @@ func TestWorkerdCgroupPreparePoisonsControllerWhenCreatedChildCannotBeOpened(t *
 	if descriptors := backend.openFileDescriptors(); descriptors != 0 {
 		t.Fatalf("open descriptors after poisoned close = %d, want 0", descriptors)
 	}
+}
+
+func TestWorkerdCgroupPrepareRemovesLeafAfterTransientOpenFailure(t *testing.T) {
+	for name, errno := range map[string]unix.Errno{
+		"process descriptor limit": unix.EMFILE,
+		"system descriptor limit":  unix.ENFILE,
+		"kernel memory":            unix.ENOMEM,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, backend, controller := newWorkerdCgroupFixture(t)
+			backend.openErr = errno
+			lease, err := controller.prepare(context.Background(), workerdTestAgentInstanceID(0), "transient-open", 1)
+			if lease != nil || err == nil || errors.Is(err, errWorkerdCgroupPoisoned) {
+				t.Fatalf("prepare(transient open failure) = %#v, %v, want nil and an unpoisoned error", lease, err)
+			}
+			if children := backend.childCount(); children != 0 {
+				t.Fatalf("children after transient open failure = %d, want the new leaf removed", children)
+			}
+			backend.openErr = nil
+			retry, err := controller.prepare(context.Background(), workerdTestAgentInstanceID(0), "transient-open", 1)
+			if err != nil {
+				t.Fatalf("prepare(retry) error = %v", err)
+			}
+			if err := retry.destroy(context.Background()); err != nil {
+				t.Fatalf("destroy(retry) error = %v", err)
+			}
+			if err := controller.close(); err != nil {
+				t.Fatalf("close() error = %v", err)
+			}
+			if descriptors := backend.openFileDescriptors(); descriptors != 0 {
+				t.Fatalf("open descriptors after close = %d, want 0", descriptors)
+			}
+		})
+	}
+	t.Run("failed removal still poisons", func(t *testing.T) {
+		_, backend, controller := newWorkerdCgroupFixture(t)
+		backend.openErr = unix.EMFILE
+		backend.removeFailures = 1
+		lease, err := controller.prepare(context.Background(), workerdTestAgentInstanceID(0), "transient-open", 1)
+		if lease != nil || !errors.Is(err, errWorkerdCgroupPoisoned) {
+			t.Fatalf("prepare(transient open, failed removal) = %#v, %v, want nil and poisoned error", lease, err)
+		}
+		if err := controller.close(); !errors.Is(err, errWorkerdCgroupPoisoned) {
+			t.Fatalf("close(poisoned) error = %v, want poisoned error", err)
+		}
+	})
 }
 
 func TestWorkerdCgroupPoisonRevokesBorrowFromExistingLease(t *testing.T) {
@@ -1626,10 +1751,12 @@ func newFakeWorkerdCgroupBackend() *fakeWorkerdCgroupBackend {
 				{Device: 1, Inode: 3, UID: 0, GID: 0, Mode: unix.S_IFDIR | 0o755},
 				{Device: 2, Inode: 4, UID: uid, GID: gid, Mode: unix.S_IFDIR | 0o700},
 			},
-			CgroupType:     "domain\n",
-			Processes:      "",
-			Controllers:    "cpu memory pids\n",
-			SubtreeControl: "cpu memory pids\n",
+			CgroupType:       "domain\n",
+			Processes:        "",
+			Controllers:      "cpu memory pids\n",
+			SubtreeControl:   "cpu memory pids\n",
+			KillInterface:    true,
+			SwapMaxInterface: true,
 		},
 		nextFD:               11,
 		openFDs:              map[int]struct{}{},

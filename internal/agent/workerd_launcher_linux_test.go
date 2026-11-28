@@ -437,8 +437,11 @@ func TestWorkerdProcessLauncherHistoryCapacityRejectsBeforeAllocationOrStart(t *
 	t.Parallel()
 	starter := &recordingWorkerdStarter{}
 	readinessFailure := errors.New("injected readiness failure")
-	config, _ := newWorkerdLauncherFixture(t, starter, WorkerdReadinessProbeFunc(func(context.Context, WorkerdProcessInfo) error {
-		return readinessFailure
+	config, _ := newWorkerdLauncherFixture(t, starter, WorkerdReadinessProbeFunc(func(_ context.Context, info WorkerdProcessInfo) error {
+		if strings.HasPrefix(info.ShardID, "failed-") {
+			return readinessFailure
+		}
+		return nil
 	}))
 	config.HistoryCapacity = 4
 	launcher, err := newWorkerdProcessLauncherForTest(t, config, starter)
@@ -449,23 +452,45 @@ func TestWorkerdProcessLauncherHistoryCapacityRejectsBeforeAllocationOrStart(t *
 		_, ensureErr := launcher.Ensure(context.Background(), WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0),
 			ShardID: fmt.Sprintf("failed-history-%02d", index), ShardGeneration: 1,
 		})
-		if index < config.HistoryCapacity {
-			if !errors.Is(ensureErr, ErrWorkerdNotReady) {
-				t.Fatalf("Ensure(within capacity %d) error = %v", index, ensureErr)
-			}
-		} else if !errors.Is(ensureErr, ErrWorkerdHistoryCapacity) {
-			t.Fatalf("Ensure(over capacity %d) error = %v, want history capacity", index, ensureErr)
+		if !errors.Is(ensureErr, ErrWorkerdNotReady) {
+			t.Fatalf("Ensure(failed shard %d) error = %v, want readiness failure", index, ensureErr)
 		}
 	}
-	if starts := len(starter.commandSnapshot()); starts != config.HistoryCapacity {
-		t.Fatalf("process starts = %d, want cap %d", starts, config.HistoryCapacity)
+	handles := make([]*WorkerdShardHandle, 0, config.HistoryCapacity)
+	for index := range config.HistoryCapacity {
+		handle, ensureErr := launcher.Ensure(context.Background(), WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0),
+			ShardID: fmt.Sprintf("live-history-%d", index), ShardGeneration: 1,
+		})
+		if ensureErr != nil {
+			t.Fatalf("Ensure(live shard %d) error = %v", index, ensureErr)
+		}
+		handles = append(handles, handle)
+	}
+	overflow := WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0), ShardID: "live-history-overflow", ShardGeneration: 1}
+	if _, ensureErr := launcher.Ensure(context.Background(), overflow); !errors.Is(ensureErr, ErrWorkerdHistoryCapacity) {
+		t.Fatalf("Ensure(over live capacity) error = %v, want history capacity", ensureErr)
+	}
+	if starts := len(starter.commandSnapshot()); starts != 32+config.HistoryCapacity {
+		t.Fatalf("process starts = %d, want %d", starts, 32+config.HistoryCapacity)
 	}
 	launcher.mu.Lock()
 	latest, identities := len(launcher.latestGenerations), len(launcher.launchIdentities)
 	pending, instances := len(launcher.pending), len(launcher.instances)
 	launcher.mu.Unlock()
-	if latest > config.HistoryCapacity || identities > config.HistoryCapacity || pending != 0 || instances != 0 {
+	if latest != config.HistoryCapacity || identities != config.HistoryCapacity || pending != 0 || instances != config.HistoryCapacity {
 		t.Fatalf("bounded state latest=%d identities=%d pending=%d instances=%d cap=%d", latest, identities, pending, instances, config.HistoryCapacity)
+	}
+	if err := handles[0].Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(live shard 0) error = %v", err)
+	}
+	handle, err := launcher.Ensure(context.Background(), overflow)
+	if err != nil {
+		t.Fatalf("Ensure(after a live shard stopped) error = %v", err)
+	}
+	for _, handle := range append(handles[1:], handle) {
+		if err := handle.Stop(context.Background()); err != nil {
+			t.Fatalf("Stop(%s) error = %v", handle.ShardID(), err)
+		}
 	}
 }
 
@@ -482,7 +507,8 @@ func TestWorkerdProcessLauncherCanceledShardHistoryRemainsBounded(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	for index := range config.HistoryCapacity {
+	launches := 2 * config.HistoryCapacity
+	for index := range launches {
 		request := WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0), ShardID: fmt.Sprintf("canceled-history-%d", index), ShardGeneration: 1}
 		ctx, cancel := context.WithCancel(context.Background())
 		result := make(chan error, 1)
@@ -497,12 +523,168 @@ func TestWorkerdProcessLauncherCanceledShardHistoryRemainsBounded(t *testing.T) 
 		}
 		waitForNoPendingWorkerdLaunch(t, launcher, request)
 	}
-	_, err = launcher.Ensure(context.Background(), WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0), ShardID: "over-canceled-cap", ShardGeneration: 1})
-	if !errors.Is(err, ErrWorkerdHistoryCapacity) {
-		t.Fatalf("Ensure(over capacity) error = %v, want history capacity", err)
+	if starts := len(starter.commandSnapshot()); starts != launches {
+		t.Fatalf("process starts = %d, want %d", starts, launches)
 	}
-	if starts := len(starter.commandSnapshot()); starts != config.HistoryCapacity {
-		t.Fatalf("process starts = %d, want %d", starts, config.HistoryCapacity)
+	launcher.mu.Lock()
+	latest, retired, identities := len(launcher.latestGenerations), len(launcher.retiredGenerations), len(launcher.launchIdentities)
+	launcher.mu.Unlock()
+	if latest != 0 || retired != 0 || identities != 0 {
+		t.Fatalf("canceled history latest=%d retired=%d identities=%d, want none", latest, retired, identities)
+	}
+}
+
+func TestWorkerdProcessLauncherForgetsIdleShardHistoryBeyondCapacity(t *testing.T) {
+	t.Parallel()
+	starter := &recordingWorkerdStarter{}
+	config, _ := newWorkerdLauncherFixture(t, starter, WorkerdReadinessProbeFunc(func(_ context.Context, info WorkerdProcessInfo) error {
+		if strings.HasPrefix(info.ShardID, "failed-") {
+			return errors.New("injected readiness failure")
+		}
+		return nil
+	}))
+	config.HistoryCapacity = 4
+	launcher, err := newWorkerdProcessLauncherForTest(t, config, starter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cycles := 4 * config.HistoryCapacity
+	for index := range cycles {
+		published := WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0),
+			ShardID: fmt.Sprintf("cycled-%02d", index), ShardGeneration: ShardGeneration(2*index + 1),
+		}
+		handle, ensureErr := launcher.Ensure(context.Background(), published)
+		if ensureErr != nil {
+			t.Fatalf("Ensure(cycled shard %d) error = %v", index, ensureErr)
+		}
+		if stopErr := handle.Stop(context.Background()); stopErr != nil {
+			t.Fatalf("Stop(cycled shard %d) error = %v", index, stopErr)
+		}
+		failed := WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0),
+			ShardID: fmt.Sprintf("failed-%02d", index), ShardGeneration: ShardGeneration(2*index + 2),
+		}
+		if _, ensureErr := launcher.Ensure(context.Background(), failed); !errors.Is(ensureErr, ErrWorkerdNotReady) {
+			t.Fatalf("Ensure(failed shard %d) error = %v, want readiness failure", index, ensureErr)
+		}
+	}
+	if starts := len(starter.commandSnapshot()); starts != 2*cycles {
+		t.Fatalf("process starts = %d, want %d", starts, 2*cycles)
+	}
+	launcher.mu.Lock()
+	latest, retired, identities := len(launcher.latestGenerations), len(launcher.retiredGenerations), len(launcher.launchIdentities)
+	launcher.mu.Unlock()
+	if latest != 0 || identities != 0 || retired != config.HistoryCapacity {
+		t.Fatalf("idle history latest=%d identities=%d retired=%d, want 0/0/%d", latest, identities, retired, config.HistoryCapacity)
+	}
+}
+
+func TestWorkerdProcessLauncherForgottenShardNeverRestartsRetiredGeneration(t *testing.T) {
+	t.Parallel()
+	oldProcess := newFakeWorkerdProcess(1_301, true)
+	newProcess := newFakeWorkerdProcess(1_302, true)
+	starter := &recordingWorkerdStarter{processes: []*fakeWorkerdProcess{oldProcess, newProcess}}
+	_, launcher := newWorkerdLauncherFixture(t, starter, WorkerdReadinessProbeFunc(func(context.Context, WorkerdProcessInfo) error { return nil }))
+	request := WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0), ShardID: "forgotten-shard", ShardGeneration: 5, Arguments: []string{"serve"}}
+	oldHandle, err := launcher.Ensure(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Ensure(generation 5) error = %v", err)
+	}
+	if err := oldHandle.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(generation 5) error = %v", err)
+	}
+	shardKey := workerdShardKey{agentInstanceID: request.AgentInstanceID, shardID: request.ShardID}
+	launcher.mu.Lock()
+	_, live := launcher.latestGenerations[shardKey]
+	_, identity := launcher.launchIdentities[workerdLaunchKey{agentInstanceID: request.AgentInstanceID, shardID: request.ShardID, generation: 5}]
+	launcher.mu.Unlock()
+	if live || identity {
+		t.Fatalf("idle shard history kept latest=%v identity=%v after its process group was gone", live, identity)
+	}
+
+	differentArguments := request
+	differentArguments.Arguments = []string{"other"}
+	olderGeneration := request
+	olderGeneration.ShardGeneration = 4
+	for _, stale := range []WorkerdEnsureRequest{request, differentArguments, olderGeneration} {
+		handle, ensureErr := launcher.Ensure(context.Background(), stale)
+		if handle != nil || !errors.Is(ensureErr, ErrStaleWorkerdGeneration) {
+			t.Fatalf("Ensure(%s generation %d %v) = %#v, %v, want stale generation", stale.ShardID, stale.ShardGeneration, stale.Arguments, handle, ensureErr)
+		}
+	}
+	if starts := len(starter.commandSnapshot()); starts != 1 {
+		t.Fatalf("process starts after stale re-placements = %d, want 1", starts)
+	}
+
+	request.ShardGeneration = 6
+	newHandle, err := launcher.Ensure(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Ensure(generation 6) error = %v", err)
+	}
+	if newHandle.PID() != newProcess.pid || newHandle.ShardGeneration() != 6 {
+		t.Fatalf("replacement handle pid=%d generation=%d", newHandle.PID(), newHandle.ShardGeneration())
+	}
+	if err := oldHandle.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(forgotten generation) error = %v", err)
+	}
+	if err := oldHandle.KillProcessInstance(); !errors.Is(err, errWorkerdProcessIdentityUnavailable) {
+		t.Fatalf("KillProcessInstance(forgotten generation) error = %v, want identity unavailable", err)
+	}
+	if signals := newProcess.signalSnapshot(); len(signals) != 0 {
+		t.Fatalf("forgotten handle signaled replacement: %#v", signals)
+	}
+	if err := newHandle.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(generation 6) error = %v", err)
+	}
+}
+
+func TestWorkerdProcessLauncherEvictedRetirementRaisesGenerationFloor(t *testing.T) {
+	t.Parallel()
+	starter := &recordingWorkerdStarter{}
+	config, _ := newWorkerdLauncherFixture(t, starter, WorkerdReadinessProbeFunc(func(context.Context, WorkerdProcessInfo) error { return nil }))
+	config.HistoryCapacity = 2
+	launcher, err := newWorkerdProcessLauncherForTest(t, config, starter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentID := workerdTestAgentInstanceID(0)
+	for _, retired := range []WorkerdEnsureRequest{
+		{AgentInstanceID: agentID, ShardID: "retired-a", ShardGeneration: 3},
+		{AgentInstanceID: agentID, ShardID: "retired-b", ShardGeneration: 1},
+		{AgentInstanceID: agentID, ShardID: "retired-c", ShardGeneration: 2},
+	} {
+		handle, ensureErr := launcher.Ensure(context.Background(), retired)
+		if ensureErr != nil {
+			t.Fatalf("Ensure(%s) error = %v", retired.ShardID, ensureErr)
+		}
+		if stopErr := handle.Stop(context.Background()); stopErr != nil {
+			t.Fatalf("Stop(%s) error = %v", retired.ShardID, stopErr)
+		}
+	}
+	launcher.mu.Lock()
+	remembered, floor := len(launcher.retiredGenerations), launcher.retiredFloor
+	launcher.mu.Unlock()
+	if remembered != config.HistoryCapacity || floor != 1 {
+		t.Fatalf("remembered retirements = %d, floor = %d, want %d and the lowest evicted generation 1", remembered, floor, config.HistoryCapacity)
+	}
+	for _, stale := range []WorkerdEnsureRequest{
+		{AgentInstanceID: agentID, ShardID: "retired-a", ShardGeneration: 3},
+		{AgentInstanceID: agentID, ShardID: "retired-b", ShardGeneration: 1},
+		{AgentInstanceID: agentID, ShardID: "never-seen", ShardGeneration: 1},
+	} {
+		handle, ensureErr := launcher.Ensure(context.Background(), stale)
+		if handle != nil || !errors.Is(ensureErr, ErrStaleWorkerdGeneration) {
+			t.Fatalf("Ensure(%s generation %d) = %#v, %v, want stale generation", stale.ShardID, stale.ShardGeneration, handle, ensureErr)
+		}
+	}
+	if starts := len(starter.commandSnapshot()); starts != 3 {
+		t.Fatalf("process starts after stale re-placements = %d, want 3", starts)
+	}
+	handle, err := launcher.Ensure(context.Background(), WorkerdEnsureRequest{AgentInstanceID: agentID, ShardID: "retired-b", ShardGeneration: 2})
+	if err != nil {
+		t.Fatalf("Ensure(evicted shard above floor) error = %v", err)
+	}
+	if err := handle.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(evicted shard above floor) error = %v", err)
 	}
 }
 
@@ -1156,6 +1338,49 @@ func TestWorkerdProcessLauncherLastWaiterCancellationAbandonsAndCleansStart(t *t
 	}
 	if err := handle.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop(retry) error = %v", err)
+	}
+}
+
+func TestWorkerdProcessLauncherLastWaiterCanceledAfterPublicationReceivesHandle(t *testing.T) {
+	t.Parallel()
+	process := newFakeWorkerdProcess(1_401, true)
+	starter := &recordingWorkerdStarter{processes: []*fakeWorkerdProcess{process}}
+	_, launcher := newWorkerdLauncherFixture(t, starter, WorkerdReadinessProbeFunc(func(context.Context, WorkerdProcessInfo) error { return nil }))
+	request := WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0), ShardID: "published-then-canceled", ShardGeneration: 1}
+	waiterContext, cancelWaiter := context.WithCancel(context.Background())
+	defer cancelWaiter()
+	resultChannel := make(chan workerdEnsureResult, 1)
+	waiterReturned := make(chan struct{})
+	hookReturned := make(chan struct{})
+	// Cancel the only waiter after the generation is published but before the
+	// launch goroutine finishes, and let the waiter settle inside that window.
+	launcher.publishedHook = func() {
+		defer close(hookReturned)
+		cancelWaiter()
+		<-waiterReturned
+	}
+	go func() {
+		handle, ensureErr := launcher.Ensure(waiterContext, request)
+		resultChannel <- workerdEnsureResult{handle: handle, err: ensureErr}
+		close(waiterReturned)
+	}()
+	result := <-resultChannel
+	<-hookReturned
+	if result.err != nil || result.handle == nil {
+		t.Fatalf("Ensure(last waiter canceled after publication) = %#v, %v, want the published handle", result.handle, result.err)
+	}
+	launcher.mu.Lock()
+	pending := len(launcher.pending)
+	current := launcher.current[workerdShardKey{agentInstanceID: request.AgentInstanceID, shardID: request.ShardID}]
+	launcher.mu.Unlock()
+	if pending != 0 || current != result.handle.instance {
+		t.Fatalf("launcher after publication pending=%d current=%p, want 0 and the returned instance %p", pending, current, result.handle.instance)
+	}
+	if err := result.handle.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop(published handle) error = %v", err)
+	}
+	if signals := process.signalSnapshot(); !reflect.DeepEqual(signals, []syscall.Signal{syscall.SIGTERM}) {
+		t.Fatalf("published process signals = %#v, want one TERM from the handle owner", signals)
 	}
 }
 
@@ -2723,6 +2948,118 @@ func TestWorkerdLauncherRejectsIncoherentExecutableHandoff(t *testing.T) {
 		}
 	})
 	_ = digest
+}
+
+func TestWorkerdLauncherClosesAcceptedExecutableHandoffOnEveryError(t *testing.T) {
+	t.Parallel()
+	content := []byte("sealed-snapshot-workerd")
+	probe := WorkerdReadinessProbeFunc(func(context.Context, WorkerdProcessInfo) error { return nil })
+	handoffConfig := func(t *testing.T) WorkerdLauncherConfig {
+		config := newWorkerdLauncherConfigForTest(t, probe)
+		config.ExecutablePath = ""
+		config.Executable = newWorkerdSealedExecutableForTest(t, content)
+		return config
+	}
+	withResources := func(config WorkerdLauncherConfig) (*WorkerdProcessLauncher, error) {
+		return newWorkerdProcessLauncherWithResources(config, &recordingWorkerdStarter{}, unix.MemfdCreate, nil, newFakeWorkerdIdentityCapture().capture)
+	}
+	for _, test := range []struct {
+		name      string
+		construct func(WorkerdLauncherConfig) (*WorkerdProcessLauncher, error)
+		mutate    func(*WorkerdLauncherConfig)
+	}{
+		{
+			name:      "invalid launcher setting",
+			construct: withResources,
+			mutate:    func(config *WorkerdLauncherConfig) { config.ReadinessTimeout = 0 },
+		},
+		{
+			name:      "malformed digest",
+			construct: withResources,
+			mutate: func(config *WorkerdLauncherConfig) {
+				config.ExecutableDigest = "sha256:" + strings.Repeat("z", sha256.Size*2)
+			},
+		},
+		{
+			name:      "disallowed environment",
+			construct: withResources,
+			mutate:    func(config *WorkerdLauncherConfig) { config.Environment = map[string]string{"PATH": "/bin"} },
+		},
+		{
+			name:      "missing cgroup config",
+			construct: NewWorkerdProcessLauncher,
+			mutate:    func(*WorkerdLauncherConfig) {},
+		},
+		{
+			name:      "invalid cgroup config",
+			construct: NewWorkerdProcessLauncher,
+			mutate:    func(config *WorkerdLauncherConfig) { config.Cgroup = &WorkerdCgroupConfig{} },
+		},
+		{
+			name: "missing cgroup controller",
+			construct: func(config WorkerdLauncherConfig) (*WorkerdProcessLauncher, error) {
+				return newWorkerdProcessLauncherWithCgroup(config, &recordingWorkerdStarter{}, unix.MemfdCreate, nil, newFakeWorkerdIdentityCapture().capture)
+			},
+			mutate: func(*WorkerdLauncherConfig) {},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			config := handoffConfig(t)
+			test.mutate(&config)
+			launcher, err := test.construct(config)
+			if launcher != nil || err == nil {
+				t.Fatalf("constructor = %#v, %v, want an error", launcher, err)
+			}
+			if _, statErr := config.Executable.Stat(); !errors.Is(statErr, os.ErrClosed) {
+				t.Fatalf("supplied executable Stat() error = %v, want it closed by the constructor", statErr)
+			}
+		})
+	}
+	t.Run("rejected input pair stays with the caller", func(t *testing.T) {
+		t.Parallel()
+		config := handoffConfig(t)
+		config.ExecutablePath = "/usr/bin/workerd"
+		launcher, err := withResources(config)
+		if launcher != nil || !errors.Is(err, ErrInvalidWorkerdLauncherConfig) {
+			t.Fatalf("constructor = %#v, %v, want exactly one executable input", launcher, err)
+		}
+		if _, statErr := config.Executable.Stat(); statErr != nil {
+			t.Fatalf("supplied executable Stat() error = %v, want the caller to keep it", statErr)
+		}
+		_ = config.Executable.Close()
+	})
+}
+
+func TestWorkerdLauncherRejectsFIFOExecutableWithoutBlocking(t *testing.T) {
+	t.Parallel()
+	config := newWorkerdLauncherConfigForTest(t, WorkerdReadinessProbeFunc(func(context.Context, WorkerdProcessInfo) error { return nil }))
+	fifoPath := filepath.Join(filepath.Dir(config.ExecutablePath), "workerd-fifo")
+	if err := unix.Mkfifo(fifoPath, 0o700); err != nil {
+		t.Fatalf("Mkfifo() error = %v", err)
+	}
+	config.ExecutablePath = fifoPath
+	result := make(chan error, 1)
+	go func() {
+		launcher, err := newWorkerdProcessLauncherWithResources(config, &recordingWorkerdStarter{}, unix.MemfdCreate, nil, newFakeWorkerdIdentityCapture().capture)
+		if launcher != nil {
+			err = errors.Join(errors.New("constructed a launcher from a FIFO"), err)
+		}
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrUnsafeWorkerdExecutable) {
+			t.Fatalf("constructor error = %v, want unsafe executable", err)
+		}
+	case <-time.After(5 * time.Second):
+		// Release the blocked open so the constructor goroutine can finish.
+		if writer, err := unix.Open(fifoPath, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
+			_ = unix.Close(writer)
+		}
+		<-result
+		t.Fatal("constructor blocked opening a FIFO executable path")
+	}
 }
 
 func TestWorkerdShardHandleKillsExactPinnedProcessInstance(t *testing.T) {

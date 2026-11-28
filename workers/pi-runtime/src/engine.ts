@@ -978,7 +978,10 @@ export class LowLevelPiAgentEngine {
           ...initial.completedTools,
           { request: awaiting.request, settlement: outcome },
         ];
-        if (initial.pendingTools.length > 0) {
+        // A non-success settlement already decides the batch; dispatching the
+        // remaining tools would only run external side effects for it. The core
+        // receives the settled prefix, ending with the failed tool.
+        if (initial.pendingTools.length > 0 && outcome.kind === "success") {
           return this.#issueToolBoundary(
             turnId,
             coreState,

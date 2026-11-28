@@ -24,7 +24,13 @@ const (
 	defaultMaximumObjectBytes = int64(64 << 20)
 	maximumKeyBytes           = 1024
 	lockDirectory             = ".locks"
+	temporaryPrefix           = ".circulusd-object-"
 )
+
+// errKeyPathConflict rejects a key whose object path would have to be both a
+// file and a directory, for example "a" when "a/b" is stored or the reverse.
+// The file layout cannot hold both, so the later key fails as a key error.
+var errKeyPathConflict = fmt.Errorf("%w: key and a stored key are path prefixes of each other", ErrInvalidKey)
 
 // FileStore is the durable single-node object store. All filesystem access is
 // performed through an *os.Root opened once at construction, so every path is
@@ -32,6 +38,11 @@ const (
 // This confines operations to the original root even if the root path is later
 // renamed or replaced by a symlink, and it refuses any component symlink that
 // would escape the root — neither guarantee holds for a captured path string.
+// Conditional mutations share 256 stable lock files across all instances using
+// this root. A hash collision only serializes unrelated keys; lock inodes are
+// never removed while another process may still hold them. Stop all instances
+// using the former per-key lock scheme before upgrading a shared store. Legacy
+// lock files are preserved and may be removed only while the store is offline.
 type FileStore struct {
 	root               *os.Root
 	maximumObjectBytes int64
@@ -136,6 +147,8 @@ func (store *FileStore) PutIfAbsent(ctx context.Context, bucket Bucket, key stri
 		switch {
 		case err == nil && information.Mode().IsRegular():
 			return ErrPreconditionFailed
+		case err == nil && information.IsDir():
+			return errKeyPathConflict
 		case err == nil:
 			return ErrUnsafePath
 		case !errors.Is(err, os.ErrNotExist):
@@ -218,7 +231,8 @@ func (store *FileStore) objectRelPath(bucket Bucket, key string) (string, error)
 		return "", ErrInvalidKey
 	}
 	for _, component := range strings.Split(key, "/") {
-		if component == "" || component == "." || component == ".." || len([]byte(component)) > 255 {
+		if component == "" || component == "." || component == ".." || len([]byte(component)) > 255 ||
+			strings.HasPrefix(component, temporaryPrefix) {
 			return "", ErrInvalidKey
 		}
 		for _, character := range component {
@@ -235,7 +249,7 @@ func (store *FileStore) withKeyLock(ctx context.Context, bucket Bucket, key stri
 		return err
 	}
 	lockDigest := sha256.Sum256([]byte(string(bucket) + "\x00" + key))
-	lockPath := lockDirectory + "/" + hex.EncodeToString(lockDigest[:]) + ".lock"
+	lockPath := lockDirectory + "/stripe-" + hex.EncodeToString(lockDigest[:1]) + ".lock"
 	file, err := store.root.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("open object lock: %w", err)
@@ -310,6 +324,9 @@ func (store *FileStore) ensureParentDirectories(relativeParent string) error {
 		if err != nil {
 			return fmt.Errorf("inspect object parent: %w", err)
 		}
+		if information.Mode().IsRegular() {
+			return errKeyPathConflict
+		}
 		if !information.IsDir() || information.Mode()&os.ModeSymlink != 0 {
 			return ErrUnsafePath
 		}
@@ -328,6 +345,10 @@ func (store *FileStore) readExisting(objectPath string) ([]byte, ETag, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("inspect object: %w", err)
 	}
+	if information.IsDir() {
+		// The directory holds longer keys; no object is stored at this key.
+		return nil, "", ErrNotFound
+	}
 	if !information.Mode().IsRegular() || information.Mode()&os.ModeSymlink != 0 {
 		return nil, "", ErrUnsafePath
 	}
@@ -335,6 +356,10 @@ func (store *FileStore) readExisting(objectPath string) ([]byte, ETag, error) {
 		return nil, "", ErrObjectTooLarge
 	}
 	file, err := store.root.Open(objectPath)
+	if errors.Is(err, os.ErrNotExist) {
+		// Reads take no key lock, so a concurrent delete can win the race.
+		return nil, "", ErrNotFound
+	}
 	if err != nil {
 		return nil, "", fmt.Errorf("open object: %w", err)
 	}
@@ -358,8 +383,8 @@ func (store *FileStore) readExisting(objectPath string) ([]byte, ETag, error) {
 }
 
 // validateExistingParents walks the object's parent chain for a read, requiring
-// each component to be a real directory. A missing component yields ErrNotFound; a
-// symlink component yields ErrUnsafePath.
+// each component to be a real directory. A missing component or a stored object
+// in the chain yields ErrNotFound; a symlink component yields ErrUnsafePath.
 func (store *FileStore) validateExistingParents(relativeParent string) error {
 	current := ""
 	for _, component := range strings.Split(relativeParent, "/") {
@@ -372,7 +397,7 @@ func (store *FileStore) validateExistingParents(relativeParent string) error {
 			current = current + "/" + component
 		}
 		information, err := store.root.Lstat(current)
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || (err == nil && information.Mode().IsRegular()) {
 			return ErrNotFound
 		}
 		if err != nil {
@@ -435,7 +460,7 @@ func (store *FileStore) createTemporary(relativeParent string) (*os.File, string
 		if _, err := rand.Read(randomBytes[:]); err != nil {
 			return nil, "", fmt.Errorf("generate object temporary name: %w", err)
 		}
-		name := ".circulusd-object-" + hex.EncodeToString(randomBytes[:])
+		name := temporaryPrefix + hex.EncodeToString(randomBytes[:])
 		relativePath := path.Join(relativeParent, name)
 		file, err := store.root.OpenFile(relativePath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if err == nil {

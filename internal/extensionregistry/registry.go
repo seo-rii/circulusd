@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hancomac/circulusd/internal/canonical"
+	"github.com/hancomac/circulusd/internal/ed25519key"
 	"github.com/hancomac/circulusd/internal/environment"
 )
 
@@ -43,14 +44,14 @@ func New(roots TrustRoots, records []SignedRevision, resolver EnvironmentResolve
 	}
 	bundleRoots := make(map[string]ed25519.PublicKey, len(roots.Bundle))
 	for keyID, publicKey := range roots.Bundle {
-		if !identifierPattern.MatchString(keyID) || len(publicKey) != ed25519.PublicKeySize {
+		if !identifierPattern.MatchString(keyID) || !ed25519key.IsCanonicalPrimeOrder(publicKey) {
 			return nil, fmt.Errorf("%w: bundle trust root %q is invalid", ErrInvalidRecord, keyID)
 		}
 		bundleRoots[keyID] = append(ed25519.PublicKey(nil), publicKey...)
 	}
 	assessmentRoots := make(map[string]ed25519.PublicKey, len(roots.Assessment))
 	for keyID, publicKey := range roots.Assessment {
-		if !identifierPattern.MatchString(keyID) || len(publicKey) != ed25519.PublicKeySize {
+		if !identifierPattern.MatchString(keyID) || !ed25519key.IsCanonicalPrimeOrder(publicKey) {
 			return nil, fmt.Errorf("%w: assessment trust root %q is invalid", ErrInvalidRecord, keyID)
 		}
 		assessmentRoots[keyID] = append(ed25519.PublicKey(nil), publicKey...)
@@ -107,11 +108,12 @@ func New(roots TrustRoots, records []SignedRevision, resolver EnvironmentResolve
 		if minimum != record.Assessment.MinimumIsolation {
 			return nil, fmt.Errorf("%w at index %d: trust class %q requires at least %#v", ErrInvalidRecord, index, record.Assessment.TrustClass, baseline)
 		}
-		finalMinimum := joinIsolation(record.Revision.RequestedMinimumIsolation, record.Assessment.MinimumIsolation)
+		// Agent process isolation is joined into the compiled runtime. It does
+		// not restrict the independently assessed native tool backend set.
 		hasUsableBackend := false
 		for _, supported := range record.Revision.SupportedBackends {
 			for _, allowed := range record.Assessment.AllowedExecutionBackends {
-				if supported == allowed && backendSatisfies(supported, finalMinimum.OuterIsolation) {
+				if supported == allowed {
 					hasUsableBackend = true
 					break
 				}
@@ -121,7 +123,7 @@ func New(roots TrustRoots, records []SignedRevision, resolver EnvironmentResolve
 			}
 		}
 		if !hasUsableBackend {
-			return nil, fmt.Errorf("%w at index %d: no mutually permitted backend satisfies the final minimum isolation", ErrInvalidRecord, index)
+			return nil, fmt.Errorf("%w at index %d: no mutually permitted native execution backend", ErrInvalidRecord, index)
 		}
 
 		coordinate := record.Revision.ID + "\x00" + record.Revision.Version

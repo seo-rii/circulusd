@@ -1,3 +1,7 @@
+// platformd-dev is the development diagnostic daemon. It serves a fixed
+// GET /v1/status document on a loopback HTTP address and a private control
+// socket. It has no state, execution or public API, and reports those
+// capabilities as unavailable (NOT_WIRED).
 package main
 
 import (
@@ -237,7 +241,7 @@ func executeDevelopment(ctx context.Context, arguments []string, dependencies de
 		return 1
 	}
 	if err := platformdaemon.Serve(ctx, control, application, runtime); err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && platformdaemon.OnlyCancellation(err) {
 			return 0
 		}
 		fmt.Fprintf(dependencies.stderr, "platformd-dev: serve diagnostic listeners: %v\n", err)
