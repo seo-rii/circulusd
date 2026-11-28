@@ -36,13 +36,13 @@ const (
 	ingressSchemaDigest = "sha256:6365dfa4e6e73b349508a46688cfcaacdeacece11cd11ed2d7f3e40af49ad3ee"
 
 	hostProtocol     = "circulus.v1alpha1"
-	hostSchemaDigest = "sha256:05afa03e8a8617ca76092a0bbb27641b10d078fc30913c7088817372274f0863"
+	hostSchemaDigest = "sha256:8b79011d31604c03f38b43676f078410056ba7bcf41559f2f9072064941ddd73"
 
 	dispatchStartIngressPath         = "/circulusd/state/v1/session-dispatch-start:claim"
 	dispatchStartIngressContentType  = "application/vnd.circulusd.state-dispatch-start-ingress+cbor"
 	dispatchStartIngressProtocol     = "circulus.state-dispatch-start-ingress.v1alpha1"
 	dispatchStartIngressSchemaDigest = "sha256:a86295cc9ad723e50c8729318e4ec4994faa7b4c64c30a718696de8fa6edc724"
-	dispatchStartHostSchemaDigest    = "sha256:741952d1ff30e2051b270c73fd1131e08f0c8ed3df628fa205e6735328862381"
+	dispatchStartHostSchemaDigest    = "sha256:5cdc6f0a7253821d125d437a629cae36db84092c52b405470e4ae7177bb4e058"
 	dispatchStartRequestMACDomain    = "circulusd.state-dispatch-start-ingress.request.v1"
 	dispatchStartResponseMACDomain   = "circulusd.state-dispatch-start-ingress.response.v1"
 
@@ -962,7 +962,9 @@ func (client *Client) invokeAuthenticatedIngress(
 	case http.StatusOK:
 		validStatus = true
 	case http.StatusBadRequest:
-		validStatus = code == "INVALID_ARGUMENT"
+		// Turn admission also answers a recomputed input/request digest
+		// mismatch with a signed 400.
+		validStatus = code == "INVALID_ARGUMENT" || (code == "DIGEST_MISMATCH" && contract.path == admissionIngressPath)
 	case http.StatusInternalServerError:
 		validStatus = code == "INTERNAL_ERROR"
 	case http.StatusBadGateway:

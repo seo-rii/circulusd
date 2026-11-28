@@ -20,7 +20,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const defaultRequestTimeout = 30 * time.Second
+const (
+	defaultRequestTimeout = 30 * time.Second
+	// sessionRefreshMargin renews a cached session well before the server's
+	// sessionLifetime ends. Start never retries, so it must not send a token
+	// that the server may already treat as expired.
+	sessionRefreshMargin = time.Minute
+)
 
 type ClientConfig struct {
 	SocketPath         string
@@ -36,10 +42,12 @@ type Client struct {
 	transport      *http.Transport
 	rpc            v1connect.ControlServiceClient
 	closed         atomic.Bool
+	now            func() time.Time
 
-	handshakeMu       sync.Mutex
-	handshakeSession  string
-	handshakeInFlight chan struct{}
+	handshakeMu        sync.Mutex
+	handshakeSession   string
+	handshakeRefreshAt time.Time
+	handshakeInFlight  chan struct{}
 }
 
 func NewClient(config ClientConfig) (*Client, error) {
@@ -73,6 +81,7 @@ func NewClient(config ClientConfig) (*Client, error) {
 		socketIdentity: identity,
 		peer:           peer,
 		serverPeer:     serverPeer,
+		now:            time.Now,
 	}
 	client.transport = &http.Transport{
 		DisableCompression:  true,
@@ -101,11 +110,7 @@ func (client *Client) GetCapabilities(ctx context.Context) (*v1.GetCapabilitiesR
 	if client.closed.Load() {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("control RPC client is closed"))
 	}
-	requestContext := ctx
-	cancel := func() {}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		requestContext, cancel = context.WithTimeout(ctx, defaultRequestTimeout)
-	}
+	requestContext, cancel := boundedRequestContext(ctx)
 	defer cancel()
 
 	session, err := client.ensureHandshake(requestContext)
@@ -177,9 +182,12 @@ func (client *Client) ensureHandshake(ctx context.Context) (string, error) {
 		}
 		client.handshakeMu.Lock()
 		if client.handshakeSession != "" {
-			session := client.handshakeSession
-			client.handshakeMu.Unlock()
-			return session, nil
+			if client.now().Before(client.handshakeRefreshAt) {
+				session := client.handshakeSession
+				client.handshakeMu.Unlock()
+				return session, nil
+			}
+			client.handshakeSession = ""
 		}
 		if client.handshakeInFlight != nil {
 			finished := client.handshakeInFlight
@@ -195,10 +203,13 @@ func (client *Client) ensureHandshake(ctx context.Context) (string, error) {
 		client.handshakeInFlight = finished
 		client.handshakeMu.Unlock()
 
+		// The server stamps its expiry no earlier than this local start time.
+		started := client.now()
 		session, err := client.performHandshake(ctx)
 		client.handshakeMu.Lock()
 		if err == nil && !client.closed.Load() {
 			client.handshakeSession = session
+			client.handshakeRefreshAt = started.Add(sessionLifetime - sessionRefreshMargin)
 		}
 		client.handshakeInFlight = nil
 		close(finished)
@@ -325,4 +336,20 @@ func contextConnectError(err error) error {
 		return connect.NewError(connect.CodeCanceled, context.Canceled)
 	}
 	return err
+}
+
+// boundedRequestContext gives a request the default deadline when the caller
+// set none and clamps a longer caller deadline to the protocol bound, so the
+// metadata deadline derived from it is never rejected by the server, which
+// refuses only deadlines strictly beyond maximumRequestDeadline.
+func boundedRequestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	now := time.Now()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithDeadline(ctx, now.Add(defaultRequestTimeout))
+	}
+	if maximum := now.Add(maximumRequestDeadline); deadline.After(maximum) {
+		return context.WithDeadline(ctx, maximum)
+	}
+	return ctx, func() {}
 }

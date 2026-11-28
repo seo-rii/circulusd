@@ -392,6 +392,39 @@ func TestClientPerformsHandshakeBeforeCapabilitiesAndChecksRequestDigest(t *test
 	}
 }
 
+func TestClientClampsCallerDeadlineToProtocolBound(t *testing.T) {
+	var providerDeadline atomic.Int64
+	server := startTestServer(t, ServerConfig{
+		SocketPath:  testSocketPath(t),
+		AllowedUIDs: []uint32{uint32(os.Getuid())},
+		CapabilityProvider: func(ctx context.Context) ([]*v1.CapabilityStatus, error) {
+			if deadline, ok := ctx.Deadline(); ok {
+				providerDeadline.Store(deadline.UnixMilli())
+			}
+			return nil, nil
+		},
+	})
+	client, err := NewClient(ClientConfig{SocketPath: server.SocketPath()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+	before := time.Now()
+	if _, err := client.GetCapabilities(ctx); err != nil {
+		t.Fatalf("GetCapabilities() with a caller deadline beyond the protocol bound error = %v", err)
+	}
+	after := time.Now()
+	deadline := time.UnixMilli(providerDeadline.Load())
+	if deadline.After(after.Add(maximumRequestDeadline)) {
+		t.Fatalf("wire deadline = %v from call start, want at most %v", deadline.Sub(before), maximumRequestDeadline)
+	}
+	if deadline.Before(before.Add(maximumRequestDeadline - time.Second)) {
+		t.Fatalf("wire deadline = %v from call start, want the protocol bound %v", deadline.Sub(before), maximumRequestDeadline)
+	}
+}
+
 func TestClientRejectsUnnegotiatedHandshakeFeatures(t *testing.T) {
 	path := startScriptedServer(t, &scriptedControlService{mutateHandshake: func(response *v1.HandshakeResponse) {
 		response.FeatureBitmap = 1 << uint64(v1.ProtocolFeature_PROTOCOL_FEATURE_PROCESS_STREAMING)
@@ -1029,6 +1062,126 @@ func TestServerClosePreservesFirstCleanupError(t *testing.T) {
 	}
 }
 
+func TestServerCloseLetsInFlightResponseFinish(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	socketPath := testSocketPath(t)
+	server, err := ListenServer(ServerConfig{
+		SocketPath:  socketPath,
+		AllowedUIDs: []uint32{uint32(os.Getuid())},
+		CapabilityProvider: func(context.Context) ([]*v1.CapabilityStatus, error) {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+			return []*v1.CapabilityStatus{{
+				Name:         "in.flight",
+				Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE,
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ListenServer() error = %v", err)
+	}
+	serveError := make(chan error, 1)
+	go func() { serveError <- server.Serve(context.Background()) }()
+	client, err := NewClient(ClientConfig{SocketPath: socketPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	responseError := make(chan error, 1)
+	go func() {
+		_, err := client.GetCapabilities(ctx)
+		responseError <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("capability provider was not reached")
+	}
+
+	closeError := make(chan error, 1)
+	go func() { closeError <- server.Close() }()
+	// Closing the listener unlinks the socket; only then release the response.
+	for {
+		if _, err := os.Lstat(socketPath); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("Close() did not stop accepting connections")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	close(release)
+	if err := <-responseError; err != nil {
+		t.Fatalf("in-flight GetCapabilities() error = %v, want its response", err)
+	}
+	if err := <-closeError; err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if err := <-serveError; err != nil {
+		t.Fatalf("Serve() error = %v", err)
+	}
+}
+
+func TestServerCloseBoundsGracefulShutdown(t *testing.T) {
+	entered := make(chan struct{})
+	var enteredOnce sync.Once
+	socketPath := testSocketPath(t)
+	server, err := ListenServer(ServerConfig{
+		SocketPath:  socketPath,
+		AllowedUIDs: []uint32{uint32(os.Getuid())},
+		CapabilityProvider: func(ctx context.Context) ([]*v1.CapabilityStatus, error) {
+			enteredOnce.Do(func() { close(entered) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatalf("ListenServer() error = %v", err)
+	}
+	server.shutdownTimeout = 20 * time.Millisecond
+	serveError := make(chan error, 1)
+	go func() { serveError <- server.Serve(context.Background()) }()
+	client, err := NewClient(ClientConfig{SocketPath: socketPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	responseError := make(chan error, 1)
+	go func() {
+		_, err := client.GetCapabilities(ctx)
+		responseError <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("capability provider was not reached")
+	}
+
+	closeError := make(chan error, 1)
+	go func() { closeError <- server.Close() }()
+	select {
+	case err := <-closeError:
+		if err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close() did not force-close a stuck request after the shutdown bound")
+	}
+	if err := <-responseError; err == nil {
+		t.Fatal("force-closed request reported success")
+	}
+	if err := <-serveError; err != nil {
+		t.Fatalf("Serve() error = %v", err)
+	}
+}
+
 func TestServerServeReturnsCleanupErrorOnContextCancellation(t *testing.T) {
 	server, err := ListenServer(ServerConfig{
 		SocketPath:  testSocketPath(t),
@@ -1061,6 +1214,32 @@ func TestServerServeReturnsCleanupErrorOnContextCancellation(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Server.Serve() did not stop after context cancellation")
+	}
+}
+
+func TestServerCloseReportsSocketItCouldNotRemove(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the directory permissions this test relies on")
+	}
+	socketPath := testSocketPath(t)
+	server, err := ListenServer(ServerConfig{
+		SocketPath:  socketPath,
+		AllowedUIDs: []uint32{uint32(os.Getuid())},
+	})
+	if err != nil {
+		t.Fatalf("ListenServer() error = %v", err)
+	}
+	directory := filepath.Dir(socketPath)
+	if err := os.Chmod(directory, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(directory, 0o700) })
+
+	if err := server.Close(); err == nil || !strings.Contains(err.Error(), "remove Unix socket") {
+		t.Fatalf("Close() error = %v, want the socket removal failure", err)
+	}
+	if _, err := os.Lstat(socketPath); err != nil {
+		t.Fatalf("socket should remain when its directory is read-only: %v", err)
 	}
 }
 

@@ -175,16 +175,23 @@ func (starter *SessionDispatchStarter) Start(ctx context.Context, claim broker.C
 	if !opened || !observed || !claimOpened {
 		return ErrDispatchNotDurable
 	}
+	// The claim is consumed from here on. A rejection before provider I/O is
+	// recorded as definitely not sent, so the attempt does not stay in flight;
+	// the rejection is still returned to the dispatch consumer.
+	rejectBeforeStart := func(cause error) error {
+		return errors.Join(cause, starter.recordTerminal(ctx, observation, effectledger.TerminalFailed,
+			"MCP dispatch rejected before provider start"))
+	}
 	payload, err := decodeSessionDispatchPayload(command.Payload, starter.gateway.bounds)
 	if err != nil {
-		return err
+		return rejectBeforeStart(err)
 	}
 	if err := starter.validateClaimedCommand(start, command, payload); err != nil {
-		return err
+		return rejectBeforeStart(err)
 	}
 	sessionPermit, sessionOpened := deriveSessionProviderPermit(claim)
 	if !sessionOpened {
-		return ErrDispatchNotDurable
+		return rejectBeforeStart(ErrDispatchNotDurable)
 	}
 	if starter.nativeSource != nil {
 		sessionPermit.source = starter.nativeSource
@@ -473,13 +480,11 @@ func (starter *SessionDispatchStarter) startProviderOnce(
 	if startErr != nil || isNilInterface(result.Call) || !validProviderID {
 		var classified *ProviderDispatchError
 		if errors.As(startErr, &classified) && classified.Classification() == DispatchDefinitelyNotSent && !validProviderID {
-			terminalErr := starter.recordTerminal(ctx, observation, effectledger.TerminalFailed,
-				boundedFailureReason(startErr, "provider rejected dispatch", starter.gateway.bounds.MaxFailureBytes))
+			terminalErr := starter.recordTerminal(ctx, observation, effectledger.TerminalFailed, "provider rejected dispatch")
 			starter.gateway.closeProviderCall(ctx, result.Call)
 			return terminalErr
 		}
-		unknownErr := starter.recordUnknown(ctx, observation,
-			boundedFailureReason(startErr, "provider dispatch outcome is unknown", starter.gateway.bounds.MaxFailureBytes))
+		unknownErr := starter.recordUnknown(ctx, observation, "provider dispatch outcome is unknown")
 		starter.gateway.closeProviderCall(ctx, result.Call)
 		if validProviderID {
 			return unknownErr
@@ -501,16 +506,17 @@ func (starter *SessionDispatchStarter) consumeProviderCall(
 	var chunkCount uint32
 	var streamBytes uint64
 	for {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(err, starter.recordUnknown(ctx, observation, "provider stream was interrupted"))
-		}
+		// Next honours ctx itself; checking ctx first would discard a
+		// terminal result the provider already holds.
 		event, err := call.Next(ctx)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return errors.Join(ctxErr, starter.recordUnknown(ctx, observation, "provider stream was interrupted"))
+			}
 			if errors.Is(err, io.EOF) {
 				return starter.recordUnknown(ctx, observation, "provider stream ended before completion")
 			}
-			return starter.recordUnknown(ctx, observation,
-				boundedFailureReason(err, "provider stream failed", starter.gateway.bounds.MaxFailureBytes))
+			return starter.recordUnknown(ctx, observation, "provider stream failed")
 		}
 		switch event.Kind {
 		case ProviderOutputChunk:
@@ -551,8 +557,7 @@ func (starter *SessionDispatchStarter) recordPreStartFailure(
 	observation effectledger.Observation,
 	cause error,
 ) error {
-	reason := boundedFailureReason(cause, "MCP dispatch rejected before provider start", starter.gateway.bounds.MaxFailureBytes)
-	if err := starter.recordTerminal(ctx, observation, effectledger.TerminalFailed, reason); err != nil {
+	if err := starter.recordTerminal(ctx, observation, effectledger.TerminalFailed, "MCP dispatch rejected before provider start"); err != nil {
 		return errors.Join(cause, err)
 	}
 	return nil

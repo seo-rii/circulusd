@@ -7,7 +7,11 @@ const timeoutMs = Number(process.env.SMOKE_TIMEOUT_MS ?? "180000");
 
 const capabilities = await (await fetch(`${base}/v1/capabilities`)).json();
 console.log(`model: ${capabilities.model.kind} ${capabilities.model.modelId} @ ${capabilities.model.baseUrl ?? "-"}`);
-const session = await (await fetch(`${base}/v1/sessions`, { method: "POST", body: "{}" })).json();
+const session = await (await fetch(`${base}/v1/sessions`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: "{}",
+})).json();
 console.log(`session: ${session.sessionId}`);
 
 for (const prompt of prompts) {

@@ -1,3 +1,14 @@
+// Package blob stores tenant-scoped, content-addressed workspace blobs in the
+// objectstore workspace-blobs bucket and tracks them for garbage collection.
+//
+// ContentStore writes each blob once under
+// <tenant>/sha256/<aa>/<bb>/<hex digest> and checks the digest of
+// deduplicated and read bytes. GuardTable is the process-local GC authority:
+// protection permits keep an object live, and Sweep moves unmarked objects
+// from live to candidate and, in a later epoch after the grace period, to
+// deleting. Stores that share an object namespace must share one GuardTable.
+//
+// No production code imports this package yet.
 package blob
 
 import (
@@ -123,6 +134,9 @@ func (store *ContentStore) Protect(ctx context.Context, tenant identity.ID, refe
 	return permit, nil
 }
 
+// Delete executes a deletion claim. A completed claim may be replayed. If the
+// physical deletion fails, the claim is released and a later Sweep issues a
+// new one.
 func (store *ContentStore) Delete(ctx context.Context, deletion Deletion) error {
 	release, err := store.guards.acquireStorage(ctx, deletion.Key)
 	if err != nil {
@@ -144,6 +158,7 @@ func (store *ContentStore) Delete(ctx context.Context, deletion Deletion) error 
 		objectstore.ETag(deletion.Key.Digest),
 	)
 	if err != nil && !errors.Is(err, objectstore.ErrNotFound) {
+		store.guards.releaseDeletion(deletion)
 		return fmt.Errorf("delete workspace blob: %w", err)
 	}
 	if err := store.guards.completeDeletion(deletion); err != nil {

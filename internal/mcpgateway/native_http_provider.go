@@ -14,6 +14,7 @@ import (
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/dependency"
 	"github.com/hancomac/circulusd/internal/identity"
+	"github.com/hancomac/circulusd/internal/pijson"
 )
 
 // Wire state is authoritative only inside the exact native transaction. A
@@ -219,7 +220,9 @@ func (provider *nativeHTTPProvider) Negotiate(ctx context.Context, command Negot
 	}
 	id := nativeWireRequestID("initialize", provider.factory.policyDigest, key)
 	message, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "initialize", "params": map[string]any{"protocolVersion": streamableHTTPProtocol, "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "circulusd", "version": "1"}}})
-	response, err := provider.transport.Exchange(ctx, MCPWireRequest{TargetRef: command.Server.TargetRef, MessageJSON: message})
+	response, err := provider.transport.exchangeWithServerRequests(ctx, MCPWireRequest{TargetRef: command.Server.TargetRef, MessageJSON: message}, func(requestCtx context.Context, request mcpRPCMessage) ([]byte, error) {
+		return provider.serverResponse(requestCtx, claimed.Row, request)
+	})
 	if err != nil {
 		return StartNegotiationReceipt{}, err
 	}
@@ -269,7 +272,13 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 	if _, ok := input.(canonical.Map); !ok {
 		return ProviderStartResult{}, ErrInvalidRequest
 	}
-	if !nativeJSONValue(input) {
+	// Canonical arguments retain Pi number wrappers for hashing and storage.
+	// Restore numbers only at the external JSON boundary.
+	input, err = pijson.DecodeValue(input, canonical.DefaultOptions())
+	if err != nil {
+		return ProviderStartResult{}, ErrInvalidRequest
+	}
+	if _, ok := input.(canonical.Map); !ok {
 		return ProviderStartResult{}, ErrInvalidRequest
 	}
 	digest, err := digestCanonicalCall(command.Server.ServerID, command.ToolName, command.InputCanonical)
@@ -340,12 +349,14 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 		return ProviderStartResult{}, failure
 	}
 	if !claimed.Fresh {
-		return nativeRetainedCall(claimed.Row)
+		return provider.retainedCall(claimed.Row)
 	}
 	if provider.factory.repository.now().UnixNano() >= claimed.Row.Start.LeaseExpiresAtUnixNano {
 		return ProviderStartResult{}, ErrDispatchNotDurable
 	}
-	response, err := provider.transport.Exchange(ctx, MCPWireRequest{TargetRef: command.Server.TargetRef, ConnectionRef: claimed.Row.ConnectionRef, MessageJSON: message})
+	response, err := provider.transport.exchangeWithServerRequests(ctx, MCPWireRequest{TargetRef: command.Server.TargetRef, ConnectionRef: claimed.Row.ConnectionRef, MessageJSON: message}, func(requestCtx context.Context, request mcpRPCMessage) ([]byte, error) {
+		return provider.serverResponse(requestCtx, claimed.Row, request)
+	})
 	if err != nil {
 		return ProviderStartResult{}, ErrProviderUnavailable
 	}
@@ -368,7 +379,11 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 	} else if !validMCPError(rpc.Error) {
 		return ProviderStartResult{}, ErrProtocolMismatch
 	}
-	row, err := nativeStateOperation(ctx, provider.factory.repository, func(state *nativeRepositoryState) (nativeWireInvocation, error) {
+	// The response is an observed external fact. Persist it with the bounded
+	// cleanup context so a caller cancelled after it arrived cannot drop it.
+	persistCtx, cancelPersist := provider.factory.validator.cleanupContext(ctx)
+	defer cancelPersist()
+	row, err := nativeStateOperation(persistCtx, provider.factory.repository, func(state *nativeRepositoryState) (nativeWireInvocation, error) {
 		row, found := state.WireInvocations[key]
 		if !found || row.Start != command.Start || !row.StartClaimed || row.TerminalStatus != "" {
 			return nativeWireInvocation{}, ErrConcurrentTransition
@@ -391,30 +406,7 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 	if err != nil {
 		return ProviderStartResult{ProviderRequestID: id}, err
 	}
-	return nativeRetainedCall(row)
-}
-
-func nativeJSONValue(value canonical.Value) bool {
-	switch value := value.(type) {
-	case nil, bool, string, int64, uint64:
-		return true
-	case canonical.Array:
-		for _, child := range value {
-			if !nativeJSONValue(child) {
-				return false
-			}
-		}
-		return true
-	case canonical.Map:
-		for _, child := range value {
-			if !nativeJSONValue(child) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
+	return provider.retainedCall(row)
 }
 
 func nativeRetainedCall(row nativeWireInvocation) (ProviderStartResult, error) {
@@ -431,26 +423,29 @@ func nativeRetainedCall(row nativeWireInvocation) (ProviderStartResult, error) {
 }
 
 type nativeHTTPCall struct {
-	mu     sync.Mutex
-	output []byte
-	closed bool
+	mu           sync.Mutex
+	output       []byte
+	closed       bool
+	closeSession func(context.Context) error
 }
 
 func (*nativeHTTPCall) String() string   { return "native-mcp-http-call<redacted>" }
 func (*nativeHTTPCall) GoString() string { return "native-mcp-http-call<redacted>" }
 
 func (call *nativeHTTPCall) Next(ctx context.Context) (ProviderEvent, error) {
+	call.mu.Lock()
+	defer call.mu.Unlock()
+	// The durable result is already in hand and needs no I/O, so deliver it
+	// before honouring cancellation.
+	if !call.closed && len(call.output) != 0 {
+		output := call.output
+		call.output = nil
+		return ProviderEvent{Kind: ProviderCompleted, Output: output}, nil
+	}
 	if err := ctx.Err(); err != nil {
 		return ProviderEvent{}, err
 	}
-	call.mu.Lock()
-	defer call.mu.Unlock()
-	if call.closed || len(call.output) == 0 {
-		return ProviderEvent{}, io.EOF
-	}
-	output := call.output
-	call.output = nil
-	return ProviderEvent{Kind: ProviderCompleted, Output: output}, nil
+	return ProviderEvent{}, io.EOF
 }
 func (call *nativeHTTPCall) Close(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -460,14 +455,42 @@ func (call *nativeHTTPCall) Close(ctx context.Context) error {
 	defer call.mu.Unlock()
 	call.closed = true
 	call.output = nil
+	if call.closeSession != nil {
+		if err := call.closeSession(ctx); err != nil {
+			// Keep the cleanup operation retryable without exposing another
+			// completion or changing the already durable provider result.
+			return err
+		}
+		call.closeSession = nil
+	}
 	return nil
 }
 
+func (provider *nativeHTTPProvider) retainedCall(row nativeWireInvocation) (ProviderStartResult, error) {
+	result, err := nativeRetainedCall(row)
+	if err != nil {
+		return result, err
+	}
+	if row.ConnectionRef != "" {
+		// Bind cleanup separately from reconstructing the immutable result.
+		// Capture only connection identity, not the retained response bytes.
+		target, session := row.Server.TargetRef, row.ConnectionRef
+		result.Call.(*nativeHTTPCall).closeSession = func(ctx context.Context) error {
+			return provider.transport.terminateSession(ctx, target, session)
+		}
+	}
+	return result, nil
+}
+
 func nativeWireLedger(row nativeWireInvocation, scope ValidatedAuthority, digest Digest) LedgerRecord {
-	record := LedgerRecord{InvocationID: scope.InvocationID, RequestDigest: digest, ProviderRequestID: row.ProviderRequestID, Status: LedgerUnknown}
+	// Absent and unknown ledger records are identity-free. A retained RPC
+	// error or late cancelled response keeps its request ID privately; the
+	// accepted identity reaches the effect only through Start.
+	record := LedgerRecord{InvocationID: scope.InvocationID, RequestDigest: digest, Status: LedgerUnknown}
 	if row.TerminalStatus == LedgerCommitted {
 		rpc, _ := decodeMCPMessage(row.TerminalJSON)
 		record.Status = LedgerCommitted
+		record.ProviderRequestID = row.ProviderRequestID
 		record.Output = bytes.Clone(rpc.Result)
 	}
 	if !row.StartClaimed {

@@ -11,9 +11,9 @@ The gate certifies the **kernel-enforced** resource safety boundary — cgroup-v
 `cpu.max` throttling, `memory.max` OOM, and pidfd whole-shard `SIGKILL` with
 reconstruction — because the pinned workerd's in-isolate limits are advisory
 only (`limits.cpuMs` is parsed but not enforced, and no reachable in-isolate
-fault destroys a Worker Loader isolate). See
-[`workerd-cpums-not-enforced`](../SPEC.md) context and
-`docs/implementation-plan.md`.
+fault destroys a Worker Loader isolate). See the implementation-status note in
+[SPEC §9.3](../SPEC.md#93-worker-loader-경계), the historical `cpuMs` blocker
+in `docs/unit10-handoff.md`, and Unit 10 in `docs/implementation-plan.md`.
 
 ## Achievable bar
 
@@ -53,9 +53,12 @@ echo '+cpu +memory +pids' > /sys/fs/cgroup/pi-qual/cgroup.subtree_control
 ```
 
 The host also needs cgroup-v2 `memory.max` enforcement with OOM (the pressure
-probe drives a real OOM-kill), `clone3(CLONE_INTO_CGROUP)`, pidfd, and
-`memfd_create` support. The evidence output directory must be canonical,
-absolute, caller-owned, and mode `0700` (not group/other accessible).
+probe drives a real OOM-kill), `cgroup.kill` (Linux 5.14 or newer), cgroup
+swap accounting (`memory.swap.max`), `clone3(CLONE_INTO_CGROUP)`, pidfd, and
+`memfd_create` support. The cgroup preflight reports the host as unavailable
+when the root lacks `cgroup.kill` or `memory.swap.max`. The evidence output
+directory must be canonical, absolute, caller-owned, and mode `0700` (not
+group/other accessible).
 
 ## Qualification document
 
@@ -89,7 +92,8 @@ file whose extracted digest matches the `workerd` artifact in the pinned release
 manifest. Set `memoryMaxBytes` low enough that the pressure probe can reach OOM
 (256 MiB is comfortable for stock workerd, whose serve RSS is ~50 MiB) and
 `memorySwapMaxBytes` to 0 so anonymous growth cannot be swapped away from the
-cap.
+cap. `memoryMaxBytes` must be a multiple of the host page size, because the
+kernel rounds `memory.max` down to a whole page.
 
 ## Running the gate
 
