@@ -1358,6 +1358,62 @@ describe("Session authoritative aggregate", () => {
     ).rejects.toMatchObject({ code: "NEEDS_CONFIRMATION" });
   });
 
+  it("keeps the first abort reason when abort is requested again", async () => {
+    const admitted = await enqueueTurn(newSession(), "turn_01", "enqueue_01");
+    const prepared = await prepareEffect(admitted.state, "safe", "01");
+    const firstAbort = {
+      kind: "request_abort",
+      commandId: "abort_first",
+      expectedEventSequence: prepared.state.eventSequence,
+      turnId: "turn_01",
+      fence: currentFence(prepared.state),
+      transactionTime: TRANSACTION_TIME,
+      reason: "user-cancel",
+    } satisfies SessionCommand;
+    const aborting = await applySessionCommand(prepared.state, firstAbort);
+    const abortingBefore = structuredClone(aborting.state);
+
+    await expect(
+      applySessionCommand(aborting.state, {
+        kind: "request_abort",
+        commandId: "abort_second",
+        expectedEventSequence: aborting.state.eventSequence,
+        turnId: "turn_01",
+        fence: currentFence(aborting.state),
+        transactionTime: TRANSACTION_TIME + 1,
+        reason: "operator-kill",
+      }),
+    ).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    expect(aborting.state).toEqual(abortingBefore);
+    const replayed = await applySessionCommand(aborting.state, firstAbort);
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.state.eventSequence).toBe(aborting.state.eventSequence);
+
+    const settled = await applySessionCommand(aborting.state, {
+      kind: "settle_effect",
+      commandId: "cancel_effect_01",
+      expectedEventSequence: aborting.state.eventSequence,
+      turnId: "turn_01",
+      effectId: "effect_01",
+      invocationId: "invocation_01",
+      requestDigest: activeEffect(aborting.state).requestDigest,
+      dispatchAttempt: null,
+      fence: currentFence(aborting.state),
+      settlement: { kind: "interrupted_unknown", reason: "cancelled before dispatch" },
+    });
+    const finalized = await applySessionCommand(settled.state, {
+      kind: "finalize_abort",
+      commandId: "finalize_abort_01",
+      expectedEventSequence: settled.state.eventSequence,
+      turnId: "turn_01",
+      fence: currentFence(settled.state),
+      transactionTime: TRANSACTION_TIME + 1,
+    });
+    expect(finalized.state.terminalTurns).toEqual([
+      expect.objectContaining({ turnId: "turn_01", status: "aborted", abortReason: "user-cancel" }),
+    ]);
+  });
+
   it("blocks new effect admission after abort and finalizes after safe settlement", async () => {
     const admitted = await enqueueTurn(newSession(), "turn_01", "enqueue_01");
     const prepared = await prepareEffect(admitted.state, "safe", "01");

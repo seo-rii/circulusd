@@ -4121,6 +4121,10 @@ async function applySessionCoreCommand(
       }
       const abortReason = validatedIdentifier(command.reason, "abort reason");
       const transactionTime = validatedInteger(command.transactionTime, "transactionTime", 0);
+      if (active.abortRequested) {
+        // The first request is the audited abort cause; a later one must not replace it.
+        sessionError("FAILED_PRECONDITION", "abort was already requested");
+      }
       active.abortRequested = true;
       active.abortReason = abortReason;
       if (active.activeEffectId === null) {
