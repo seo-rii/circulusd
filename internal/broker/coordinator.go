@@ -324,8 +324,9 @@ func (coordinator *Coordinator) AdmitDispatch(ctx context.Context, request Dispa
 }
 
 // ClaimDispatchStart durably consumes one exact dispatch attempt before any
-// provider I/O. The claim never expires or reopens; recovery must use an
-// external ledger instead of starting the same attempt again.
+// provider I/O. The claim never expires or reopens: recovery follows the
+// external ledger, or once DispatchStartGrace has passed closes the attempt as
+// unknown, and never starts the same attempt again.
 func (coordinator *Coordinator) ClaimDispatchStart(ctx context.Context, request DispatchStartRequest) (DispatchStartClaim, error) {
 	if err := ctx.Err(); err != nil {
 		return DispatchStartClaim{}, err
@@ -729,7 +730,12 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 				return RecoveryDecision{}, ErrLedgerMismatch
 			}
 		}
-		if record.Status == LedgerInflight {
+		// A claimed attempt is never started again. Past its start grace it may
+		// only be closed as unknown: absent and unknown ledger records follow
+		// the replay policy below, and an in-progress record does so only after
+		// a turn abort. Before the grace, or without that abort, wait.
+		claimedStartClosable := dispatchStartGraceElapsed(effect.LastDispatch, request.Now)
+		if record.Status == LedgerInflight && (!snapshot.AbortRequested || !claimedStartClosable) {
 			decision.Action = RecoveryWaitExternal
 			return decision, nil
 		}
@@ -745,13 +751,17 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 			decision.SettlementReceipt = &receipt
 			return decision, nil
 		}
-		if record.Status != LedgerAbsent && record.Status != LedgerUnknown {
+		if record.Status != LedgerAbsent && record.Status != LedgerUnknown && record.Status != LedgerInflight {
 			return RecoveryDecision{}, fmt.Errorf("%w: invalid ledger status %q", ErrLedgerMismatch, record.Status)
 		}
-		if effect.LastDispatch.Start != nil {
+		if effect.LastDispatch.Start != nil && !claimedStartClosable {
 			decision.Action = RecoveryWaitExternal
 			return decision, nil
 		}
+		// From here a claimed attempt is closed exactly like an unclaimed
+		// uncertain one. Safe policies reserve attempt+1, never the same
+		// attempt; the store re-checks the start grace with its trusted clock
+		// and answers DispatchAlreadyStarted, mapped to a wait, if it disagrees.
 		switch effect.ReplayPolicy {
 		case ReplaySafe, ReplayIdempotencyKey:
 			if snapshot.AbortRequested {

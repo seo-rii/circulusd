@@ -45,6 +45,13 @@ export const SESSION_CAPACITY_RESERVE_UNIT_ITEMS = 1024;
 export const SESSION_TURN_COMPLETION_RESERVE_BYTES = 2 * SESSION_CAPACITY_RESERVE_UNIT_BYTES;
 export const SESSION_TURN_COMPLETION_RESERVE_ITEMS = 2 * SESSION_CAPACITY_RESERVE_UNIT_ITEMS;
 export const SESSION_PUBLIC_EVENT_REPLAY_MAX_EVENTS = 256 as const;
+// How long after its dispatch permit deadline a claimed attempt may still reach
+// its provider. A start claim requires transactionTime < deadline, and the Go
+// dispatch consumer then runs the starter on a detached timeout of at most five
+// minutes; one more minute covers its bounded ledger fact writes and clock skew.
+// Past deadline + grace, recovery may close the claimed attempt as unknown, but
+// never starts that attempt again. Must equal Go broker.DispatchStartGrace.
+export const SESSION_DISPATCH_START_GRACE_MS = 6 * 60_000;
 
 export interface SessionPayloadRef {
   readonly encoding: "canonical-cbor-v1";

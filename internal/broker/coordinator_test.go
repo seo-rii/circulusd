@@ -1002,6 +1002,20 @@ type fakeStore struct {
 	corruptDispatchStartReceipt        func(*DispatchStartPermit)
 	dispatchStartTransitions           int
 	blockTransitions                   int
+	// trustedNow is the store's own transaction clock. Like the Session
+	// store, the fake keeps a claimed attempt open until trustedNow reaches
+	// its permit deadline plus DispatchStartGrace; zero never reaches it.
+	trustedNow time.Time
+}
+
+// claimedStartOpen reports whether the active attempt has a start claim the
+// store must still treat as possibly reaching its provider.
+func (store *fakeStore) claimedStartOpen() bool {
+	effect := store.snapshot.ActiveEffect
+	if effect == nil || effect.LastDispatch == nil || effect.LastDispatch.Start == nil {
+		return false
+	}
+	return store.trustedNow.IsZero() || !dispatchStartGraceElapsed(effect.LastDispatch, store.trustedNow)
 }
 
 type receiptRouteCorruption uint8
@@ -1264,7 +1278,7 @@ func (store *fakeStore) MarkDispatched(ctx context.Context, command MarkDispatch
 	if command.PreparationPermit.DispatchAttempt != store.snapshot.ActiveEffect.DispatchAttempt+1 {
 		return DispatchPermit{}, ErrStaleGeneration
 	}
-	if store.snapshot.ActiveEffect.LastDispatch != nil && store.snapshot.ActiveEffect.LastDispatch.Start != nil {
+	if store.claimedStartOpen() {
 		return DispatchPermit{}, ErrDispatchAlreadyStarted
 	}
 	if store.retryPreparedAttempt != 0 && store.retryPreparedAttempt != command.PreparationPermit.DispatchAttempt {
@@ -1390,7 +1404,7 @@ func (store *fakeStore) PrepareRetry(ctx context.Context, command PrepareRetryCo
 	if store.snapshot.ActiveEffect == nil {
 		return EffectPreparationPermit{}, ErrInvalidEffectState
 	}
-	if store.snapshot.ActiveEffect.LastDispatch != nil && store.snapshot.ActiveEffect.LastDispatch.Start != nil {
+	if store.claimedStartOpen() {
 		return EffectPreparationPermit{}, ErrDispatchAlreadyStarted
 	}
 	if command.Snapshot.EventSequence != store.snapshot.EventSequence || command.Snapshot.Generations != store.snapshot.Generations ||
@@ -1444,7 +1458,7 @@ func (store *fakeStore) SettleRecovery(ctx context.Context, command SettleRecove
 	if store.snapshot.ActiveEffect == nil {
 		return SettlementReceipt{}, ErrInvalidEffectState
 	}
-	if command.Kind == RecoverySettlementInterrupted && store.snapshot.ActiveEffect.LastDispatch != nil && store.snapshot.ActiveEffect.LastDispatch.Start != nil {
+	if command.Kind == RecoverySettlementInterrupted && store.claimedStartOpen() {
 		return SettlementReceipt{}, ErrDispatchAlreadyStarted
 	}
 	if command.Snapshot.EventSequence != store.snapshot.EventSequence || command.Snapshot.Generations != store.snapshot.Generations ||
@@ -1549,7 +1563,7 @@ func (store *fakeStore) BlockEffect(ctx context.Context, command BlockCommand) (
 	if store.snapshot.ActiveEffect == nil || store.snapshot.ActiveEffect.State != EffectDispatched {
 		return BlockReceipt{}, ErrInvalidEffectState
 	}
-	if store.snapshot.ActiveEffect.LastDispatch != nil && store.snapshot.ActiveEffect.LastDispatch.Start != nil {
+	if store.claimedStartOpen() {
 		return BlockReceipt{}, ErrDispatchAlreadyStarted
 	}
 	if command.Snapshot.EventSequence != store.snapshot.EventSequence || command.Snapshot.Generations != store.snapshot.Generations ||
