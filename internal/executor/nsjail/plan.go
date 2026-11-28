@@ -73,7 +73,8 @@ const (
 type ResourceLimits struct {
 	MemoryBytes      uint64
 	MaximumProcesses uint64
-	// Optional rlimit ceilings. Zero preserves the cgroup-aligned defaults.
+	// Optional rlimit ceilings. Zero AddressSpaceBytes leaves RLIMIT_AS
+	// unlimited; zero MaximumUserProcesses keeps the cgroup-aligned default.
 	// They never alter the authoritative cgroup memory or PID limits.
 	AddressSpaceBytes      uint64
 	MaximumUserProcesses   uint64
@@ -296,17 +297,19 @@ func (planner *Planner) Build(request Request) (LaunchPlan, error) {
 		return LaunchPlan{}, fmt.Errorf("%w: only isolated network mode is implemented", ErrInvalidRequest)
 	}
 	limits := request.Resources
+	// RLIMIT_AS caps virtual address space, not resident memory. Go and V8
+	// runtimes reserve far more address space than they touch, so a
+	// memory-sized default kills sandboxd at startup; cgroup memory.max with
+	// zero swap is the authoritative memory ceiling. Zero therefore means
+	// unlimited, and only an explicit value applies a numeric RLIMIT_AS.
 	addressSpace := limits.AddressSpaceBytes
-	if addressSpace == 0 {
-		addressSpace = limits.MemoryBytes
-	}
 	userProcesses := limits.MaximumUserProcesses
 	if userProcesses == 0 {
 		userProcesses = limits.MaximumProcesses
 	}
 	if limits.MemoryBytes == 0 || limits.MemoryBytes > 1<<50 ||
 		limits.MaximumProcesses == 0 || limits.MaximumProcesses > 1<<20 ||
-		addressSpace < limits.MemoryBytes || addressSpace > 1<<50 ||
+		(addressSpace != 0 && addressSpace < limits.MemoryBytes) || addressSpace > 1<<50 ||
 		userProcesses < limits.MaximumProcesses || userProcesses > 1<<20 ||
 		limits.CPUMillisPerSecond == 0 || limits.CPUMillisPerSecond > 1_000_000 ||
 		limits.ScratchBytes == 0 || limits.ScratchBytes > 1<<50 ||
@@ -357,7 +360,11 @@ func (planner *Planner) Build(request Request) (LaunchPlan, error) {
 	_, _ = configuration.WriteString("daemon: false\nkeep_env: false\nkeep_caps: false\ndisable_no_new_privs: false\n")
 	_, _ = configuration.WriteString("skip_setsid: false\nforward_signals: false\n")
 	_, _ = fmt.Fprintf(&configuration, "pass_fd: %d\n", handshakeNonceFD)
-	_, _ = fmt.Fprintf(&configuration, "rlimit_as: %d\nrlimit_as_type: VALUE\n", (addressSpace+mebibyte-1)/mebibyte)
+	if addressSpace == 0 {
+		_, _ = configuration.WriteString("rlimit_as_type: INF\n")
+	} else {
+		_, _ = fmt.Fprintf(&configuration, "rlimit_as: %d\nrlimit_as_type: VALUE\n", (addressSpace+mebibyte-1)/mebibyte)
+	}
 	_, _ = configuration.WriteString("rlimit_core: 0\nrlimit_core_type: VALUE\n")
 	_, _ = fmt.Fprintf(&configuration, "rlimit_cpu: %d\nrlimit_cpu_type: VALUE\n", limits.MaximumLifetimeSeconds)
 	_, _ = fmt.Fprintf(&configuration, "rlimit_fsize: %d\nrlimit_fsize_type: VALUE\n", limits.MaximumFileBytes/mebibyte)
