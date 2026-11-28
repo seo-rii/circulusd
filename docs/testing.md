@@ -4,8 +4,9 @@ This page lists the test suites in this repository and how to run each one. It
 also explains how to regenerate checked-in fixtures, protobuf output and pinned
 digests. Run commands from the repository root unless a section says otherwise.
 
-No hosted CI configuration is checked in. The suites below are run locally, and
-the results recorded in [`acceptance.md`](acceptance.md) come from local runs.
+GitHub Actions runs most of the suites below on every pull request (see
+[Continuous integration](#continuous-integration)). The results recorded in
+[`acceptance.md`](acceptance.md) come from local runs.
 
 ## Toolchain
 
@@ -46,6 +47,24 @@ git diff --check
 ```
 
 Those records run `pnpm check` and `pnpm lint` alongside it.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and on every push to
+`main`, on GitHub-hosted `ubuntu-24.04` runners as a non-root user. It has four
+parallel jobs. `go` runs `go build`, `go vet`, a `gofmt -l` check and
+`go test -race ./...` with the toolchain from the `go.mod` `toolchain`
+directive. `node` uses the Node.js version in `.tool-versions` and the pnpm
+version in `packageManager`, and runs `pnpm install --frozen-lockfile`,
+`pnpm check`, `pnpm lint`, `pnpm test`, `check:rpc-digests` and the four
+Node script tests. `contracts` installs Python 3.12, pinned `protobuf` and
+`jsonschema`, and protoc 3.21.12 from the protobuf release archive (checked
+against a pinned SHA-256), and runs the contract checker, its tests and the two
+Python script tests. `helm` runs `helm lint` and `helm template` for both chart
+profiles. The `node` and `contracts` jobs fail if a step leaves a change in
+`git status`.
+CI does not run `native-rpc-output-gate.test.mjs`, the opt-in live gates, fuzzing
+or the native celld Rust build.
 
 ## Go
 
