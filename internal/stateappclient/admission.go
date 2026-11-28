@@ -3,11 +3,9 @@ package stateappclient
 import (
 	"context"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/identity"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -67,7 +65,7 @@ func (client *Client) AdmitSessionTurn(ctx context.Context, request AdmitSession
 	if request.ExpectedAuthorizationGeneration < 1 || request.ExpectedAuthorizationGeneration > maximumSharedInteger ||
 		request.ExpectedEventSequence >= maximumSharedInteger || request.TurnLeaseGeneration < 1 || request.TurnLeaseGeneration > maximumSharedInteger ||
 		request.LeaseExpiresAt < 1 || request.LeaseExpiresAt > maximumSharedInteger ||
-		request.CommandID == "" || len(request.CommandID) > 256 || !utf8.ValidString(request.CommandID) || !norm.NFC.IsNormalString(request.CommandID) ||
+		request.CommandID == "" || len(request.CommandID) > 256 || !canonical.IsCanonicalText(request.CommandID) ||
 		!digestPattern.MatchString(request.InputDigest) || !digestPattern.MatchString(request.RequestDigest) || !digestPattern.MatchString(request.IdempotencyKeyDigest) {
 		return fail, ErrInvalidRequest
 	}

@@ -1,6 +1,7 @@
 package canonical
 
 import (
+	"bytes"
 	"errors"
 	"math/rand/v2"
 	"strings"
@@ -221,6 +222,38 @@ func TestNormalizeNFCPreservesPinnedProtocolVectors(t *testing.T) {
 		got, err := NormalizeNFC(input)
 		if err != nil || got != want {
 			t.Errorf("%s: NormalizeNFC() = %q, %v; want %q", vector.Name, got, err, want)
+		}
+	}
+}
+
+// TestIsCanonicalTextAcceptsExactlyWhatEncodeKeeps checks that IsCanonicalText
+// accepts text exactly when Encode accepts it and leaves it unchanged.
+func TestIsCanonicalTextAcceptsExactlyWhatEncodeKeeps(t *testing.T) {
+	t.Parallel()
+
+	accepted := []string{"", "circulusd.hash", "é", "각", "á" + strings.Repeat("́", 29)}
+	rejected := []string{"é", "Å", "각", "a\xff", "a" + strings.Repeat("́", 31)}
+	for _, text := range xtextNonEquivalentNFC {
+		rejected = append(rejected, text)
+	}
+	for _, vector := range loadCanonicalTextFixture(t).Text {
+		if input := string(mustDecodeHex(t, vector.InputHex)); vector.Decode == "accept" {
+			accepted = append(accepted, input)
+		} else {
+			rejected = append(rejected, input)
+		}
+	}
+	for _, text := range accepted {
+		if !IsCanonicalText(text) {
+			t.Errorf("IsCanonicalText(%+q) = false, want true", text)
+		}
+		if encoded, err := Encode(text, DefaultOptions()); err != nil || !bytes.Equal(encoded[len(encoded)-len(text):], []byte(text)) {
+			t.Errorf("Encode(%+q) = %x, %v, want the text unchanged", text, encoded, err)
+		}
+	}
+	for _, text := range rejected {
+		if IsCanonicalText(text) {
+			t.Errorf("IsCanonicalText(%+q) = true, want false", text)
 		}
 	}
 }

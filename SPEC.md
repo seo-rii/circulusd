@@ -1,12 +1,42 @@
 # 오프라인 멀티테넌트 Pi 에이전트 플랫폼 기술 스펙
 
-- **문서 상태:** Draft v0.3 (구현 진행 중 계속 개정)
-- **기준일:** 2026-08-22
-- **최종 개정일:** 2026-10-14. 기준일 이후의 개별 개정 이력은 `git log -- SPEC.md`를 기준으로 한다.
-- **개정 사유:** v0.2 설계 리뷰 반영
+- **문서 상태:** Draft v0.3.1 (구현 진행 중 계속 개정)
+- **기준일:** 2026-11-28
+- **최종 개정일:** 2026-11-28. 기준일 이후의 개별 개정 이력은 `git log -- SPEC.md`를 기준으로 한다.
+- **개정 사유:** v0.3 구현 기준선의 결정 기록(ADR-001~010, ADR-015)을 본문에 병합하고 2026-11-27 검토(`docs/review-2026-11-27.md` A절)를 반영
 - **배포 형태:** 완전 오프라인 셀프호스팅
 - **핵심 기술:** Pi Agent Core, stock workerd, celld, Computer-inspired Workspace, sandboxd, NsJail, Docker, Firecracker
 - **주요 목표:** 사용자별 Pi 및 extension lifecycle 완전 분리, 선택형 실행 환경, 간단한 설치, 확장 가능한 MCP·바이너리 연동
+
+### v0.3.1 주요 변경점
+
+v0.3.1은 v0.3 구현 기준선에서 이미 채택된 결정을 본문에 반영하는 개정이다. 새 wire 계약을 도입하지 않으며, 본문과 결정 기록이 다르면 이 개정 이후의 본문을 따른다.
+
+- AgentEngine 계약을 `startTurn`/`resumeTurn` iterator에서 engine-step grant 아래의 `step()` 한 번 = durable boundary 하나로 교체하고, `AgentCheckpoint`에 genesis, `checkpointSequence`, predecessor digest를 추가 (§9.2, [ADR-001])
+- TurnAuthority 발급·갱신 주체를 Session DO로 고정 (§9.4, §29.2, §29.7)
+- turn status 6종과 effect state 5종(`blocked` 포함)을 분리하고 각각의 전이표를 정의 (§15.3–15.4, [ADR-003])
+- 불변 `policySnapshotDigest`와 즉시 회전하는 `authorizationGeneration`/`emergencyOverlayDigest`로 `policyGeneration`을 대체 (§12.1, §15.2, §29, [ADR-008])
+- dispatch permit과 single-start claim을 effect sandwich에 명시 (§33.2, §35.1, [ADR-002])
+- invocation ledger 상태 × replay policy × start claim 전체 복구 결정표와 시작 유예(start grace)를 정의하고 용어를 `absent`로 통일 (§35.4, §35.7, §49.3)
+- GC를 guard record, protect-before-reference, two-epoch 삭제로 교체 (§16.4, [ADR-007])
+- structured digest의 deterministic CBOR profile과 Unicode 15.0.0 고정 NFC를 명시 (§17.4.1, [ADR-006], [ADR-015])
+- workspace write lease를 invocation 결속·갱신·최대 보유 시간·strict FIFO 모델로 교체 (§18.1–18.4, [ADR-005], [ADR-009])
+- turn queue의 strict FIFO 규칙을 명시하고, 설정 schema에 없는 `sessions.concurrentTurnPolicy`와 `sandboxScope: workspace`를 예약으로 표시 (§25, §34.1)
+- `needs_confirmation`이 terminal이 아님을 명시 (§34.4)
+- §45 설정 예시를 parser가 받는 완전한 문서로 교체하고 기본값이 없음을 명시. §46은 §45를 참조 (§45, §46)
+- 공개 오류 모델(code ↔ HTTP status)과 SSE 이벤트 이름을 구현과 일치시킴 (§36.6, §36.13, [ADR-010])
+
+[ADR-001]: docs/architecture/decisions.md#adr-001-agent-execution-ends-at-every-durable-boundary
+[ADR-002]: docs/architecture/decisions.md#adr-002-session-do-issues-an-opaque-dispatch-permit
+[ADR-003]: docs/architecture/decisions.md#adr-003-turn-status-and-effect-state-are-separate
+[ADR-004]: docs/architecture/decisions.md#adr-004-composite-operations-flatten-to-sequential-leaf-effects
+[ADR-005]: docs/architecture/decisions.md#adr-005-workspace-leases-are-invocation-bound-and-renewable
+[ADR-006]: docs/architecture/decisions.md#adr-006-structured-digests-use-deterministic-cbor
+[ADR-007]: docs/architecture/decisions.md#adr-007-gc-uses-protect-before-reference-and-two-epoch-deletion
+[ADR-008]: docs/architecture/decisions.md#adr-008-immutable-policy-and-live-emergency-fencing-are-distinct
+[ADR-009]: docs/architecture/decisions.md#adr-009-authority-local-queues-are-strict-fifo
+[ADR-010]: docs/architecture/decisions.md#adr-010-public-idempotency-is-durable-and-scoped
+[ADR-015]: docs/architecture/decisions.md#adr-015-json-numbers-reach-canonical-cbor-only-through-versioned-wrappers
 
 ### v0.3 주요 변경점
 
@@ -249,11 +279,13 @@ Pi AgentEngine
 | Workspace Commit | base revision, mutation set, invocation ID를 검증해 새 revision을 만드는 원자적 변경 |
 | Invocation Ledger | 동일 invocation의 외부 commit 중복 적용을 막고 이전 결과를 조회하는 durable 기록 |
 | Stable Broker Binding | Pi Worker에 주입되는 장기 수명의 RPC binding; bearer secret이 아님 |
-| Turn Authority | 현재 turn/placement/policy generation에 묶인 짧은 권한 객체 |
+| Turn Authority | Session DO가 발급하며 현재 turn lease/placement/authorization generation에 묶인 짧은 opaque 권한 객체 |
 | Capability | 특정 주체가 제한된 서비스 동작을 수행하도록 하는 권한 모델의 총칭 |
 | Broker | authority를 검증하고 실제 서비스 호출을 중개하는 플랫폼 구성요소 |
 | Fencing Generation | stale owner/worker/sandbox의 늦은 write를 거부하기 위한 단조 증가 generation |
-| AgentEvent | AgentEngine이 SessionHost에 전달하는 이벤트 단위; durable event와 ephemeral event로 구분 |
+| Engine Step | committed checkpoint 하나와 미소비 settlement 최대 하나를 입력으로 durable boundary 하나를 반환하는 AgentEngine 호출 단위 |
+| Dispatch Permit | Session DO가 dispatch attempt를 durable하게 기록한 뒤 발급하는, 외부 I/O admission용 opaque 권한 |
+| Start Claim | broker가 provider I/O 직전에 소비하는, dispatch attempt당 한 번만 성립하는 durable 시작 기록 |
 | AgentCheckpoint | turn durable program counter의 engine-opaque payload와 플랫폼 소유 envelope |
 | Read-only Invocation | write lease 없이 고정 revision snapshot에서 실행되는 native 실행 경로 |
 
@@ -607,14 +639,26 @@ AgentEngine.step()
 
 Pi runtime은 별도의 authoritative operation journal을 유지해서는 안 된다.
 
-권장 interface:
+규범 interface([ADR-001]):
 
 ```ts
 interface AgentEngine {
-  startTurn(ctx: StartTurnContext): AsyncIterable<AgentEvent>;
-  resumeTurn(ctx: ResumeTurnContext): AsyncIterable<AgentEvent>;
+  step(context: EngineStepContext): Promise<EngineStepResult>;
   abortTurn(turnId: string): Promise<void>;
 }
+
+interface EngineStepContext {
+  authority: OpaqueTurnAuthority;      // engine-step grant에 결속된 opaque handle
+  checkpoint: AgentCheckpoint;         // Session DO에 commit된 최신 checkpoint
+  settlement?: EngineSettlement;       // 아직 소비되지 않은 effect settlement, 최대 1개
+  emitDelta?: (delta: NormalizedValue) => void | Promise<void>;  // ephemeral 출력
+}
+
+type EngineStepResult =
+  | { kind: "checkpoint"; checkpoint: AgentCheckpoint }
+  | { kind: "effect_request"; checkpoint: AgentCheckpoint; request: EffectIntent }
+  | { kind: "turn_complete"; checkpoint: AgentCheckpoint; result: TurnResult }
+  | { kind: "turn_error"; checkpoint: AgentCheckpoint; error: AgentError };
 ```
 
 초기 구현체:
@@ -631,54 +675,66 @@ PiAgentHarnessEngine
 
 단, 이 경우에도 플랫폼의 별도 turn program counter와 AgentHarness program counter를 동시에 authoritative하게 유지해서는 안 된다. Session DO/SessionStorage가 하나의 transaction domain으로 동작하도록 adapter를 재설계해야 한다.
 
-#### 9.2.1 AgentEvent와 커밋 프로토콜
+#### 9.2.1 Engine step과 커밋 프로토콜
 
-AgentEngine과 SessionHost 사이의 이벤트 스트림은 다음 discriminated union을 기본으로 한다.
+engine 호출 하나는 committed checkpoint 하나와 미소비 settlement 최대 하나를 소비하고, durable boundary 정확히 하나를 반환한 뒤 끝난다. 외부 I/O를 사이에 두고 suspend된 iterator는 남지 않는다.
 
-```ts
-type AgentEvent =
-  | { type: "model_request"; request: ModelRequestIntent }
-  | { type: "tool_request"; request: ToolRequestIntent }
-  | { type: "assistant_delta"; delta: unknown }
-  | { type: "checkpoint"; checkpoint: AgentCheckpoint }
-  | { type: "turn_complete"; result: TurnResult }
-  | { type: "turn_error"; error: AgentError };
+```text
+SessionHost                           Session DO
+    │ AcquireEngineStep ────────────────▶ │ active effect가 없거나 settled인지 확인
+    │ ◀──── engine-step grant             │ + committed checkpoint + 미소비 settlement
+    │ AgentEngine.step()                  │
+    │   (ephemeral delta stream)          │
+    │ CommitEngineEvent(boundary) ──────▶ │ 하나의 transaction으로 commit
+    │ ◀──── committed event sequence      │ (+ prepared effect, preparation permit)
 ```
 
-`StartTurnContext`/`ResumeTurnContext`는 최소한 opaque TurnAuthority, 현재 AgentCheckpoint, 직전에 settle된 effect 결과를 포함한다.
+규칙(MUST):
 
-커밋 규칙(MUST):
-
-- `model_request`, `tool_request`, `checkpoint`, `turn_complete`, `turn_error`는 durable event다. SessionHost는 해당 event를 Session DO에 commit 완료하기 전까지 iterator의 다음 event를 요청해서는 안 된다. AsyncIterable의 pull 시점이 곧 backpressure 경계다.
-- `assistant_delta`는 ephemeral이며 durable commit 없이 client stream으로 전달할 수 있다.
-- durable commit 실패 시 SessionHost는 iteration을 중단하고 `abortTurn`을 호출한다. AgentEngine은 임의 시점의 iteration 중단을 가정해야 하며, 이는 §11.2의 replay semantics와 동일하다.
-- AgentEngine은 하나의 external intent(`model_request`/`tool_request`)를 emit한 뒤 그 settlement 결과를 입력으로 받기 전까지 추가 external intent를 emit해서는 안 된다. 이것이 §15.3 순차 effect 불변식의 engine-side 표현이다.
+- SessionHost는 step 전에 Session DO에서 engine-step grant를 받는다. grant는 tenant, user, session, turn, turn lease·placement·authorization generation, `policySnapshotDigest`, `emergencyOverlayDigest`, expected event sequence, 입력 checkpoint digest, step budget, deadline에 결속된다. Session DO만 grant를 발급한다.
+- active effect가 `prepared`, `dispatched`, `externally_committed`, `blocked` 중 하나이면 grant를 발급하지 않는다. 다음 step은 그 effect가 `settled`가 된 뒤에만 시작한다.
+- step budget의 durable boundary 수는 1로 고정한다. ephemeral delta는 budget의 바이트 한도 안에서 boundary commit 전에 client stream으로 보낼 수 있지만 durable state가 아니며 복구 근거가 되지 않는다.
+- `CommitEngineEvent`는 grant, expected event sequence, checkpoint chain을 대조한 뒤 다음을 하나의 Session DO transaction으로 commit한다: settlement 소비 기록, 다음 checkpoint, 이전 active effect 해제, 그리고 `effect_request`이면 다음 effect의 `prepared` 기록과 preparation permit 발급. 이 transaction 전에 crash하면 같은 settlement가 다시 주입되고, 이후에 crash하면 다시 주입되지 않는다.
+- commit이 거부되거나 grant가 만료되면 그 step의 출력은 아무 효과도 남기지 않는다. SessionHost는 새 grant로 같은 committed checkpoint에서 step을 다시 수행한다. AgentEngine은 step이 임의 시점에 폐기될 수 있다고 가정해야 하며, 이는 §11.2의 replay semantics와 같다.
+- AgentEngine은 한 step에서 external intent를 최대 하나(`effect_request`)만 반환한다. 그 settlement를 입력으로 받기 전까지 다음 intent를 만들 수 없다. 이것이 §15.3 순차 effect 불변식의 engine-side 표현이다.
+- 대기 중인 tool call과 lifecycle 위치는 checkpoint bytes에 기록한다. adapter 내부에서 upstream iterator를 쓸 수 있으나 step 경계를 넘어 유지해서는 안 된다.
+- `abortTurn`은 best-effort 실행 중단 신호다. durable abort authority는 Session DO다(§34.4).
 
 #### 9.2.2 AgentCheckpoint
 
 ```ts
 interface AgentCheckpoint {
+  kind: "genesis" | "engine";
   engineKind: "low-level" | "agent-harness";
   adapterAbiVersion: number;
   checkpointSchemaVersion: number;
   runtimeRevisionDigest: string;
+  sessionId: string;
+  turnId: string;
 
-  payload: unknown;          // engine-opaque
+  checkpointSequence: number;        // genesis는 0, engine은 직전 + 1
+  predecessorDigest: string | null;  // genesis는 null, engine은 필수
+
+  payloadEncoding: "protobuf" | "canonical-cbor" | "opaque-v1";
+  payload: Uint8Array;               // engine-opaque bytes
   payloadDigest: string;
 }
 ```
 
-- payload는 engine-opaque지만 envelope(위 필드)은 플랫폼이 소유한다.
+- payload는 engine-opaque지만 envelope(위 필드)은 플랫폼이 소유한다. payload는 encoding과 digest를 가진 bytes이며 임의의 class instance가 아니다.
+- accept된 turn은 항상 플랫폼이 만든 genesis checkpoint(`checkpointSequence = 0`, `predecessorDigest = null`)를 받는다. genesis는 turn admission과 같은 transaction으로 commit한다.
+- engine checkpoint는 `checkpointSequence`를 정확히 1 증가시키고 `predecessorDigest`로 직전 checkpoint의 digest를 가리키며 session, turn, runtime revision, adapter ABI, schema version에 결속된다. 하나라도 어긋나면 commit을 거부한다.
 - Session DO는 checkpoint를 turn state 전이와 같은 transaction으로 저장한다.
-- resume 시 envelope의 `runtimeRevisionDigest`/`adapterAbiVersion`/`checkpointSchemaVersion`이 현재 active runtime identity와 호환되지 않으면 resume을 거부하고 turn을 `failed` 또는 `needs_confirmation`으로 종료한다. Runtime 전환은 turn 경계에서만 일어나므로(§12.3) 정상 경로에서는 발생하지 않는다.
+- step 시 envelope의 `runtimeRevisionDigest`/`adapterAbiVersion`/`checkpointSchemaVersion`이 현재 active runtime identity와 호환되지 않으면 step을 거부하고 turn을 `failed`로 전이한다. Runtime 전환은 turn 경계에서만 일어나므로(§12.3) 정상 경로에서는 발생하지 않는다.
 - `checkpointSchemaVersion` 변경은 adapter ABI 변경으로 취급하며 §50.3 compatibility gate 대상이다.
 
 #### 9.2.3 병렬 tool call의 직렬화
 
 v0.3의 durable 실행 모델은 turn당 **한 시점에 최대 하나의 in-flight external effect**만 허용한다(§15.3, §35).
 
-- model 응답이 복수 tool call을 포함하면 adapter는 model이 제시한 순서대로 결정적으로 직렬화하여 하나씩 `tool_request`로 emit한다. 대기 중인 tool call 목록은 checkpoint의 일부로 durable하게 유지한다.
-- 각 tool 결과가 settle된 뒤에만 다음 tool_request가 admission된다.
+- model 응답이 복수 tool call을 포함하면 adapter는 model이 제시한 순서대로 결정적으로 직렬화하여 step마다 하나씩 `effect_request`로 반환한다. 대기 중인 tool call 목록은 checkpoint의 일부로 durable하게 유지한다.
+- 각 tool 결과가 settle된 뒤에만 다음 `effect_request`가 admission된다.
+- hook이나 tool handler 안의 연쇄 호출(composite operation)도 같은 규칙을 따른다. composite tool은 checkpoint된 논리 흐름이며 step마다 child effect 하나 또는 최종 결과를 반환한다. child effect는 안정적인 parent operation ID와 ordinal을 가지며, crash 후 같은 checkpoint에서 다시 step하면 같은 parent operation ID와 ordinal의 effect를 다시 요청한다. external effect는 다른 raw broker를 재귀 호출할 수 없다. native command가 내부에서 network나 filesystem side effect를 숨길 수 있으면 그 command 전체가 leaf effect 하나이고, manifest replay policy가 그 위험 전체를 덮는다([ADR-004]).
 - Model Gateway는 provider 응답의 tool call 순서를 보존해야 하며, 순서 정보가 없는 provider 형식에는 안정 정렬 규칙을 적용해 정규화한다.
 - 병렬 effect 실행은 복수 active effect, per-effect settlement, workspace write lease 상호작용을 정의하는 명시적 스펙 개정 없이 도입해서는 안 된다.
 
@@ -726,23 +782,9 @@ Worker Loader가 노출하는 resource limit과 별개로, `agentd`는 workerd p
 
 Worker `env`에는 15분 후 만료되는 bearer token을 고정 주입하지 않는다. `env`에는 stable broker stub만 존재한다.
 
-turn 시작 시 SessionHost가 opaque `TurnAuthority`를 생성하거나 Broker에서 발급받아 AgentEngine 호출 context에 전달한다.
+turn admission 시 Session DO가 opaque `TurnAuthority`를 발급한다. SessionHost는 이를 받아 engine-step grant와 함께 AgentEngine 호출 context에 전달할 뿐이며, authority를 생성하거나 갱신할 수 없다. 갱신도 Session DO가 수행한다(§29.7). claims 스키마는 §29.2 하나만 정의한다.
 
-```ts
-interface TurnAuthorityClaims {
-  sessionId: string;
-  turnId: string;
-  runtimeRevision: string;
-
-  turnLeaseGeneration: number;
-  placementGeneration: number;
-  policyGeneration: number;
-
-  deadline: number;
-}
-```
-
-Extension은 raw claims를 수정할 수 없어야 한다. Broker는 각 호출에서 현재 generation과 deadline을 확인한다.
+Extension과 SessionHost는 raw claims를 읽거나 수정할 수 없어야 한다. Broker는 각 호출에서 현재 generation, digest, 만료 시각을 확인한다(§29.3).
 
 ### 9.5 Pi Worker는 authoritative state가 아니다
 
@@ -758,7 +800,7 @@ Pi Worker는 언제든 종료되거나 다른 `agentd`에서 다시 만들어질
 - extension persistent state
 - workspace 파일
 - 실행 backend 선택
-- policy generation
+- `policySnapshotDigest`, `authorizationGeneration`, `emergencyOverlayDigest`
 - 완료된 tool invocation 결과
 
 ### 9.6 Worker cold start
@@ -1020,8 +1062,10 @@ runtimeRevision:
 
   configurationDigest: sha256:...
   executionEnvironmentRequirementDigest: sha256:...
-  policyGeneration: 17
+  policySnapshotDigest: sha256:...
 ```
+
+Runtime Revision은 불변 `policySnapshotDigest`만 담는다. 즉시 회전해야 하는 `authorizationGeneration`과 `emergencyOverlayDigest`는 Runtime Revision이 아니라 Session state에 둔다(§15.2, §29.4, [ADR-008]).
 
 Worker Loader cache identity는 `id`가 아니라 digest/ABI/compatibility를 포함한 runtime identity digest에서 계산한다.
 
@@ -1377,7 +1421,10 @@ interface SessionState {
   latestSettledTurn?: string;
 
   placementGeneration: number;
-  policyGeneration: number;
+  sandboxGeneration: number;
+  policySnapshotDigest: string;      // active Runtime Revision의 불변 policy snapshot
+  authorizationGeneration: number;   // 즉시 회전하는 fencing 축(§29.4)
+  emergencyOverlayDigest: string;    // 현재 emergency overlay
 }
 ```
 
@@ -1396,32 +1443,49 @@ Session DO 책임:
 
 ### 15.3 Turn State
 
+Turn status와 effect state는 서로 독립된 축이다([ADR-003]). turn status는 turn의 admission과 종결만 나타내고, turn 안의 진행 위치는 committed checkpoint(§9.2.2)와 active effect의 state(§15.4)로 나타낸다. 두 축을 섞은 단일 enum을 두지 않는다.
+
 ```ts
 interface TurnState {
   turnId: string;
   sequence: number;
-  state:
-    | "accepted"
-    | "model_prepared"
-    | "model_inflight"
-    | "model_settled"
-    | "tool_prepared"
-    | "tool_inflight"
-    | "tool_externally_committed"
-    | "checkpointed"
+  enqueueSequence: number;      // Session DO가 할당하는 단조 증가 FIFO 순번(§34.1)
+  status:
+    | "queued"
+    | "active"
+    | "needs_confirmation"
     | "completed"
     | "failed"
-    | "needs_confirmation";
+    | "aborted";
 
   lease: TurnLease;
   activeEffectId?: string;
   checkpoint: AgentCheckpoint;
+  abortRequested: boolean;
 }
 ```
 
+`completed`, `failed`, `aborted`만 terminal이다. `needs_confirmation`은 terminal이 아니며, 해소될 때까지 그 turn이 session의 유일한 active turn으로 남아 이후 turn의 activation을 막는다.
+
+Turn status 전이:
+
+| 현재 | 다음 | 조건 |
+|---|---|---|
+| (admission) | `active` | active turn이 없고 queue가 비어 있음. genesis checkpoint와 같은 transaction으로 commit |
+| (admission) | `queued` | active turn 또는 앞선 queued turn이 있음 |
+| `queued` | `active` | FIFO head이고 active turn이 없음 |
+| `queued` | `aborted` | head 처리 시점에 취소됐거나 turn lease가 activation 전에 만료됨. 같은 transaction에서 건너뛰고 다음 head를 평가 |
+| `active` | `completed` | `turn_complete` boundary commit. active effect 없음 |
+| `active` | `failed` | `turn_error` boundary commit, 또는 checkpoint 호환성 실패(§9.2.2) |
+| `active` | `needs_confirmation` | active effect가 `blocked`로 전이(§15.4) |
+| `needs_confirmation` | `active` | blocked effect가 명시적 confirmed retry, 외부 증거, abandon 중 하나로 해소 |
+| `active`, `needs_confirmation` | `aborted` | abort가 요청됐고 active effect가 없거나 `settled`이며 그 settlement를 abort가 소비 |
+
+terminal status에서 다른 status로 가는 전이는 없다.
+
 TurnState 불변식:
 
-- `activeEffectId`는 최대 하나다. 하나의 turn에서 external effect는 한 시점에 최대 하나만 `prepared`와 `settled` 사이 상태에 있을 수 있다(순차 effect 불변식).
+- `activeEffectId`는 최대 하나다. 하나의 turn에서 external effect는 한 시점에 최대 하나만 `prepared`와 `settled` 사이 상태에 있을 수 있다(순차 effect 불변식). `settled`가 된 effect도 engine checkpoint 또는 abort가 그 settlement를 소비할 때까지 `activeEffectId`를 점유한다.
 - model 응답이 복수 tool call을 포함하면 §9.2.3의 규칙으로 직렬화하며, 대기 목록은 checkpoint에 durable하게 저장된다.
 - 병렬 effect가 필요해지는 경우 이 불변식과 §18의 write lease 모델을 함께 개정해야 한다.
 
@@ -1431,9 +1495,12 @@ TurnState 불변식:
 
 ```ts
 interface EffectRecord {
+  tenantId: string;
+  userId: string;
+  sessionId: string;
+  turnId: string;
   effectId: string;
   invocationId: string;
-  turnId: string;
 
   service:
     | "model"
@@ -1444,30 +1511,57 @@ interface EffectRecord {
     | "external-tool";
 
   operation: string;
+  parentOperationId?: string;   // composite operation의 child effect(§9.2.3)
+  ordinal?: number;
 
   state:
     | "prepared"
     | "dispatched"
     | "externally_committed"
-    | "settled"
-    | "unknown"
-    | "needs_confirmation";
+    | "blocked"
+    | "settled";
 
   replayPolicy: "safe" | "idempotency-key" | "never" | "confirm";
   requestDigest: string;
+  dispatchAttempt: number;      // dispatch permit을 발급할 때마다 1 증가
+
+  turnLeaseGeneration: number;
+  placementGeneration: number;
+  sandboxGeneration: number;
+  authorizationGeneration: number;
+  deadline: number;             // 현재 attempt의 dispatch permit admission deadline
 
   resultRef?: string;
   externalCommitId?: string;
   providerRequestId?: string;
-
-  turnLeaseGeneration: number;
-  placementGeneration: number;
 }
 ```
 
+`unknown`과 `needs_confirmation`은 effect state가 아니다. `dispatched` 자체가 "외부 I/O가 일어났을 수도 있다"를 뜻하며, 결과를 확정할 수 없는 경우는 replay policy에 따라 재시도, `blocked`, 또는 `interrupted_unknown` settlement로 처리한다(§35.7). settlement 종류는 `success`, `error`, `interrupted_unknown`, `abandoned`다.
+
+Effect state 전이:
+
+| 현재 | 다음 | 조건 |
+|---|---|---|
+| (engine) | `prepared` | `effect_request` boundary commit(§9.2.1). preparation permit 발급. 외부 I/O 권한 없음 |
+| `prepared` | `dispatched` | Session DO가 generation을 검증하고 다음 `dispatchAttempt`를 기록한 뒤 durable barrier를 지나 dispatch permit을 발급(§35.1.1) |
+| `prepared` | `settled` | dispatch 전 validation 실패, 취소, abort. dispatch permit이 존재한 적이 없으므로 `success`는 불가 |
+| `dispatched` | `externally_committed` | 외부 ledger의 `committed` fact 또는 provider commit 확인 |
+| `dispatched` | `settled` | dispatch한 broker가 결과를 받음, 외부 ledger의 `failed` fact, 또는 복구 결정의 `interrupted_unknown`(§35.7) |
+| `dispatched` | `dispatched`(attempt + 1) | `safe`/`idempotency-key` effect의 재시도 예약. invocation ID와 request digest는 유지 |
+| `dispatched` | `blocked` | `confirm` effect의 결과를 확정할 수 없음. turn은 `needs_confirmation` |
+| `blocked` | `dispatched`(attempt + 1) | 명시적 user confirmation 뒤의 retry만. abort가 요청된 turn에서는 불가 |
+| `blocked` | `externally_committed` | 외부 commit 증거 제출 |
+| `blocked` | `settled` | 명시적 abandon 또는 abort(`abandoned`) |
+| `externally_committed` | `settled` | settlement 기록. 외부 effect를 다시 실행하지 않음 |
+
+`settled`에서 다른 state로 가는 전이는 없다. 하나의 Session DO transaction은 settlement 소비, 다음 checkpoint commit, 이전 active effect 해제, 그리고 선택적으로 다음 effect 준비를 함께 기록한다(§9.2.1).
+
+`safe`와 `idempotency-key` 재시도는 invocation ID를 유지하고 dispatch attempt만 증가시킨다. `never` effect는 자동 replay 없이 `interrupted_unknown`으로 settle한다. `confirm` effect는 `blocked`가 되고 turn은 `needs_confirmation`으로 전이한다.
+
 Session DO transaction과 외부 서비스 transaction은 하나의 distributed transaction으로 가정하지 않는다. 복구는 effect state와 외부 invocation ledger를 조회하여 명시적으로 수행한다.
 
-Session DO의 durable single-start claim만 provider I/O를 시작할 수 있다. broker는
+Session DO의 durable single-start claim만 provider I/O를 시작할 수 있다(§35.1.2). broker는
 fresh claim을 검증한 뒤에만 위조 불가능한 process-local claimed-start 값을 만들어
 service adapter에 전달한다. Model/MCP/reference adapter의 subordinate ledger는
 immutable provider command와 provider acceptance/terminal fact만 소유하며 Session의
@@ -1623,9 +1717,11 @@ GC는 단순한 reference count에만 의존하지 않고 mark-and-sweep를 지�
 
 mark root:
 
-- active/previous Runtime Revision
+- active/candidate/previous Runtime Revision
 - Workspace current revision과 retained snapshot
-- live artifact reference
+- live artifact reference와 settle된 effect의 `resultRef`
+- 아직 정산되지 않은 blob upload reservation
+- 완료되지 않은 protection permit(아래)
 - installed Extension Revision
 - installed Execution Environment Revision
 - backup retention set
@@ -1641,10 +1737,46 @@ sweep 대상:
 
 GC는 active revision이나 in-flight workspace commit이 참조하는 object를 삭제해서는 안 된다.
 
+생성 시각 기반 grace만으로는 이 요구를 충족할 수 없다. 오래되어 현재 참조가 없는 blob을 동시에 진행 중인 Workspace commit이 dedup으로 다시 참조하면, grace는 그 blob을 보호하지 못한다. 따라서 GC는 다음 guard 모델을 사용한다([ADR-007]).
+
+#### 16.4.1 Guard record
+
+모든 blob과 tree object는 tenant 범위의 guard record를 가진다.
+
+```ts
+interface ObjectGuard {
+  tenantId: string;
+  digest: string;
+  generation: number;     // 모든 state 변경마다 증가
+  incarnation: number;    // 물리 object를 새로 쓸 때마다 증가
+  state: "live" | "candidate" | "deleting" | "deleted";
+}
+```
+
+#### 16.4.2 Protect-before-reference
+
+- 새 durable root(Workspace revision, artifact reference 등)가 digest를 참조하기 전에, writer는 guard에 대한 CAS로 protection permit을 얻어야 한다.
+- Workspace transaction은 참조와 permit ID를 함께 commit한다. 참조 commit 없이 남은 permit은 crash 뒤 reconciler가 완료 또는 폐기한다. 대기 중인 permit을 경과한 wall-clock 시간만으로 제거해서는 안 된다.
+- protection은 `candidate`를 `live`로 되돌린다. `deleting` 또는 `deleted` object의 protection은 `OBJECT_DELETING`으로 실패한다. caller는 immutable bytes를 복원하거나 다시 upload해 새 incarnation을 protect한 뒤에만 root commit을 재시도한다.
+
+#### 16.4.3 Two-epoch 삭제
+
+| 현재 | 다음 | 조건 |
+|---|---|---|
+| `live` | `candidate` | 완전한 root export를 가진 GC epoch에서 mark되지 않음 |
+| `candidate` | `live` | 이후 epoch의 mark 또는 protection 성공 |
+| `candidate` | `deleting` | 후보가 된 epoch보다 뒤의 epoch이고, 후보가 된 뒤 grace(최소 `workspaceBlobGcGrace`)가 지났고, 그 epoch의 두 번째 완전한 root export에서도 mark되지 않았으며, candidate generation에 대한 CAS가 성공 |
+| `deleting` | `deleted` | 물리 삭제 완료 |
+| `deleting` | `candidate` | 물리 삭제를 끝내지 못하고 deletion claim을 해제. generation과 incarnation 증가 |
+| `deleted` | `live` | bytes를 다시 upload하고 새 incarnation을 protect |
+
+- protection이 먼저 성공하면 deletion CAS가 실패한다. deletion이 먼저 성공하면 protection이 `OBJECT_DELETING`으로 실패한다. 두 경우 모두 커밋된 revision이 사라진 object를 가리키지 않는다.
+- GC epoch는 단조 증가한다. root export가 실패하거나 불완전한 partition은 그 epoch에서 sweep하지 않는다.
+
 GC 실행 규칙:
 
 - GC는 stop-the-world 없이 동작해야 한다. mark는 DO별 root set export(snapshot/cursor 기반의 일관 열거)를 수집해 수행한다.
-- enumeration 중 새로 생성된 참조는 생성 시각 기반 grace(최소 `workspaceBlobGcGrace`)로 sweep에서 보호한다.
+- enumeration 중 새로 생긴 참조는 §16.4.2의 protection으로 보호한다. grace는 two-epoch 삭제의 추가 조건일 뿐 보호 수단이 아니다.
 - 대규모 tenant에서는 mark를 tenant/파티션 단위 증분으로 수행할 수 있다.
 
 ## 17. Workspace Subsystem
@@ -1758,11 +1890,52 @@ Manifest 표현:
 
 Path 규칙(MUST):
 
-- path는 UTF-8이며 canonical form은 NFC다. 정규화 후 충돌하는 두 entry는 거부한다.
+- path는 UTF-8이며 canonical form은 §17.4.1의 canonical text(Unicode 15.0.0 고정 NFC)다. 정규화 후 충돌하는 두 entry는 거부한다.
 - workspace filesystem semantics는 case-sensitive를 canonical로 한다.
 - path 구성요소는 255 bytes, 전체 path는 4096 bytes를 상한으로 한다.
 - `.`/`..`/빈 구성요소를 포함한 path는 거부한다.
 - entry 수와 metadata 총량은 workspace quota(§15.7)에 포함한다.
+
+#### 17.4.1 Digest canonicalization
+
+raw file bytes는 `sha256(rawBytes)`로 주소화한다. 구조화된 값(manifest, tree object, request digest, checkpoint envelope 등)은 다음 structured digest를 사용한다([ADR-006]).
+
+```text
+sha256(
+  canonical-cbor([
+    "circulusd.hash",
+    1,
+    domain,          // 비어 있지 않은 canonical text
+    schemaVersion,   // 1..2^53−1
+    normalizedPayload
+  ])
+)
+```
+
+digest 문자열은 `sha256:` 뒤에 lowercase hexadecimal 64자다.
+
+Canonical CBOR profile(RFC 8949 Core Deterministic Encoding의 부분집합):
+
+| 항목 | 규칙 |
+|---|---|
+| 허용 type | `null`, `false`, `true`, integer, text string, byte string, array, map |
+| 거부 | floating-point(NaN, ±Infinity 포함), tag, 그 밖의 simple value, indefinite-length item, 최상위 값 뒤의 trailing byte |
+| integer | −(2^53−1)..2^53−1. 모든 integer와 length argument는 최단 인코딩. `-0` 거부 |
+| map key | text string만. canonical text 정규화 뒤 고유해야 하며 중복은 거부. entry는 encoded key의 길이, 그다음 bytewise 순으로 정렬(text key만 허용하므로 RFC 8949 Section 4.2.1의 bytewise 순서와 같다) |
+| text | 유효한 UTF-8이고 아래 canonical text 규칙을 따른다. encode는 정규화하고, decode는 이미 canonical이 아닌 text를 거부한다 |
+| 한도 | 기본 depth 64, encoded 16 MiB, item 1,000,000. 각 schema는 더 작은 한도를 둘 수 있다. digest framing은 payload에 허용된 depth를 줄이지 않는다 |
+| schema | unknown field 거부. schema가 집합으로 정의한 값은 UTF-8 bytes 순으로 정렬하고, sequence는 순서를 보존한다 |
+
+Canonical text:
+
+- canonical text는 Unicode 15.0.0으로 고정한 NFC다. runtime이 가진 Unicode 버전과 무관하게 같은 bytes를 만들어야 한다.
+- Unicode 15.0.0에서 미할당인 code point는 정규화 경계다. 구현은 그 code point 사이의 text만 정규화한다. Unicode 15.0.0보다 오래된 runtime은 canonical text를 만들 수 없으므로 거부한다.
+- 정규 분해(NFD) 기준으로 연속 non-starter(canonical combining class ≠ 0)가 30개를 넘는 text는 거부한다(UAX #15 Stream-Safe Text Format 한도). encode와 decode 모두 같은 규칙을 적용한다.
+- Go와 TypeScript 구현은 공유 golden vector로 같은 bytes를 만드는지 검증한다. 이 vector는 compatibility fixture로서 규범이다.
+
+JSON에서 온 값 중 safe integer가 아닌 number는 canonical CBOR에 직접 들어갈 수 없으며 versioned wrapper를 통해서만 들어간다([ADR-015]).
+
+Workspace tree entry는 inode, uid, gid, timestamp를 digest에 포함하지 않는다. mode는 file `0644` 또는 `0755`, directory `0755`, symlink `0777`로 정규화한다. flat 표현과 directory object 표현은 같은 logical root digest를 계산해야 한다.
 
 ### 17.5 `materialized-manifest` projection
 
@@ -1870,14 +2043,35 @@ Session C ─┘
 
 ### 18.1 Workspace write lease
 
+mutable lease는 하나의 invocation에 결속되고, 갱신 가능하며, 최대 보유 시간을 가진다([ADR-005]).
+
 ```ts
 interface WorkspaceWriteLease {
   leaseId: string;
+  workspaceId: string;
+  tenantId: string;
+  userId: string;
+  invocationId: string;
+  requestDigest: string;
+  effectId: string;
+  sessionId: string;
   sandboxId: string;
   backend: "nsjail" | "docker" | "firecracker";
   baseRevision: number;
-  generation: number;
+
+  leaseGeneration: number;
+  dispatchAttempt: number;
+  turnLeaseGeneration: number;
+  placementGeneration: number;
+  sandboxGeneration: number;
+  projectionGeneration: number;
+  authorizationGeneration: number;
+
+  issuedAt: number;
   expiresAt: number;
+  maximumHoldDeadline: number;
+  renewalSequence: number;
+  enqueueSequence: number;      // Workspace DO가 할당하는 단조 증가 FIFO 순번
 }
 ```
 
@@ -1890,6 +2084,26 @@ interface WorkspaceWriteLease {
 - stale generation의 commit은 거부
 - write conflict 자동 overwrite 금지
 
+획득(MUST):
+
+- lease 획득에는 현재 TurnAuthority와 그 effect의 현재 dispatch permit이 필요하다(§35.1.1). workspace와 tenant identity는 authority에서 얻고 요청 본문에서 받지 않는다.
+- 같은 invocation ID와 request digest의 획득 요청은 멱등이다. 다른 request digest는 거부한다.
+- 대기열은 Workspace DO가 할당한 `enqueueSequence`의 strict FIFO다([ADR-009]). timestamp나 caller priority는 순서를 정하지 않는다. queue token을 가진 재시도는 원래 위치를 유지하며 새 순번을 할당하지 않는다. 취소되었거나 timeout된 head는 transaction 안에서 건너뛴다.
+- read-only invocation은 writer queue에 들어가지 않는다(§18.6).
+
+갱신과 만료(MUST):
+
+- 갱신은 같은 현재 generation 집합에 대해 다음 `renewalSequence`(현재 + 1)만 받는다. 같은 sequence의 재시도는 같은 expiry를 반환하며 lease를 두 번 연장하지 않는다.
+- 갱신은 `maximumHoldDeadline`을 넘을 수 없다. 최대 보유 시간은 갱신에 의한 대기열 기아를 막는다.
+- 만료 뒤에는 대체 owner가 없더라도 갱신과 commit이 모두 실패한다. 재획득은 새 `leaseGeneration`과 새로 materialize한 projection을 사용한다.
+- lease 재획득만으로 재실행 권한이 생기지 않는다. 이미 dispatch된 effect는 여전히 replay policy와 §35.7 복구 결정을 따른다.
+- 갱신이 실패하면 executord는 stdin과 child process admission을 멈추고, process group 또는 cgroup을 취소하고, sandbox를 quarantine한다. process 정리가 늦어져도 generation fencing이 durable state를 보호한다.
+
+commit(MUST):
+
+- Workspace revision, invocation ledger 결과, lease 소비/해제는 하나의 Workspace DO transaction으로 commit한다.
+- Session settlement는 Workspace lease를 연장하지 않으며, lease 해제를 Session settlement 뒤로 미루지 않는다.
+
 Lease 획득 대기 정책:
 
 ```yaml
@@ -1898,25 +2112,25 @@ workspace:
   leaseAcquireTimeout: 120s
 ```
 
-- 대기 중 effect는 `prepared` 상태를 유지하고 client에는 ephemeral `tool.lease.waiting` 이벤트를 전달한다.
-- timeout 시 effect는 실패로 settle하며, 응답에는 현재 lease 보유 session 식별 정보를 포함할 수 있다(ACL 범위 내).
+- 대기 중 effect는 `dispatched` 상태지만 start claim(§35.1.2)을 소비하지 않았으므로 command 실행은 시작되지 않았다. client에는 ephemeral `tool.lease.waiting` 이벤트를 전달한다.
+- start claim 없이 lease 획득이 timeout되면 실행 전 실패가 확정된 것이므로 effect를 `error`로 settle한다. 응답에는 현재 lease 보유 session 식별 정보를 포함할 수 있다(ACL 범위 내).
 
 ### 18.2 Native mutation flow
 
 ```text
-1. Session DO: effect(prepared) 기록
-2. Workspace DO: write lease 획득 + base revision 고정
-3. sandbox에 snapshot/delta materialize
-4. Session DO: effect(dispatched)
-5. command/process 실행
-6. sandboxd가 post-exec manifest 생성
-7. mutation set + blob upload 준비
-8. Workspace DO commit(invocationId, requestDigest, baseRevision, generation)
-9. Workspace DO가 새 revision + invocation ledger를 하나의 transaction으로 기록
-10. workspaceCommitId 반환
-11. Session DO: effect(externally_committed → settled)
-12. write lease release
-13. Pi에 tool result 제공
+1. Session DO: effect(prepared) commit
+2. Session DO: effect(dispatched) + dispatch permit (§35.1.1)
+3. Workspace DO: dispatch permit으로 write lease 획득 + base revision 고정 (FIFO 대기 가능)
+4. sandbox에 snapshot/delta materialize (projection generation)
+5. broker: start claim 소비 (§35.1.2)
+6. command/process 실행. lease 만료 전 갱신
+7. sandboxd가 post-exec manifest 생성
+8. mutation set + blob upload 준비 (protect-before-reference, §16.4.2)
+9. Workspace DO commit(invocationId, requestDigest, baseRevision, leaseGeneration, protection permit)
+10. Workspace DO가 새 revision + invocation ledger + lease 소비/해제를 하나의 transaction으로 기록
+11. workspaceCommitId 반환
+12. Session DO: effect(externally_committed → settled)
+13. 다음 engine step에 tool result를 settlement로 제공
 ```
 
 ### 18.3 Invocation Ledger
@@ -1956,11 +2170,12 @@ Workspace DO commit 성공
 Session DO settlement 미기록
 ```
 
-복구 시 Session DO의 active effect가 `dispatched` 또는 `unknown`이고 service가 workspace라면 Workspace DO invocation ledger를 조회한다.
+복구 시 Session DO의 active effect가 `dispatched` 또는 `blocked`이고 service가 workspace라면 Workspace DO invocation ledger를 조회한다.
 
 - committed → `externally_committed`로 복구 후 settle
-- 없음 → replay policy에 따라 재실행 가능
-- 결과 불명/외부 system → `needs_confirmation` 가능
+- 그 밖의 결과 → §35.7 복구 결정표를 따른다
+
+ledger에 record가 없다는 판정(`absent`)은 원래 실행이 더 이상 commit할 수 없을 때에만 재실행 근거가 된다. 따라서 recovery actor는 `absent`를 근거로 재시도를 예약하기 전에 원래 attempt의 write lease가 만료되었거나 그 lease generation 또는 sandbox generation이 회전되었음을 확인해야 한다(MUST). 원래 sandbox가 유효한 lease로 아직 실행 중이면 `absent`는 "아직 commit하지 않았음"일 뿐이다.
 
 ### 18.5 Sandbox cache와 workspace write authority
 
@@ -2868,9 +3083,9 @@ execution:
 지원 값:
 
 - `auto`
-- `workspace`
 - `session`
 - `invocation`
+- `workspace` — **예약.** 설정 schema(§45)는 이 값을 받지 않는다. 재사용 sandbox에 남은 process와 미커밋 upperdir가 다음 invocation의 mutation set에 섞이지 않게 하는 규칙이 정의되기 전까지 예약으로 둔다.
 
 ### 25.1 `auto` 결정
 
@@ -2878,7 +3093,7 @@ reference policy:
 
 ```text
 workspace single-owner + curated tools + raw secret 없음
-    → workspace
+    → workspace (예약; 그 전까지는 session)
 
 shared workspace / user별 process state 분리 필요
     → session
@@ -2912,6 +3127,8 @@ sandboxd protocol version
 ```
 
 network policy, environment 또는 secret exposure class가 바뀌면 기존 sandbox를 그대로 재사용해서는 안 된다.
+
+policy가 cache key에 들어갈 때는 generation 숫자가 아니라 canonical effective-policy digest(불변 policy snapshot과 emergency overlay의 교집합, §29.4)를 쓴다([ADR-008]).
 
 ## 26. Sandbox Lifecycle
 
@@ -3180,7 +3397,7 @@ Pi Worker
 
 ### 29.2 Turn Authority
 
-실제 요청 권한은 current turn마다 발급되는 opaque authority에 묶인다.
+실제 요청 권한은 current turn마다 Session DO가 발급하는 opaque authority에 묶인다. TurnAuthority를 발급하고 갱신하는 주체는 Session DO 하나다. SessionHost와 Pi Worker는 shared shard 안에서 실행되므로(§47.4) authority를 만들거나 연장할 수 없다.
 
 ```ts
 interface TurnAuthorityClaims {
@@ -3196,14 +3413,16 @@ interface TurnAuthorityClaims {
 
   turnLeaseGeneration: number;
   placementGeneration: number;
-  policyGeneration: number;
+  authorizationGeneration: number;
+  policySnapshotDigest: string;
+  emergencyOverlayDigest: string;
 
   issuedAt: number;
   expiresAt: number;
 }
 ```
 
-Extension에 claims JSON 자체를 권한 token으로 주지 않는 것을 권장한다. opaque RPC object/handle에 claims를 캡처한다.
+claims는 opaque RPC object/handle 안에만 존재한다. Extension과 SessionHost에 claims JSON 자체를 권한 token으로 주지 않는다.
 
 ### 29.3 검증
 
@@ -3216,14 +3435,33 @@ AND current session status
 AND current turn ID
 AND current turn lease generation
 AND current agent placement generation
-AND current policy generation
+AND current authorization generation
+AND policy snapshot digest와 emergency overlay digest match
 AND runtime revision permitted
-AND deadline not expired
+AND expiresAt not passed
 AND requested operation permission
 AND workspace/resource scope match
 ```
 
+effect 실행에는 TurnAuthority와 별도로 그 effect의 현재 dispatch permit(§35.1.1)이 필요하고, engine 실행에는 engine-step grant(§9.2.1)가 필요하다. 어느 것도 다른 것을 대신하지 않는다.
+
 ### 29.4 Generation 회전
+
+정상 policy 변경과 긴급 fencing은 서로 다른 축이다([ADR-008]).
+
+| 값 | 위치 | 바뀌는 시점 | 효과 |
+|---|---|---|---|
+| `policySnapshotDigest` | Runtime Revision(불변). Session state가 active revision의 값을 가진다 | 새 Runtime Revision activation(turn 경계, §12.3) | 정상 policy 변경 |
+| `authorizationGeneration` | Session state(단조 증가) | ACL revoke, credential incident, emergency tightening 즉시 | 이전 generation에 결속된 authority, grant, permit을 모두 거부 |
+| `emergencyOverlayDigest` | Session state | emergency overlay 변경. `authorizationGeneration`과 함께 회전 | 실효 policy = snapshot ∩ overlay |
+| `turnLeaseGeneration` | TurnLease | turn lease rotation | 이전 lease owner의 요청 거부 |
+| `placementGeneration` | Session state | agentd/shard 재배치, shard 장애 | 이전 shard의 요청 거부(§34.3) |
+| `sandboxGeneration` | Session state | sandbox 교체 또는 quarantine | 이전 sandbox의 commit/settlement 거부 |
+
+규칙:
+
+- overlay는 active turn을 더 좁힐 수만 있고 넓힐 수 없다. 완화는 다음 turn 경계에서만 적용한다.
+- generation 회전 뒤 신뢰된 reconciler는 이미 dispatch된 effect에 대해 settlement 전용 권한을 받을 수 있지만 새 dispatch를 admission할 수 없다.
 
 다음 상황에서 관련 generation을 증가시켜 stale authority를 거부한다.
 
@@ -3255,8 +3493,8 @@ TurnAuthority의 TTL은 effect 실행 시간의 상한이 아니다.
 규칙:
 
 - TTL은 **신규 broker call admission**의 상한이다. 이미 dispatch된 effect의 외부 진행은 authority 만료로 중단되지 않는다.
-- SessionHost는 turn이 진행 중이고 turn lease와 각 generation이 유효한 동안 만료 전에 TurnAuthority를 재발급(renewal)할 수 있다. renewal은 동일 `turnId`와 동일 generation set에 대해서만 허용한다.
-- effect settlement 호출은 최초 authority의 wall-clock 만료가 아니라 현재 turn lease generation, placement generation, `effectId`/`invocationId` 일치로 검증한다. 예를 들어 30분짜리 native command의 settle은 갱신된 authority로 수행한다.
+- SessionHost는 turn이 진행 중이고 turn lease와 각 generation이 유효한 동안 만료 전에 Session DO에 TurnAuthority 갱신(renewal)을 요청할 수 있다. 새 authority는 Session DO만 발급한다. renewal은 동일 `turnId`, 동일 generation 집합, 동일 `policySnapshotDigest`/`emergencyOverlayDigest`에 대해서만 허용한다.
+- effect settlement 호출은 최초 authority의 wall-clock 만료가 아니라 현재 turn lease generation, placement generation, authorization generation, `effectId`/`invocationId`/dispatch attempt 일치로 검증한다. 예를 들어 30분짜리 native command의 settle은 갱신된 authority로 수행한다.
 - lease가 invalid하거나 generation이 회전된 경우 renewal은 거부된다. fencing이 항상 우선한다.
 - turn 전체 wall-clock 상한은 `maxTurnWallClock` 정책으로 별도 관리하며 authority TTL과 혼동하지 않는다.
 
@@ -3441,7 +3679,7 @@ Artifact는 retention/quota/GC 정책을 가진다. Workspace blob과 artifact o
 3. Session DO 생성
    ├── RuntimePointer.activeRevision 설정
    ├── placementGeneration 초기화
-   └── policyGeneration snapshot
+   └── policySnapshotDigest, authorizationGeneration, emergencyOverlayDigest 초기화
 
 4. Scheduler가 agentd shard 선택
 
@@ -3457,43 +3695,40 @@ Artifact는 retention/quota/GC 정책을 가진다. Workspace blob과 artifact o
 ### 33.2 Turn 실행
 
 ```text
-1. Client → POST /turns + Idempotency-Key
+1. Client → POST /v1/sessions/{sessionId}/turns + Idempotency-Key
 
-2. Session DO:
-   ├── request dedup
-   ├── turn ID 할당
+2. Session DO (turn admission):
+   ├── request dedup (§36.13)
+   ├── turn ID와 enqueue sequence 할당
+   ├── active turn이 없으면 active, 있으면 queued (§34.1)
    ├── turn lease/generation 발급
-   ├── accepted event commit
-   └── TurnAuthority 생성 가능 상태 확정
+   ├── platform-owned genesis checkpoint commit (§9.2.2)
+   ├── turn.accepted durable event commit
+   └── opaque TurnAuthority 발급 (§29.2)
 
-3. SessionHost:
-   ├── active runtime identity 확인
-   └── opaque TurnAuthority와 함께 AgentEngine 호출
+3. SessionHost: active runtime identity 확인
 
-4. AgentEngine이 model step 요구
+4. engine step loop (§9.2.1):
+   ├── Session DO: engine-step grant + committed checkpoint + 미소비 settlement
+   ├── AgentEngine.step()
+   └── Session DO: boundary 하나를 원자적으로 commit
 
-5. Session DO:
-   └── model EffectRecord(prepared) commit
+5. boundary = effect_request:
+   ├── Session DO: EffectRecord(prepared) + preparation permit (4의 commit과 같은 transaction)
+   ├── Session DO: EffectRecord(dispatched) + dispatch permit (§35.1.1)
+   ├── broker: start claim 소비 (§35.1.2)
+   ├── Model Gateway / ExecutionProvider / MCP / Workspace 호출
+   ├── client에는 ephemeral model.delta, tool.stdout 등 가능
+   ├── external invocation ledger/commit 확인 → externally_committed
+   ├── Session DO: EffectRecord(settled)
+   └── 4로 돌아감 (settlement를 다음 step에 주입)
 
-6. Model Gateway dispatch
+6. boundary = turn_complete 또는 turn_error:
+   └── terminal turn status와 turn.completed 또는 turn.failed를 durable commit
 
-7. client에는 ephemeral model.delta stream 가능
+7. turn lease release, 다음 FIFO head를 같은 transaction에서 평가 (§34.1)
 
-8. complete model response를 Session DO에 settle
-
-9. tool call이 있으면:
-   ├── EffectRecord(prepared)
-   ├── Broker/ExecutionProvider/MCP 호출
-   ├── external invocation ledger/commit 확인
-   └── EffectRecord(settled)
-
-10. model continuation
-
-11. terminal assistant response + usage + turn completion을 durable commit
-
-12. turn lease release
-
-13. client stream completed event
+8. client stream에 terminal event 전달
 ```
 
 ### 33.3 Durable event와 ephemeral stream
@@ -3528,24 +3763,22 @@ interface TurnLease {
   ownerShard: string;
   leaseGeneration: number;
   placementGeneration: number;
+  authorizationGeneration: number;
+  issuedAt: number;
   expiresAt: number;
 }
 ```
 
 ### 34.1 Admission policy
 
-동일 session에 동시에 여러 입력이 들어오면 기본적으로 durable queue에 넣는다.
+동일 session에 동시에 여러 입력이 들어오면 durable queue에 넣는다. turn queue는 Session DO가 할당한 단조 증가 enqueue sequence의 strict FIFO다([ADR-009]).
 
-```yaml
-sessions:
-  concurrentTurnPolicy: queue
-```
+- timestamp와 caller priority는 순서를 정하지 않는다.
+- 같은 Idempotency-Key의 멱등 재시도는 새 sequence를 할당하지 않는다.
+- 취소되었거나 activation 전에 lease가 만료된 head는 transaction 안에서 `aborted`로 건너뛴다(§15.3).
+- `confirm` effect가 `blocked`인 turn(`needs_confirmation`)은 해소될 때까지 유일한 active turn으로 남고, 뒤의 turn은 queue에서 기다린다.
 
-지원:
-
-- `queue`
-- `reject`
-- `cancel-previous`
+**예약:** admission policy 선택 key `sessions.concurrentTurnPolicy`(`queue` | `reject` | `cancel-previous`)는 설정 schema(§45)에 없다. 이 key가 정의되기 전까지 admission은 `queue` 동작만 가진다. `cancel-previous`를 도입할 때는 이전 turn에 abort 요청을 기록하고 새 turn을 FIFO tail에 넣어야 하며, active turn 두 개를 만들어서는 안 된다.
 
 ### 34.2 Fencing
 
@@ -3572,8 +3805,10 @@ Abort는 다음을 의미한다.
 1. Session DO에 abort requested durable commit
 2. 현재 TurnAuthority로 신규 effect admission 금지
 3. active model/process에 cancellation 전달
-4. safe settlement/uncertain classification 수행
-5. terminal `aborted` 또는 `needs_confirmation` 상태 commit
+4. active effect를 §35.7에 따라 settle하거나 분류
+5. active effect가 없거나 `settled`이면 그 settlement를 abort가 소비하고 terminal `aborted`를 commit
+
+`confirm` effect의 결과를 확정할 수 없으면 effect는 `blocked`, turn은 `needs_confirmation`이 된다. `needs_confirmation`은 terminal이 아니다. abort가 요청된 turn의 blocked effect는 confirmed retry를 받을 수 없으며, 외부 commit 증거 또는 abandon(`blocked → settled`)으로 settle된 뒤 5단계로 `aborted`가 된다. abort는 start claim이 있는 effect의 시작 유예 대기(§35.7)를 줄이지 않는다.
 
 process kill 성공만으로 외부 side effect가 없었다고 가정해서는 안 된다.
 
@@ -3587,7 +3822,15 @@ process kill 성공만으로 외부 side effect가 없었다고 가정해서는 
 
 ```text
 TX(Session DO):
-  "about to execute X with invocation I/request digest D"
+  effect prepared: "about to execute X with invocation I/request digest D"
+        │
+        ▼
+TX(Session DO):
+  dispatch attempt N 기록 + durability barrier → dispatch permit
+        │
+        ▼
+TX(Session DO):
+  start claim(I, D, N) — attempt당 한 번만 성립
         │
         ▼
 external uncertain window
@@ -3599,6 +3842,34 @@ external service ledger/commit if available
 TX(Session DO):
   result + external commit id + next durable state
 ```
+
+#### 35.1.1 Dispatch permit
+
+`prepared`는 유효한 dispatch permit이 한 번도 존재하지 않았음을 뜻한다([ADR-002]). preparation permit은 준비를 증명할 뿐 외부 I/O를 허가하지 않는다.
+
+외부 I/O 전에 Session DO는 active turn, effect, request digest, service binding, 모든 generation을 검증하고, 다음 dispatch attempt를 원자적으로 기록하고, durable storage barrier를 기다린 뒤에만 opaque dispatch permit을 반환한다. permit은 다음에 결속된다.
+
+| 묶음 | 항목 |
+|---|---|
+| identity | tenant, user, session, turn, effect, invocation ID |
+| request | request digest, service, operation, replay policy, parent operation ID/ordinal |
+| attempt | dispatch attempt |
+| fencing | turn lease, placement, sandbox, authorization generation |
+| 시간 | 이 admission을 시작할 수 있는 deadline |
+
+- 모든 broker는 현재 permit과 정확히 일치하지 않는 요청을 거부한다.
+- deadline은 새 admission의 상한이며, 이미 시작된 effect의 실행 시간 상한이 아니다.
+- durable `dispatched` state는 외부 I/O가 일어났을 수도 있고 아닐 수도 있음을 뜻한다. permit 발급 뒤의 crash는 replay policy와 외부 ledger로만 분류하며(§35.7), process 상태에서 추론하지 않는다.
+
+#### 35.1.2 Start claim
+
+broker는 Session dispatch permit을 service adapter에 직접 넘기지 않는다.
+
+- broker는 먼저 Session DO에서 원자적이고 durable한 single-start claim을 소비한다. claim은 effect, invocation ID, request digest, dispatch attempt, platform request ID, provider route, command digest에 결속되며 dispatch permit deadline 전에만 성립한다.
+- 같은 attempt의 claim은 한 번만 fresh하다. 같은 attempt를 다시 claim하면 최초 receipt를 재생하지만 두 번째 provider start를 허가하지 않는다.
+- broker는 fresh claim의 receipt를 process-local sealed value로 감싸 adapter에 전달한다. 이 값의 zero value는 I/O를 허가할 수 없다. Model, MCP, reference adapter는 이 값을 immutable subordinate command와 비교하는 데에만 열 수 있으며 다른 start authority를 만들 수 없다.
+- opaque Session bearer는 검증 직후 제거한다. subordinate command에 저장하거나 provider에 전달하지 않는다.
+- start claim은 복구 결정이 그 effect를 종결한 뒤에도 같은 attempt의 중복 dispatch를 계속 막는다. 재시도는 항상 attempt + 1의 새 dispatch permit과 새 start claim을 사용한다.
 
 ### 35.2 Invocation ID
 
@@ -3643,6 +3914,16 @@ interface InvocationResultRecord {
 }
 ```
 
+ledger 상태는 dispatch attempt 단위로 정의하며 어휘는 다음 다섯 값뿐이다. record가 없다는 판정은 항상 `absent`로 부른다.
+
+| 상태 | 의미 |
+|---|---|
+| `absent` | 그 attempt에 대한 `inflight` tombstone도 terminal fact도 없다. prepare만 된 immutable command는 `absent`다 |
+| `inflight` | start claim 뒤 기록된 tombstone이 있고 terminal fact는 없다. provider I/O가 시작되었을 수 있다 |
+| `committed` | provider commit fact가 있다(external commit ID, result reference) |
+| `failed` | provider가 side effect 없는 확정 실패를 보고했다 |
+| `unknown` | provider 결과를 확정할 수 없음이 기록되었다 |
+
 동일 invocation ID + 다른 request digest는 재사용 공격 또는 corruption으로 취급한다.
 provider command는 Session start claim 전에 subordinate ledger에 immutable하게
 prepare하고 canonical command digest로 결속한다. exact replay만 같은 record를
@@ -3673,19 +3954,56 @@ python script
 
 ### 35.7 Crash recovery decision
 
-```text
-Effect state = prepared
-  → dispatch 전임이 확실하면 실행 가능
+복구는 effect state에서 시작한다.
 
-Effect state = dispatched
-  → external ledger 조회
-     ├── committed → settle
-     ├── absent + safe/idempotent → replay
-     └── unknown + never/confirm → interruption/confirmation
+| Effect state | 결정 |
+|---|---|
+| `prepared` | dispatch permit이 존재한 적이 없으므로 외부 I/O는 없었다. abort가 요청됐으면 `settled`(실행 전 취소). 아니면 정상 dispatch를 진행하며, 만료된 preparation은 새 preparation permit으로 갱신한다 |
+| `dispatched` | 현재 dispatch attempt의 외부 ledger를 조회하고 아래 표를 따른다 |
+| `externally_committed` | settlement만 재개한다. 외부 effect 재실행 금지 |
+| `blocked` | user confirmation을 기다린다. confirmed retry → attempt + 1. 외부 commit 증거 → `externally_committed`. 명시적 abandon 또는 abort → `settled`(`abandoned`) |
+| `settled` | 이미 결정되었다. 같은 복구 연산의 exact replay는 최초 durable receipt만 반환한다 |
 
-Effect state = externally_committed
-  → external effect 재실행 금지, settlement만 재개
-```
+`dispatched` effect의 결정은 현재 attempt의 ledger 상태(§35.4), replay policy, 그 attempt의 start claim 존재 여부로 정해진다. 기호:
+
+- `C` — 외부 commit ID와 result를 대조한 뒤 `externally_committed`로 전이하고 settlement만 수행(settle_only)
+- `F` — `error`로 settle
+- `W` — 전이하지 않고 외부 fact를 기다린다
+- `R` — 같은 attempt를 다시 시작하지 않고 attempt + 1로 재시도를 예약한다. invocation ID와 request digest는 유지한다. **turn abort가 요청됐으면 `I`**
+- `I` — `interrupted_unknown`으로 settle
+- `B` — effect를 `blocked`로, turn을 `needs_confirmation`으로 전이
+- `W⇒x` — 신뢰 시각 T가 D + G보다 이르면 `W`, 그 뒤에는 `x`
+- `W; abort: W⇒x` — abort가 요청되지 않았으면 `W`. 요청됐으면 `W⇒x`
+
+여기서 D는 현재 attempt의 dispatch permit deadline, G는 시작 유예(start grace)다.
+
+| Start claim | Ledger | `safe` | `idempotency-key` | `confirm` | `never` |
+|---|---|---|---|---|---|
+| 없음 | `absent` | `R` | `R` | `B` | `I` |
+| 없음 | `unknown` | `R` | `R` | `B` | `I` |
+| 없음 | `inflight` | `W; abort: W⇒I` | `W; abort: W⇒I` | `W; abort: W⇒B` | `W; abort: W⇒I` |
+| 없음 | `committed` | `C` | `C` | `C` | `C` |
+| 없음 | `failed` | `F` | `F` | `F` | `F` |
+| 있음 | `absent` | `W⇒R` | `W⇒R` | `W⇒B` | `W⇒I` |
+| 있음 | `unknown` | `W⇒R` | `W⇒R` | `W⇒B` | `W⇒I` |
+| 있음 | `inflight` | `W; abort: W⇒I` | `W; abort: W⇒I` | `W; abort: W⇒B` | `W; abort: W⇒I` |
+| 있음 | `committed` | `C` | `C` | `C` | `C` |
+| 있음 | `failed` | `F` | `F` | `F` | `F` |
+
+`inflight` tombstone은 start claim 뒤에만 기록되므로(§35.4) "start claim 없음 + `inflight`"는 정상 경로에서 생기지 않는다. 이 조합은 start claim이 있는 행과 같이 처리한다. abort가 요청된 `inflight`는 D + G가 지난 뒤 같은 policy의 `unknown` 행으로 처리하며, 이때 `R`은 abort 때문에 `I`가 된다.
+
+규칙(MUST):
+
+- **신뢰 시각.** T는 복구 결정을 commit하는 Session DO transaction의 시각이다. caller가 보낸 시각을 이 판정에 쓰지 않는다.
+- **시작 유예.** G는 D 이전에 소비된 start claim의 provider 시작 fact가 ledger에 나타날 수 있는 최대 지연을 덮어야 한다. v0.3은 G를 6분으로 고정한다: dispatch consumer가 claim 뒤 starter를 실행하는 최대 시간 5분에, starter의 fact 기록과 broker·Session DO 사이 시계 차이를 덮는 여유 1분을 더한 값이다. broker와 Session DO는 같은 G를 MUST 사용한다. start claim이 있고 ledger가 `absent` 또는 `unknown`이면 T가 D + G를 지나기 전에는 결정하지 않고 외부 fact를 기다린다. abort 요청도 이 대기를 줄이지 않는다.
+- **attempt별 start claim.** Session DO는 (effect, attempt)마다 start claim 기록을 하나씩 보존한다. 종결된 attempt의 기록은 history archive 뒤에도 남으며, 같은 attempt의 claim 재요청은 원래 receipt의 replay 또는 conflict로만 응답한다.
+- **turn lease와의 관계.** G는 현재 turn lease 최대 TTL보다 길다. 따라서 `R`(attempt + 1 예약)은 lease renewal 없이는 lease 만료로 실패할 수 있다. 이 경우 effect state는 바뀌지 않고, abort를 요청하면 `I`로 종결된다.
+- **같은 attempt 재시작 금지.** `R`은 새 preparation permit, 새 dispatch permit, 새 start claim을 갖는 attempt + 1을 예약한다. 재시도 permit의 deadline은 T보다 뒤이고 turn lease 만료 시각을 넘지 않아야 한다. 예약할 수 없으면(lease 만료 등) 결정은 실패하고 effect state는 바뀌지 않는다.
+- **start claim 유지.** start claim은 복구 결정 뒤에도 같은 attempt의 중복 dispatch를 계속 막는다.
+- **외부 fact 우선.** ledger가 `committed` 또는 `failed`이면 start claim, 시각, abort와 무관하게 그 fact를 따른다.
+- **늦은 fact.** effect가 `settled`가 된 뒤 도착한 외부 fact는 그 effect를 되돌리지 않는다. 그 fact는 audit과 reconciliation 기록으로만 남는다. 이전 attempt에 대한 늦은 fact도 현재 attempt의 결정을 바꾸지 않는다. `blocked` effect에 도착한 `committed` fact는 외부 commit 증거로 처리한다.
+- **workspace.** service가 workspace이면 `absent`를 근거로 `R`을 적용하기 전에 §18.4의 lease/generation fencing을 확인한다.
+- **멱등.** 같은 복구 연산의 재시도는 같은 결정과 같은 durable receipt를 반환한다.
 
 subordinate ledger의 terminal fact를 Session에 반영하는 reconciler는 provider
 start API를 갖지 않는다. 먼저 현재 Session recovery decision을 얻고,
@@ -3845,19 +4163,26 @@ GET /v1/sessions/{sessionId}/events
 Last-Event-ID: 1842
 ```
 
-event 예:
+event 이름은 §33.3과 같다.
 
 ```text
 turn.accepted              durable
-model.started              durable/effect metadata
+model.effect.prepared      durable
 model.delta                ephemeral
 model.settled              durable
-tool.started               durable
+tool.effect.prepared       durable
 tool.stdout                ephemeral
-tool.artifact              durable reference
-tool.completed             durable
+tool.stderr                ephemeral
+tool.lease.waiting         ephemeral
+tool.externally_committed  durable
+tool.settled               durable
+turn.needs_confirmation    durable
 turn.completed             durable
+turn.failed                durable
+turn.aborted               durable
 ```
+
+tool이 만든 artifact는 별도 event가 아니라 `tool.settled`의 settlement 결과가 참조한다.
 
 SSE reconnect 시 `Last-Event-ID` 이후 durable event를 재전송하고 현재 turn snapshot을 함께 제공할 수 있다.
 
@@ -3926,6 +4251,53 @@ close는 active turn/effect를 controlled abort/settle한 뒤 Worker admission�
 Export:
 
 - tenant-admin은 workspace archive(현재 revision snapshot)와 conversation export(JSON)를 요청할 수 있다. export 구현은 Phase 2 범위다.
+
+### 36.13 오류 모델과 idempotency
+
+오류 응답은 HTTP status와 함께 다음 JSON 본문을 반환하고, 같은 request ID를 `X-Request-ID` header에도 싣는다. `message`는 사람이 읽는 고정 문구이며 다른 subject의 결과, 내부 경로, key, signature를 포함하지 않는다.
+
+```json
+{
+  "apiVersion": "v1alpha",
+  "code": "idempotency_conflict",
+  "reason": "IDEMPOTENCY_CONFLICT",
+  "message": "the idempotency key was already used for a different request",
+  "retryable": false,
+  "requestId": "req_..."
+}
+```
+
+`code`는 다음 18개 값 중 하나이며 proto `ErrorCode`와 1:1로 대응한다. `reason`은 code 안의 세부 원인을 나타내는 안정적인 대문자 식별자다.
+
+| `code` | HTTP status | 대표 `reason` |
+|---|---|---|
+| `invalid_argument` | 400. method 오류는 405, `Accept` 불일치는 406, media type 오류는 415 | `INVALID_REQUEST`, `INVALID_IDEMPOTENCY_KEY`, `INVALID_CURSOR`, `METHOD_NOT_ALLOWED`, `SSE_ACCEPT_REQUIRED`, `UNSUPPORTED_MEDIA_TYPE` |
+| `unauthenticated` | 401 | `AUTHENTICATION_REQUIRED` |
+| `permission_denied` | 403 | `ACCESS_DENIED` |
+| `not_found` | 404 | `RESOURCE_NOT_FOUND`, `ROUTE_NOT_FOUND` |
+| `already_exists` | 409 | |
+| `conflict` | 409 | `DURABLE_SEQUENCE_CONFLICT` |
+| `failed_precondition` | 412 | `INVALID_TURN_TRANSITION` |
+| `resource_exhausted` | 413(요청 크기), 429(quota·rate) | `REQUEST_BODY_TOO_LARGE` |
+| `aborted` | 408 | `REQUEST_CANCELED` |
+| `deadline_exceeded` | 504 | `REQUEST_DEADLINE_EXCEEDED` |
+| `unavailable` | 503 | `STREAMING_UNAVAILABLE` |
+| `internal` | 500 | `INTERNAL_ERROR`, `REQUEST_ID_GENERATION_FAILED` |
+| `data_loss` | 500 | |
+| `unsupported_protocol` | 400 | |
+| `stale_generation` | 409 | `STALE_AUTHORIZATION_GENERATION` |
+| `digest_mismatch` | 409 | |
+| `idempotency_conflict` | 409 | `IDEMPOTENCY_CONFLICT` |
+| `needs_confirmation` | 409 | |
+
+`retryable: true`는 같은 요청을 같은 Idempotency-Key로 다시 보내도 안전함을 뜻한다.
+
+Idempotency([ADR-010]):
+
+- key scope는 tenant, 인증된 subject, HTTP method, canonical route template, target resource ID(있으면), Idempotency-Key의 keyed digest다.
+- request digest는 정규화된 실효 body, mutation에 관계된 query/header 값, path parameter를 덮는다.
+- 같은 key와 같은 digest는 같은 operation/resource를 반환한다. 같은 key와 다른 digest는 `409 idempotency_conflict`(`IDEMPOTENCY_CONFLICT`)이며 다른 subject의 결과를 노출하지 않는다.
+- 인증과 권한 검사는 idempotency 조회보다 먼저 수행한다. public API idempotency와 외부 invocation ledger(§35.4)는 별개다.
 
 ## 37. 내부 서비스 구성
 
@@ -4882,8 +5254,11 @@ retained report의 component identity에 포함되지도 않는다. production g
 /etc/pi-platform/config.yaml
 ```
 
+설정 parser는 기본값을 채우지 않는다. 모든 항목을 명시해야 하며, 생략한 항목은 zero value로 읽혀 대부분의 검증에서 거부된다. 알 수 없는 key, YAML alias/anchor/explicit tag, 둘 이상의 YAML 문서, 1 MiB를 넘는 문서는 거부한다. 아래 예시는 parser와 `full` 설치 profile 검증을 그대로 통과해야 하는 완전한 문서다. 표식 주석(`spec:config-example`) 사이의 블록은 parser 검증 test의 입력이므로 표식을 유지한다.
+
 Production-shaped reference example:
 
+<!-- spec:config-example:begin -->
 ```yaml
 server:
   publicAddress: 0.0.0.0:8443
@@ -4891,6 +5266,8 @@ server:
 
 deployment:
   mode: single-node
+
+strictInstall: true
 
 state:
   provider: celld
@@ -4928,11 +5305,13 @@ agent:
     outerIsolation: none
 
   shard:
+    cpu: 4
     maxResidentSessions: 200
     maximumLifetime: 6h
     memoryLimit: 4GiB
     memoryAdmissionHighWatermark: 80%
     recycleOnOom: true
+    recycleOnHeapPressure: true
 
 execution:
   allowUserSelection: true
@@ -4943,7 +5322,7 @@ execution:
     - firecracker
 
   defaultBackend: docker
-  sandboxScope: auto
+  sandboxScope: auto              # auto | session | invocation (§25)
   workspaceProjection: materialized-manifest
 
   fallback:
@@ -5007,7 +5386,82 @@ retention:
   workspaceBlobGcGrace: 24h
   artifactDefault: 30d
   runtimeRollbackWindow: 24h
+
+resourceProfiles:                 # §46.1
+  light:
+    cpu: 1
+    memory: 1GiB
+    swap: 0
+    pids: 128
+    scratchDisk: 2GiB
+    commandTimeout: 60s
+    openFiles: 256
+
+  standard:
+    cpu: 2
+    memory: 2GiB
+    swap: 0
+    pids: 256
+    scratchDisk: 8GiB
+    commandTimeout: 300s
+    openFiles: 1024
+
+  heavy:
+    cpu: 4
+    memory: 8GiB
+    swap: 0
+    pids: 512
+    scratchDisk: 32GiB
+    commandTimeout: 1800s
+    openFiles: 4096
+
+agentShardProfiles:               # §46.2
+  standard:
+    cpu: 4
+    memory: 4GiB
+    maxResidentSessions: 200
+    maxLifetime: 6h
+
+policy:                           # §46.3
+  users:
+    defaultMaximumResourceProfile: standard
+
+  extensions:
+    official/libreoffice:
+      minimumResourceProfile: standard
 ```
+<!-- spec:config-example:end -->
+
+parser가 하나의 값만 받는 항목. 이 값들은 선택지가 아니라 설정 schema가 강제하는 고정값이다.
+
+| 항목 | 받는 값 |
+|---|---|
+| `deployment.mode` | `single-node`(`multi-node`는 미지원으로 거부) |
+| `state.provider` | `celld` |
+| `agent.runtime` | `workerd` |
+| `agent.perSessionIsolate`, `agent.shard.recycleOnOom` | `true` |
+| `execution.fallback.mode` | `disabled` |
+| `execution.workspaceProjection`, `workspace.projectionMode` | `materialized-manifest` |
+| `executors.nsjail.uniqueUidPerSandbox`(nsjail 활성 시) | `true` |
+| `workspace.blobHash` | `sha256` |
+| `network.defaultMode` | `none` |
+| `network.productionPolicyAuthority` | `host` |
+| `security.turnAuthorityRenewal` | `lease-bound` |
+| `security.rotatePlacementGenerationOnShardFailure` | `true` |
+| `security.exposeRawSecretsToExtensions` | `false` |
+| `security.unreviewedExtensionMinimumOuterIsolation` | `firecracker` |
+| `api.requireIdempotencyKeyForMutations` | `true` |
+
+교차 검증:
+
+- `agent.defaultIsolation.processScope`가 `shared` 또는 `tenant`이면 `agent.shard.cpu`는 양수이고 `agent.shard.recycleOnHeapPressure`는 `true`여야 한다.
+- `execution.allowedBackends`는 중복 없이 1개 이상이며, `executors.<backend>.enabled`가 `true`인 backend 집합과 정확히 같아야 한다. `execution.defaultBackend`는 그 집합에 속한다.
+- `security.turnAuthorityTtl`은 `security.maxTurnWallClock`보다 짧아야 한다.
+- `resourceProfiles`와 `agentShardProfiles`는 각각 1개 이상이다. `policy.users.defaultMaximumResourceProfile`은 정의된 resource profile을 가리킨다. `policy.extensions.<id>.minimumResourceProfile`은 정의된 profile이어야 하며 모든 항목이 기본 최대 profile 이하여야 한다.
+- `models.default`는 `models.endpoints`의 key여야 한다.
+- 설치 profile은 활성 backend 집합을 고정한다. `lightweight`는 nsjail만, `docker`는 docker만, `firecracker`는 firecracker만 활성이고 각자가 default backend다. `full`은 default backend가 `docker` 또는 `nsjail`이며, `strictInstall: true`이면 세 backend가 모두 활성이어야 한다. `development`는 nsjail 또는 docker가 활성이고 firecracker는 비활성이다. 위 예시는 `full` profile이다.
+
+이 schema에 없는 key는 거부된다. 본문에서 언급하지만 설정 schema에 아직 없는 key(예: `sessions.concurrentTurnPolicy`, §34.1)와 값(예: `execution.sandboxScope: workspace`, §25)은 예약이다.
 
 이 파일은 production-shaped 구성 예시이며 `platformd-dev`가 읽지 않는다.
 development diagnostic shell은 `--listen`과 `--socket`만으로 시작하며 production
@@ -5243,37 +5697,7 @@ material을 포함하지 않는 고정된 범주의 오류여야 한다.
 
 ### 46.1 Native sandbox resource profile
 
-초기 reference profile:
-
-```yaml
-resourceProfiles:
-  light:
-    cpu: 1
-    memory: 1GiB
-    swap: 0
-    pids: 128
-    scratchDisk: 2GiB
-    commandTimeout: 60s
-    openFiles: 256
-
-  standard:
-    cpu: 2
-    memory: 2GiB
-    swap: 0
-    pids: 256
-    scratchDisk: 8GiB
-    commandTimeout: 300s
-    openFiles: 1024
-
-  heavy:
-    cpu: 4
-    memory: 8GiB
-    swap: 0
-    pids: 512
-    scratchDisk: 32GiB
-    commandTimeout: 1800s
-    openFiles: 4096
-```
+초기 reference profile은 §45 예시의 `resourceProfiles`(`light`, `standard`, `heavy`)다. 각 profile은 `cpu`, `memory`, `swap`, `pids`, `scratchDisk`, `commandTimeout`, `openFiles`를 모두 명시해야 하며, `swap`을 제외한 항목은 0일 수 없다.
 
 `commandTimeout`은 TurnAuthority TTL의 제약을 받지 않는다. TTL을 초과하는 장기 command의 settlement는 §29.7의 renewal과 generation 검증으로 처리한다.
 
@@ -5301,32 +5725,13 @@ backend 특성 때문에 정확히 동일하지 않은 항목은 capability resp
 
 ### 46.2 Agent shard profile
 
-Native resource와 workerd shard resource는 별도다.
-
-```yaml
-agentShardProfiles:
-  standard:
-    cpu: 4
-    memory: 4GiB
-    maxResidentSessions: 200
-    maxLifetime: 6h
-```
+Native resource와 workerd shard resource는 별도다. reference 값은 §45 예시의 `agentShardProfiles`다. 각 profile은 `cpu`, `memory`, `maxResidentSessions`, `maxLifetime`을 모두 0이 아닌 값으로 명시한다.
 
 Session별 V8 heap 숫자만으로 host memory admission을 결정해서는 안 된다. shard process RSS/allocator retention을 포함한 pressure metric을 사용한다.
 
 ### 46.3 Policy clamp
 
-관리자는 user/extension별 최대 profile과 최소 profile을 지정할 수 있다.
-
-```yaml
-policy:
-  users:
-    defaultMaximumResourceProfile: standard
-
-  extensions:
-    official/libreoffice:
-      minimumResourceProfile: standard
-```
+관리자는 user/extension별 최대 profile과 최소 profile을 지정할 수 있다. reference 값은 §45 예시의 `policy`다. `policy.users.defaultMaximumResourceProfile`은 필수이고, extension의 최소 profile은 모든 항목에서 기본 최대 profile 이하여야 한다.
 
 requested resource는 policy 범위 밖으로 올라가거나 내려갈 수 없다.
 
@@ -5626,19 +6031,27 @@ extension `shutdown()` 호출을 복구 전제조건으로 삼지 않는다.
 
 ### 49.3 Effect crash recovery
 
+effect crash recovery의 규범은 §35.7 복구 결정표 하나다. 요약:
+
 #### `prepared`
 
-외부 dispatch 이전임이 보장되면 정상 실행 가능.
+dispatch permit이 존재한 적이 없으므로 외부 dispatch 이전임이 보장된다. 정상 실행 가능.
 
 #### `dispatched`
 
-외부 invocation ledger/provider request 상태를 조회한다.
+현재 dispatch attempt의 외부 invocation ledger/provider request 상태를 조회한다.
 
 ```text
-committed       → settlement만 재개
-not found       → replay policy 평가
-unknown         → never/confirm이면 자동 재실행 금지
+committed            → settlement만 재개
+failed               → error로 settle
+absent / unknown     → start claim이 없으면 replay policy 평가
+                       start claim이 있으면 dispatch permit deadline + 시작 유예 뒤 replay policy 평가
+inflight             → 대기 (abort 요청 시 deadline + 시작 유예 뒤 unknown과 같이 처리)
 ```
+
+#### `blocked`
+
+user confirmation, 외부 commit 증거, 또는 abandon을 기다린다. turn은 `needs_confirmation`이며 terminal이 아니다.
 
 #### `externally_committed`
 
@@ -5715,7 +6128,7 @@ celld의 object ownership/fencing와 object-store durable state를 사용해 복
 
 ```text
 1. shard admission 중단
-2. affected placementGeneration/policy generation rotate
+2. affected placementGeneration/authorizationGeneration rotate
 3. shard 강제 종료
 4. resident session interrupted 표시
 5. 새 shard에서 session reconstruct
@@ -6084,7 +6497,7 @@ Browser/CUA는 단순 `exec()`의 확장으로 억지로 표현하지 않고 화
 - expired TurnAuthority 거부.
 - turn lease generation 회전 후 stale request 거부.
 - placement generation 회전 후 old shard 거부.
-- policy generation 회전 후 이전 권한 거부.
+- authorization generation 회전 후 이전 권한 거부.
 - long-running session에서 env bearer token 교체 없이 새 turn authority 발급 가능.
 - authority TTL을 초과하는 native command(예: heavy profile 30분) 실행 중 renewal로 settlement가 성공한다.
 - lease invalid 또는 generation 회전 이후의 renewal 요청은 거부된다.
@@ -6097,21 +6510,25 @@ Browser/CUA는 단순 `exec()`의 확장으로 억지로 표현하지 않고 화
 turn.accepted
 model.prepared
 model.dispatched
+model.start_claimed
 model.settled
 tool.prepared
 tool.dispatched
+tool.start_claimed
 external.commit
 tool.settled
 turn.completed
 ```
 
-검증:
+검증(§35.7 복구 결정표의 모든 칸):
 
-- `safe`만 자동 replay.
-- `idempotency-key`는 동일 key 사용.
+- `safe`와 `idempotency-key`만 자동 재시도하며, 재시도는 같은 invocation ID와 attempt + 1을 사용한다. `idempotency-key`는 동일 key 사용.
 - `never` uncertain effect 재실행 안 함.
-- `confirm`은 needs_confirmation.
+- `confirm`은 effect `blocked`, turn `needs_confirmation`. 이후 turn은 queue에서 기다린다.
 - externally committed effect는 재실행 없이 settle.
+- start claim 뒤 kill: ledger가 `absent`/`unknown`이면 dispatch permit deadline + 시작 유예 전에는 전이가 없고, 그 뒤에 replay policy대로 종결한다. 같은 attempt는 다시 시작되지 않는다.
+- abort가 요청된 `inflight` effect는 deadline + 시작 유예 뒤 종결되어 turn이 `aborted`에 도달한다.
+- 종결 뒤 도착한 외부 fact는 settled effect를 바꾸지 않는다.
 
 ### 53.6 Runtime Revision
 
@@ -6371,7 +6788,7 @@ Agent Isolation은 기본적으로 admin/Registry policy가 자동 결정하고 
 
 13. Workspace external commit과 Session settlement 사이 crash window를 정상적으로 복구해야 한다.
 
-14. stale turn/placement/policy generation의 request는 거부한다.
+14. stale turn/placement/authorization generation의 request는 거부한다.
 
 15. Dynamic Worker env에는 long-lived raw bearer secret 대신 stable broker binding을 둔다.
 

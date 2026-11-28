@@ -332,7 +332,7 @@ func TestMemoryStoreValidatesAdmissionExpiryAndGenerationInsideUseTransaction(t 
 			if !errors.Is(err, ErrAccessDenied) || len(got.Value) != 0 {
 				t.Fatalf("BeginUse(%s) = %#v, %v, want no raw material and ErrAccessDenied", name, got, err)
 			}
-			if store.activeByKey[record.TenantID+"\x00"+record.SecretID] != 0 {
+			if len(store.leasesByKey[record.TenantID+"\x00"+record.SecretID]) != 0 {
 				t.Fatal("rejected admission installed a use lease")
 			}
 		})
@@ -412,7 +412,7 @@ func TestMemoryStoreRechecksCancellationAtUseLinearizationBoundary(t *testing.T)
 	if !errors.Is(err, context.Canceled) || len(got.Value) != 0 {
 		t.Fatalf("BeginUse(cancelled at linearization) = %#v, %v, want no raw material/context.Canceled", got, err)
 	}
-	if store.activeByKey[record.TenantID+"\x00"+record.SecretID] != 0 {
+	if len(store.leasesByKey[record.TenantID+"\x00"+record.SecretID]) != 0 {
 		t.Fatal("cancelled BeginUse installed a durable recovery lease")
 	}
 }
