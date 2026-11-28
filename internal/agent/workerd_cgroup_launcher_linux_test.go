@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1144,4 +1145,115 @@ func closeWorkerdCgroupIntegratedLauncher(t *testing.T, launcher *WorkerdProcess
 	if wantErr != nil && !errors.Is(err, wantErr) {
 		t.Fatalf("Close() error = %v, want %v", err, wantErr)
 	}
+}
+
+func newWorkerdCgroupLauncherWithCaptureForTest(t *testing.T, starter workerdProcessStarter, cgroups *workerdCgroupController, capture *fakeWorkerdIdentityCapture, grace time.Duration) *WorkerdProcessLauncher {
+	t.Helper()
+	content := []byte("verified-cgroup-workerd-inode")
+	executablePath := t.TempDir() + "/workerd"
+	if err := os.WriteFile(executablePath, content, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(content)
+	config := WorkerdLauncherConfig{
+		ExecutablePath: executablePath, ExecutableDigest: fmt.Sprintf("sha256:%x", digest),
+		ReadinessTimeout: time.Second, StopGracePeriod: grace,
+		OutputLimitBytes: 1024, HistoryCapacity: 128,
+		ReadinessProbe: WorkerdReadinessProbeFunc(func(context.Context, WorkerdProcessInfo) error { return nil }),
+	}
+	launcher, err := newWorkerdProcessLauncherWithCgroup(config, starter, unix.MemfdCreate, cgroups, capture.capture)
+	if err != nil {
+		t.Fatalf("newWorkerdProcessLauncherWithCgroup() error = %v", err)
+	}
+	return launcher
+}
+
+func TestWorkerdCgroupLauncherStopSendsTERMAndWaitsGraceBeforeCgroupKill(t *testing.T) {
+	const pid = 20_030
+	const grace = 150 * time.Millisecond
+	_, backend, cgroups := newWorkerdCgroupLauncherController(t)
+	capture := newFakeWorkerdIdentityCapture()
+	process := newFakeWorkerdProcess(pid, true)
+	var killMu sync.Mutex
+	var killSignals []syscall.Signal
+	var killAt time.Time
+	backend.killHook = func() {
+		_, signals := capture.capturedForPID(pid).backend.sentSignals()
+		killMu.Lock()
+		killSignals, killAt = signals, time.Now()
+		killMu.Unlock()
+		process.finishGroup(nil)
+	}
+	inner := &recordingWorkerdStarter{processes: []*fakeWorkerdProcess{process}}
+	launcher := newWorkerdCgroupLauncherWithCaptureForTest(t, &cgroupObservingWorkerdStarter{backend: backend, inner: inner}, cgroups, capture, grace)
+	handle, err := launcher.Ensure(context.Background(), WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0),
+		ShardID: "cgroup-graceful-stop", ShardGeneration: 1,
+	})
+	if err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	stopStarted := time.Now()
+	if err := handle.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+	killMu.Lock()
+	signals, killedAfter := killSignals, killAt.Sub(stopStarted)
+	killMu.Unlock()
+	if len(signals) != 1 || signals[0] != syscall.SIGTERM {
+		t.Fatalf("pidfd signals before cgroup.kill = %v, want one SIGTERM", signals)
+	}
+	if killedAfter < grace {
+		t.Fatalf("cgroup.kill after %v, want at least the %v stop grace period", killedAfter, grace)
+	}
+	if backend.killCallCount() != 1 {
+		t.Fatalf("cgroup.kill calls = %d, want 1", backend.killCallCount())
+	}
+	if numeric := process.signalSnapshot(); len(numeric) != 0 {
+		t.Fatalf("numeric process-group signals = %v, want none on the cgroup path", numeric)
+	}
+	closeWorkerdCgroupIntegratedLauncher(t, launcher, nil)
+}
+
+func TestWorkerdCgroupLauncherStopEndsGraceWhenLeaderExitsOnTERM(t *testing.T) {
+	const pid = 20_031
+	const grace = 10 * time.Second
+	_, backend, cgroups := newWorkerdCgroupLauncherController(t)
+	capture := newFakeWorkerdIdentityCapture()
+	process := newFakeWorkerdProcess(pid, true)
+	backend.killHook = func() { process.finishGroup(nil) }
+	inner := &recordingWorkerdStarter{processes: []*fakeWorkerdProcess{process}}
+	launcher := newWorkerdCgroupLauncherWithCaptureForTest(t, &cgroupObservingWorkerdStarter{backend: backend, inner: inner}, cgroups, capture, grace)
+	handle, err := launcher.Ensure(context.Background(), WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0),
+		ShardID: "cgroup-term-exit", ShardGeneration: 1,
+	})
+	if err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	exitOnTERM := make(chan struct{})
+	go func() {
+		defer close(exitOnTERM)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, signals := capture.capturedForPID(pid).backend.sentSignals(); len(signals) > 0 {
+				process.finish(nil)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	stopStarted := time.Now()
+	if err := handle.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+	<-exitOnTERM
+	if elapsed := time.Since(stopStarted); elapsed >= grace/2 {
+		t.Fatalf("Stop() took %v after the leader exited on SIGTERM, want well under the %v grace", elapsed, grace)
+	}
+	if _, signals := capture.capturedForPID(pid).backend.sentSignals(); len(signals) != 1 || signals[0] != syscall.SIGTERM {
+		t.Fatalf("pidfd signals = %v, want one SIGTERM", signals)
+	}
+	if backend.killCallCount() != 1 {
+		t.Fatalf("cgroup.kill calls = %d, want 1 to sweep remaining group members", backend.killCallCount())
+	}
+	closeWorkerdCgroupIntegratedLauncher(t, launcher, nil)
 }
