@@ -501,6 +501,118 @@ describe("pinned Pi Agent Core bounded adapter", () => {
     });
   });
 
+  it.each([
+    { kind: "error", code: "effect.failed", message: "tool effect failed", retryable: false },
+    { kind: "interrupted_unknown", reason: "tool outcome unknown" },
+    { kind: "abandoned", reason: "tool abandoned" },
+  ] as const)(
+    "stops dispatching the remaining tool batch after a $kind tool settlement",
+    async (outcome) => {
+      const sessionId = `session_real_pi_tool_stop_${outcome.kind}`;
+      const original = makeEngine(sessionId);
+      const first = await original.step({
+        authority: authority(),
+        checkpoint: await makeGenesis(original, `turn_real_pi_tool_stop_${outcome.kind}`),
+      });
+      if (first.kind !== "effect_request") throw new Error("expected model request");
+      const tool = await makeEngine(sessionId).step({
+        authority: authority(),
+        checkpoint: first.checkpoint,
+        settlement: successSettlement(
+          first.request.requestDigest,
+          assistantMessage(
+            [
+              { type: "toolCall", id: "call_a", name: "echo", arguments: { text: "a" } },
+              { type: "toolCall", id: "call_b", name: "sum", arguments: { values: [1] } },
+              { type: "toolCall", id: "call_c", name: "echo", arguments: { text: "c" } },
+            ],
+            "toolUse",
+          ),
+        ),
+      });
+      if (tool.kind !== "effect_request") throw new Error("expected first tool request");
+      expect(tool.request.ordinal).toBe(0);
+
+      const settlement = { requestDigest: tool.request.requestDigest, outcome };
+      const failed = await makeEngine(sessionId).step({
+        authority: authority(),
+        checkpoint: tool.checkpoint,
+        settlement,
+      });
+      expect(failed).toMatchObject({
+        kind: "turn_error",
+        error: {
+          code: "PI_TOOL_SETTLEMENT_MISMATCH",
+          message: "Pi tool settlement identity, input, or outcome is invalid",
+          retryable: false,
+        },
+      });
+      const replayed = await makeEngine(sessionId).step({
+        authority: authority(),
+        checkpoint: tool.checkpoint,
+        settlement,
+      });
+      expect(replayed).toEqual(failed);
+    },
+  );
+
+  it("stops dispatching after a later tool in the batch fails", async () => {
+    const sessionId = "session_real_pi_tool_stop_second";
+    const original = makeEngine(sessionId);
+    const first = await original.step({
+      authority: authority(),
+      checkpoint: await makeGenesis(original, "turn_real_pi_tool_stop_second"),
+    });
+    if (first.kind !== "effect_request") throw new Error("expected model request");
+    const toolA = await makeEngine(sessionId).step({
+      authority: authority(),
+      checkpoint: first.checkpoint,
+      settlement: successSettlement(
+        first.request.requestDigest,
+        assistantMessage(
+          [
+            { type: "toolCall", id: "call_a", name: "echo", arguments: { text: "a" } },
+            { type: "toolCall", id: "call_b", name: "sum", arguments: { values: [1] } },
+            { type: "toolCall", id: "call_c", name: "echo", arguments: { text: "c" } },
+          ],
+          "toolUse",
+        ),
+      ),
+    });
+    if (toolA.kind !== "effect_request") throw new Error("expected first tool request");
+    const toolB = await makeEngine(sessionId).step({
+      authority: authority(),
+      checkpoint: toolA.checkpoint,
+      settlement: successSettlement(toolA.request.requestDigest, {
+        version: 1,
+        toolCallId: "call_a",
+        toolName: "echo",
+        content: [{ type: "text", text: "a" }],
+        isError: false,
+        timestamp: 1_700_000_000_002,
+      }),
+    });
+    if (toolB.kind !== "effect_request") throw new Error("expected second tool request");
+    expect(toolB.request.ordinal).toBe(1);
+
+    const failed = await makeEngine(sessionId).step({
+      authority: authority(),
+      checkpoint: toolB.checkpoint,
+      settlement: {
+        requestDigest: toolB.request.requestDigest,
+        outcome: { kind: "error", code: "effect.failed", message: "tool effect failed", retryable: false },
+      },
+    });
+    expect(failed).toMatchObject({
+      kind: "turn_error",
+      error: {
+        code: "PI_TOOL_SETTLEMENT_MISMATCH",
+        message: "Pi tool settlement identity, input, or outcome is invalid",
+        retryable: false,
+      },
+    });
+  });
+
   it("fails closed with a stable error for malformed or duplicate tool call identities", async () => {
     const invalidCases: ReadonlyArray<{
       readonly suffix: string;
@@ -1122,4 +1234,62 @@ describe("pinned Pi Agent Core bounded adapter", () => {
       expect(replayedFailure).toEqual(firstFailure);
     },
   );
+
+  it.each([
+    {
+      name: "multi-line",
+      errorMessage: "upstream failed\n\tstatus: 500\r\n  retry later  ",
+      expected: "upstream failed status: 500 retry later",
+    },
+    {
+      name: "300-character",
+      errorMessage: "x".repeat(300),
+      expected: "x".repeat(256),
+    },
+    { name: "empty", errorMessage: "", expected: "Pi model error" },
+    { name: "decomposed", errorMessage: "café down", expected: "café down" },
+    { name: "control-only", errorMessage: "\n\u0000\t", expected: "Pi model error" },
+    {
+      name: "multibyte boundary",
+      errorMessage: `a${"한".repeat(100)}`,
+      expected: `a${"한".repeat(85)}`,
+    },
+    {
+      name: "surrogate boundary",
+      errorMessage: `ab${"😀".repeat(70)}`,
+      expected: `ab${"😀".repeat(63)}`,
+    },
+  ])("bounds a $name provider error message as PI_MODEL_ERROR", async ({ errorMessage, expected }) => {
+    const sessionId = "session_real_pi_bounded_error_message";
+    const original = makeEngine(sessionId);
+    const first = await original.step({
+      authority: authority(),
+      checkpoint: await makeGenesis(original, "turn_real_pi_bounded_error_message"),
+    });
+    if (first.kind !== "effect_request") throw new Error("expected model request");
+
+    const failure = await makeEngine(sessionId).step({
+      authority: authority(),
+      checkpoint: first.checkpoint,
+      settlement: successSettlement(
+        first.request.requestDigest,
+        assistantMessage([], "error", MODEL.id, USAGE, { errorMessage }),
+      ),
+    });
+
+    expect(failure).toMatchObject({
+      kind: "turn_error",
+      error: { code: "PI_MODEL_ERROR", message: expected, retryable: false },
+    });
+    if (failure.kind !== "turn_error") throw new Error("expected turn error");
+    expect(new TextEncoder().encode(failure.error.message).byteLength).toBeLessThanOrEqual(256);
+    const checkpointPayload = decodeCanonicalCbor(failure.checkpoint.payloadBytes) as {
+      readonly coreState?: { readonly messages?: readonly NormalizedValue[] };
+    };
+    expect(checkpointPayload.coreState?.messages?.at(-1)).toMatchObject({
+      role: "assistant",
+      stopReason: "error",
+      errorMessage: errorMessage.normalize("NFC"),
+    });
+  });
 });

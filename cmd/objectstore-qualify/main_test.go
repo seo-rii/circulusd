@@ -140,7 +140,7 @@ func TestQualificationActualHTTPFixturePassesAndWritesOnlyIsolatedNonceObjects(t
 	var messages bytes.Buffer
 	code := run(context.Background(), []string{"--config", fixtureConfiguration(t, server.URL), "--output", output}, &messages, &messages, fixtureEnvironment)
 	report := readReport(t, output)
-	if code != 0 || report.Result.Status != conformance.Pass || len(report.Observations) != 11 || len(objects) != 0 {
+	if code != 0 || report.Result.Status != conformance.Pass || len(report.Observations) != 12 || len(objects) != 0 {
 		t.Fatalf("code=%d report=%#v objects=%d", code, report, len(objects))
 	}
 	data, _ := os.ReadFile(output)
@@ -252,6 +252,28 @@ func TestQualificationRejectsCaseFoldedTargetAndCredentialAliases(t *testing.T) 
 	var values credentialValues
 	if err := readJSONFile(path, &values, true); err == nil {
 		t.Fatal("case-folded credential value alias accepted")
+	}
+}
+
+func TestQualificationRequiresExactFieldNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "exact.json")
+	valid := `{"schemaVersion":1,"endpoint":"https://example.com","region":"us-east-1","bucket":"existing-bucket","credentials":{"source":"environment"}}`
+	os.WriteFile(path, []byte(valid), 0600)
+	var config qualificationConfig
+	if err := readJSONFile(path, &config, false); err != nil || config.Endpoint != "https://example.com" || config.Credentials.Source != "environment" {
+		t.Fatalf("exact configuration rejected: %#v %v", config, err)
+	}
+	for _, alias := range [][2]string{{`"endpoint"`, `"Endpoint"`}, {`"schemaVersion"`, `"SCHEMAVERSION"`}, {`"source"`, `"\u017Fource"`}} {
+		os.WriteFile(path, []byte(strings.Replace(valid, alias[0], alias[1], 1)), 0600)
+		var config qualificationConfig
+		if err := readJSONFile(path, &config, false); err == nil {
+			t.Fatalf("configuration field alias %s accepted", alias[1])
+		}
+	}
+	os.WriteFile(path, []byte(`{"AccessKeyId":"fixture-access","secretAccessKey":"fixture-secret"}`), 0600)
+	var values credentialValues
+	if err := readJSONFile(path, &values, true); err == nil {
+		t.Fatal("credential field alias accepted")
 	}
 }
 

@@ -1,3 +1,9 @@
+// platformd is the production platform daemon. It runs the production state
+// bootstrap (package statebootstrap) from the platform configuration and the
+// signed release manifest, but the production graph is not composed yet, so
+// it does not serve the public API. It serves only the private control
+// socket, which reports every capability except control.protocol as
+// unavailable (NOT_WIRED).
 package main
 
 import (
@@ -234,7 +240,7 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		return 1
 	}
 	if err := platformdaemon.Serve(ctx, server, publicServer, runtime); err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && platformdaemon.OnlyCancellation(err) {
 			return 0
 		}
 		fmt.Fprintf(dependencies.stderr, "platformd: serve platform listeners: %v\n", err)

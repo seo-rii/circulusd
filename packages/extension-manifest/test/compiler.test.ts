@@ -443,6 +443,23 @@ describe("extension manifest compiler", () => {
     await expect(computeExtensionContentDigest(raw, bundleFiles)).rejects.toBeInstanceOf(ExtensionManifestError);
   });
 
+  it("keeps defaults and checks manifest text with the NFC pinned to Unicode 15.0.0", async () => {
+    // U+105D2 U+0307 is NFC under Unicode 15.0.0, as in Go, but a Unicode
+    // 16.0.0 or later runtime normalizer composes it to U+105C9.
+    const decomposed = manifest({ configuration: { schema: "schemas/config.schema.json", defaults: { outputFormat: "\u{105D2}\u0307" } } });
+    const precomposed = manifest({ configuration: { schema: "schemas/config.schema.json", defaults: { outputFormat: "\u{105C9}" } } });
+    const compiled = await compileExtensionManifest(await signedManifest(decomposed), files());
+    expect(compiled.manifest.configuration.defaults).toEqual({ outputFormat: "\u{105D2}\u0307" });
+    expect(await computeExtensionContentDigest(decomposed, files()))
+      .not.toBe(await computeExtensionContentDigest(precomposed, files()));
+
+    const metadata = (id: string) => manifest({ metadata: { id, version: "1.4.2", publisher: "platform", digest: ZERO_DIGEST } });
+    await expect(computeExtensionContentDigest(metadata("official/\u{105D2}\u0307"), files()))
+      .rejects.toThrow(/canonical two-segment extension ID/);
+    await expect(computeExtensionContentDigest(metadata("official/e\u0301"), files()))
+      .rejects.toThrow(/NFC-normalized/);
+  });
+
   it("requires complete supplied defaults but allows defaults to be omitted", async () => {
     const raw = manifest({ configuration: { schema: "schemas/config.schema.json", defaults: { temperature: 0.5, prefix: "" } } });
     const bundleFiles = files({ "schemas/config.schema.json": JSON.stringify({

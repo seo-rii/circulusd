@@ -1,3 +1,33 @@
+// Package canonical implements the canonical CBOR encoding and structured
+// digest shared by the Go and TypeScript code. The TypeScript side is
+// packages/protocol-types/src/cbor.ts and digest.ts, and both sides are
+// checked against packages/protocol-types/fixtures/v1alpha-golden.json.
+//
+// The canonical form is a subset of CBOR (RFC 8949) with these rules:
+//
+//   - Only null, false, true, integers, text strings, byte strings, arrays
+//     and maps with text-string keys are allowed. Floating-point numbers,
+//     tags, other simple values and indefinite-length items are rejected.
+//   - Integers must lie in the JavaScript safe-integer range,
+//     -(2^53-1) through 2^53-1.
+//   - Every integer and length argument uses its shortest encoding.
+//   - Text must be valid UTF-8. Encode normalizes text and map keys to NFC;
+//     Decode rejects text that is not already NFC.
+//   - Map keys must be unique after NFC normalization. Map entries are
+//     sorted by the length of the encoded key, then bytewise by the encoded
+//     key (the length-first order of RFC 7049 section 3.9).
+//   - Decode rejects bytes after the single top-level value.
+//
+// In Go a value is nil, a bool, a string, Bytes, an int or uint type (not
+// uintptr), Array or Map. Decode returns every integer as int64. Encode and
+// Decode also enforce the depth, byte and item limits in Options; every
+// field is an exact limit, including zero. DefaultOptions allows depth 64,
+// 16 MiB and 1,000,000 items.
+//
+// StructuredDigest returns "sha256:" followed by the lowercase hex SHA-256
+// of the canonical encoding of the array
+// ["circulusd.hash", 1, domain, schemaVersion, payload]. The domain must be
+// non-empty NFC UTF-8, and schemaVersion must be between 1 and 2^53-1.
 package canonical
 
 import (
@@ -9,8 +39,6 @@ import (
 	"fmt"
 	"sort"
 	"unicode/utf8"
-
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -18,6 +46,11 @@ const (
 	defaultMaxBytes = 16 << 20
 	defaultMaxItems = 1_000_000
 	maxSafeInteger  = uint64(9_007_199_254_740_991)
+
+	// structuredDigestMaxDepth leaves room for the digest frame above
+	// defaultMaxDepth, so every value accepted under the default limits can be
+	// digested. It matches TypeScript digestStructuredValue.
+	structuredDigestMaxDepth = 72
 )
 
 var (
@@ -91,15 +124,17 @@ func Decode(encoded []byte, options Options) (Value, error) {
 }
 
 func StructuredDigest(domain string, schemaVersion uint64, payload Value) (string, error) {
-	if domain == "" || !utf8.ValidString(domain) || norm.NFC.String(domain) != domain {
+	if domain == "" || !utf8.ValidString(domain) || !isNFC(domain) {
 		return "", fmt.Errorf("%w: digest domain must be non-empty NFC UTF-8", ErrInvalidValue)
 	}
 	if schemaVersion == 0 || schemaVersion > maxSafeInteger {
 		return "", fmt.Errorf("%w: schema version is outside the shared integer range", ErrInvalidValue)
 	}
+	options := DefaultOptions()
+	options.MaxDepth = structuredDigestMaxDepth
 	encoded, err := Encode(
 		Array{"circulusd.hash", int64(1), domain, int64(schemaVersion), payload},
-		DefaultOptions(),
+		options,
 	)
 	if err != nil {
 		return "", err
@@ -115,7 +150,10 @@ func NormalizeStringSet(values []string) ([]string, error) {
 		if !utf8.ValidString(value) {
 			return nil, fmt.Errorf("%w: set value %d is not UTF-8", ErrInvalidValue, index)
 		}
-		value = norm.NFC.String(value)
+		value, err := NormalizeNFC(value)
+		if err != nil {
+			return nil, err
+		}
 		if _, duplicate := seen[value]; duplicate {
 			return nil, fmt.Errorf("%w: %q", ErrDuplicateKey, value)
 		}
@@ -166,7 +204,10 @@ func encode(output *writer, value Value, depth int, maxDepth int) error {
 		if !utf8.ValidString(value) {
 			return fmt.Errorf("%w: text is not UTF-8", ErrInvalidValue)
 		}
-		value = norm.NFC.String(value)
+		value, err := NormalizeNFC(value)
+		if err != nil {
+			return err
+		}
 		if err := output.appendHead(3, uint64(len(value))); err != nil {
 			return err
 		}
@@ -219,7 +260,10 @@ func encode(output *writer, value Value, depth int, maxDepth int) error {
 			if !utf8.ValidString(key) {
 				return fmt.Errorf("%w: map key is not UTF-8", ErrInvalidValue)
 			}
-			key = norm.NFC.String(key)
+			key, err := NormalizeNFC(key)
+			if err != nil {
+				return err
+			}
 			if _, duplicate := seen[key]; duplicate {
 				return fmt.Errorf("%w: %q", ErrDuplicateKey, key)
 			}
@@ -356,7 +400,7 @@ func (input *decoder) readValue(depth int) (Value, error) {
 			return nil, fmt.Errorf("%w: text is not UTF-8", ErrInvalidEncoding)
 		}
 		text := string(value)
-		if norm.NFC.String(text) != text {
+		if !isNFC(text) {
 			return nil, fmt.Errorf("%w: text is not NFC-normalized", ErrInvalidEncoding)
 		}
 		return text, nil

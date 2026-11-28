@@ -1,4 +1,4 @@
-import { digestBytes } from "@circulusd/protocol-types";
+import { digestBytes, isCanonicalText } from "@circulusd/protocol-types";
 import { digestExtensionJson, normalizeExtensionJson, type JsonValue } from "./configuration-codec.ts";
 import { validateExtensionSchema } from "./configuration-schema.ts";
 export * from "./configuration-codec.ts";
@@ -221,7 +221,7 @@ function boundedString(
       fail(path, "must contain only Unicode scalar values");
     }
   }
-  if (options.requireNfc !== false && value !== value.normalize("NFC")) {
+  if (options.requireNfc !== false && !isCanonicalText(value)) {
     fail(path, "must be NFC-normalized");
   }
   if (options.allowControls !== true && /\p{Cc}/u.test(value)) {
@@ -825,8 +825,16 @@ function prepareExtension(value: unknown, bundleFiles: ExtensionBundleFiles): Pr
     cwd: "/extension",
     fs: createVirtualFileSystem(virtualSources),
   });
-  const snapshot = typeScript.updateSnapshot({ openProjects: ["/extension/tsconfig.json"] });
-  const project = snapshot.getProjects()[0];
+  // The API owns a tsgo child process, so every exit path must close it.
+  let snapshot: ReturnType<typeof typeScript.updateSnapshot>;
+  let project: ReturnType<typeof snapshot.getProjects>[number] | undefined;
+  try {
+    snapshot = typeScript.updateSnapshot({ openProjects: ["/extension/tsconfig.json"] });
+    project = snapshot.getProjects()[0];
+  } catch (error) {
+    typeScript.close();
+    throw error;
+  }
   if (project === undefined) {
     snapshot.dispose();
     typeScript.close();

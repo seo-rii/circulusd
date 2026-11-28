@@ -2296,3 +2296,105 @@ func TestGatewayHandleRejectsEveryChangedTurnAuthorityDimension(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayEndpointAcceptsUpToMaximumEndpointBytes(t *testing.T) {
+	const prefix = "https://gateway.internal/"
+	for _, length := range []int{300, 2048, 2049} {
+		t.Run(fmt.Sprint(length), func(t *testing.T) {
+			ctx := context.Background()
+			store := newDurableMemoryStore()
+			record := secret.Record{
+				SecretID: "secret_long_endpoint", TenantID: tenantID, Version: 1,
+				Exposure: secret.ExposureGatewayHeader, Value: []byte("gateway-value"),
+				InjectionName: "Authorization", Endpoint: prefix + strings.Repeat("a", length-len(prefix)),
+				Audience: "gateway.internal", Active: true,
+			}
+			err := store.CompareAndSwap(ctx, 0, record)
+			if length > 2048 {
+				if !errors.Is(err, secret.ErrInvalidRequest) {
+					t.Fatalf("CompareAndSwap(%d-byte endpoint) error = %v, want ErrInvalidRequest", length, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CompareAndSwap(%d-byte endpoint) error = %v", length, err)
+			}
+			service, err := newTestService(secret.Config{
+				Store: store, Authorizer: &allowingAuthorizer{}, Audit: &recordingAudit{durable: true},
+				Gateway:             &recordingGateway{response: []byte("ok")},
+				MaximumRequestBytes: 1024, MaximumResponseBytes: 1024,
+			})
+			if err != nil {
+				t.Fatalf("NewService() error = %v", err)
+			}
+			handle, err := service.IssueHandle(ctx, secret.IssueRequest{
+				Access: access(), SecretID: record.SecretID, Exposure: record.Exposure,
+				Endpoint: record.Endpoint, Audience: record.Audience,
+			})
+			if err != nil {
+				t.Fatalf("IssueHandle(%d-byte endpoint) error = %v", length, err)
+			}
+			response, err := service.UseGateway(ctx, secret.GatewayUseRequest{
+				Access: access(), Handle: handle, Endpoint: record.Endpoint,
+				Audience: record.Audience, Payload: []byte("request"),
+			})
+			if err != nil || string(response.Payload) != "ok" {
+				t.Fatalf("UseGateway(%d-byte endpoint) = %q, %v", length, response.Payload, err)
+			}
+		})
+	}
+}
+
+func TestIssueHandleRejectsNonCanonicalAuthorityDeadline(t *testing.T) {
+	ctx := context.Background()
+	store := newDurableMemoryStore()
+	record := secret.Record{
+		SecretID: "secret_canonical_deadline", TenantID: tenantID, Version: 1,
+		Exposure: secret.ExposureGatewayHeader, Value: []byte("gateway-value"),
+		InjectionName: "Authorization", Endpoint: "https://gateway.internal",
+		Audience: "gateway.internal", Active: true,
+	}
+	if err := store.CompareAndSwap(ctx, 0, record); err != nil {
+		t.Fatalf("CompareAndSwap() error = %v", err)
+	}
+	gateway := &recordingGateway{response: []byte("ok")}
+	service, err := newTestService(secret.Config{
+		Store: store, Authorizer: &allowingAuthorizer{}, Audit: &recordingAudit{durable: true},
+		Gateway: gateway, MaximumRequestBytes: 1024, MaximumResponseBytes: 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+	canonical := access()
+	handle, err := service.IssueHandle(ctx, secret.IssueRequest{
+		Access: canonical, SecretID: record.SecretID, Exposure: record.Exposure,
+		Endpoint: record.Endpoint, Audience: record.Audience,
+	})
+	if err != nil {
+		t.Fatalf("IssueHandle(canonical) error = %v", err)
+	}
+	for name, deadline := range map[string]time.Time{
+		"fixed zone":          canonical.AuthorityExpiresAt.In(time.FixedZone("UTC+9", 9*60*60)),
+		"local and monotonic": time.Now().Add(time.Hour),
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := canonical
+			changed.AuthorityExpiresAt = deadline
+			if _, err := service.IssueHandle(ctx, secret.IssueRequest{
+				Access: changed, SecretID: record.SecretID, Exposure: record.Exposure,
+				Endpoint: record.Endpoint, Audience: record.Audience,
+			}); !errors.Is(err, secret.ErrInvalidRequest) {
+				t.Fatalf("IssueHandle(non-canonical deadline) error = %v, want ErrInvalidRequest", err)
+			}
+			if _, err := service.UseGateway(ctx, secret.GatewayUseRequest{
+				Access: changed, Handle: handle, Endpoint: record.Endpoint,
+				Audience: record.Audience, Payload: []byte("request"),
+			}); !errors.Is(err, secret.ErrStaleHandle) {
+				t.Fatalf("UseGateway(non-canonical deadline) error = %v, want ErrStaleHandle", err)
+			}
+		})
+	}
+	if gateway.calls != 0 {
+		t.Fatalf("non-canonical authority reached gateway: calls = %d", gateway.calls)
+	}
+}

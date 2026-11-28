@@ -1,10 +1,22 @@
 """Exercise reviewed fork validation against real staged/unstaged Git edits."""
+import contextlib
 import importlib.util
+import io
+import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
+
+
+def load_build_module():
+    spec = importlib.util.spec_from_file_location("native_build_fixture", Path(__file__).with_name("build.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class ReviewedSourceTests(unittest.TestCase):
@@ -16,9 +28,7 @@ class ReviewedSourceTests(unittest.TestCase):
         self.source.mkdir()
         self.package = self.root / "package"
         self.package.mkdir()
-        spec = importlib.util.spec_from_file_location("native_build_fixture", Path(__file__).with_name("build.py"))
-        self.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.module)
+        self.module = load_build_module()
         self.module.__file__ = str(self.package / "build.py")
         originals = {
             "crates/celld/Cargo.toml": "[package]\nname = 'celld'\n",
@@ -89,6 +99,139 @@ class ReviewedSourceTests(unittest.TestCase):
         self.module.COMMIT = "0" * 40
         with self.assertRaisesRegex(ValueError, "not the pinned source commit"):
             self.module.validate_source(self.source)
+
+    def test_untracked_source_files_are_rejected(self):
+        (self.source / "circulusd-native-source.json").write_text("{}\n")
+        expected = self.module.validate_source(self.source)
+        for name in ("crates/celld/build.rs", ".cargo/config.toml", "crates/circulusd-native-proof/src/extra.rs"):
+            file = self.source / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("// untracked\n")
+            with self.assertRaisesRegex(ValueError, "unexpected untracked source files"):
+                self.module.validate_source(self.source)
+            file.unlink()
+        self.assertEqual(self.module.validate_source(self.source), expected)
+
+
+class BuildEnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="circulusd-native-build-environment-")
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.module = load_build_module()
+
+    def test_inherited_cargo_and_rustc_settings_do_not_reach_cargo(self):
+        captured = {}
+
+        class FailedCargo:
+            pid = 0
+
+            def poll(self):
+                return 1
+
+            def wait(self, timeout=None):
+                return 1
+
+        def popen(command, **options):
+            captured.update(options["env"])
+            return FailedCargo()
+
+        build_settings = {
+            "RUSTFLAGS": "-C opt-level=0",
+            "RUSTDOCFLAGS": "--cfg inherited",
+            "RUSTC": "/inherited/rustc",
+            "RUSTC_WRAPPER": "/inherited/wrapper",
+            "RUSTC_BOOTSTRAP": "1",
+            "CARGO_ENCODED_RUSTFLAGS": "-Cdebuginfo=2",
+            "CARGO_BUILD_RUSTFLAGS": "-Ctarget-cpu=native",
+            "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0",
+            "CARGO_BUILD_TARGET": "x86_64-unknown-linux-musl",
+        }
+        network_settings = {"CARGO_NET_OFFLINE": "true", "CARGO_HTTP_TIMEOUT": "60"}
+        inherited = {**build_settings, **network_settings, "CARGO_TARGET_DIR": "/inherited/target"}
+        with mock.patch.dict(os.environ, inherited), \
+                mock.patch.object(self.module, "validate_source", return_value={}), \
+                mock.patch.object(self.module.os, "nice"), \
+                mock.patch.object(self.module.os, "sched_setaffinity"), \
+                mock.patch.object(self.module.subprocess, "check_output", return_value="rustc 1.97.0\n"), \
+                mock.patch.object(self.module.subprocess, "Popen", side_effect=popen), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = self.module.build(self.root, self.root, self.root / "build", self.root / "status.json")
+        self.assertEqual(code, 1)
+        # Compare names only so a failure never prints the inherited environment.
+        self.assertEqual(sorted(build_settings.keys() & captured.keys()), [])
+        self.assertEqual({name: captured.get(name) for name in network_settings}, network_settings)
+        self.assertEqual(captured["CARGO_TARGET_DIR"], str(self.root / "build/target"))
+        self.assertEqual(captured["CARGO_PROFILE_RELEASE_LTO"], "false")
+        self.assertTrue(captured.get("PATH") == os.environ["PATH"], "PATH must still be inherited")
+
+
+class BuildRootCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="circulusd-native-build-cleanup-")
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.module = load_build_module()
+        self.source = self.root / "source"
+        self.source.mkdir()
+        (self.source / "Cargo.lock").write_text("version = 4\n")
+        self.output = self.root / "output"
+        self.output.mkdir(mode=0o700)
+        self.build_root = self.root / "circulusd-native-celld-build-fixture"
+        (self.build_root / "target/release").mkdir(parents=True)
+        (self.build_root / "cargo/registry").mkdir(parents=True)
+        (self.build_root / "cargo/registry/large.crate").write_bytes(b"\0" * 4096)
+
+    def run_build(self, exit_code, remove_build_root):
+        build_root = self.build_root
+
+        class Cargo:
+            pid = 0
+
+            def __init__(self, command, **options):
+                if exit_code == 0:
+                    (build_root / "target/release/celld").write_bytes(b"native celld fixture\n")
+
+            def poll(self):
+                return exit_code
+
+            def wait(self, timeout=None):
+                return exit_code
+
+        def check_output(command, **options):
+            return "rustc 1.97.0\n" if command[0] == "rustc" else "celld 0.3.0\n"
+
+        space = mock.Mock(f_bavail=1 << 40, f_frsize=1)
+        status = self.root / "status.json"
+        with mock.patch.object(self.module, "validate_source", return_value={"patchDigest": "fixture"}), \
+                mock.patch.object(self.module.os, "nice"), \
+                mock.patch.object(self.module.os, "sched_setaffinity"), \
+                mock.patch.object(self.module.os, "statvfs", return_value=space), \
+                mock.patch.object(self.module.subprocess, "check_output", side_effect=check_output), \
+                mock.patch.object(self.module.subprocess, "Popen", side_effect=Cargo), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = self.module.build(self.source, self.output, self.build_root, status, remove_build_root)
+        return code, json.loads(status.read_text())
+
+    def test_default_build_root_is_removed_after_publication(self):
+        code, status = self.run_build(0, remove_build_root=True)
+        self.assertEqual((code, status["exitCode"]), (0, 0))
+        self.assertTrue((self.output / "celld-native").is_file())
+        self.assertTrue((self.output / "provenance.json").is_file())
+        self.assertFalse(self.build_root.exists())
+        self.assertIs(status["buildRootRemoved"], True)
+
+    def test_default_build_root_is_removed_after_a_failed_build(self):
+        code, status = self.run_build(101, remove_build_root=True)
+        self.assertEqual((code, status["exitCode"]), (101, 101))
+        self.assertFalse(self.build_root.exists())
+        self.assertIs(status["buildRootRemoved"], True)
+
+    def test_explicit_build_root_is_kept_for_reuse(self):
+        code, status = self.run_build(0, remove_build_root=False)
+        self.assertEqual(code, 0)
+        self.assertTrue((self.build_root / "cargo/registry/large.crate").is_file())
+        self.assertNotIn("buildRootRemoved", status)
 
 
 if __name__ == "__main__":

@@ -50,6 +50,10 @@ export type AgentCoreInput =
       readonly request: EffectIntent;
       readonly settlement: EffectSettlementOutcome;
     }
+  /**
+   * Results are in request order. The batch stops at the first non-success
+   * settlement, so results may be a prefix of the requests ending with it.
+   */
   | { readonly kind: "tool_settlements"; readonly results: readonly SettledToolResult[] };
 
 export interface AgentCoreStepContext {

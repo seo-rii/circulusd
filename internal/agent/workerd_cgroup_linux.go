@@ -149,6 +149,10 @@ type workerdCgroupRootInspection struct {
 	Controllers      string
 	SubtreeControl   string
 	ChildDirectories int
+	// KillInterface and SwapMaxInterface record whether the root exposes
+	// cgroup.kill and memory.swap.max. Every shard leaf needs both.
+	KillInterface    bool
+	SwapMaxInterface bool
 }
 
 type workerdCgroupBackend interface {
@@ -220,11 +224,14 @@ func newWorkerdCgroupController(config workerdCgroupConfig) (*workerdCgroupContr
 }
 
 func newWorkerdCgroupControllerWithBackend(config workerdCgroupConfig, backend workerdCgroupBackend) (*workerdCgroupController, error) {
+	// The kernel stores memory.max rounded down to a whole page and prepare
+	// requires an exact readback, so the limit must be a page multiple.
 	if config.RootPath == "" || len(config.RootPath) > maximumWorkerdCgroupPathBytes || strings.IndexByte(config.RootPath, 0) >= 0 ||
 		!filepath.IsAbs(config.RootPath) || filepath.Clean(config.RootPath) != config.RootPath || config.RootPath == string(filepath.Separator) ||
 		config.MaximumShards < 1 || config.MaximumShards > maximumWorkerdCgroupShards ||
 		config.DrainTimeout <= 0 || config.DrainTimeout > maximumWorkerdCgroupDrainTimeout ||
-		config.MemoryMaxBytes < 1 || config.MemoryMaxBytes > maximumWorkerdCgroupMemoryBytes || config.SwapMaxBytes != 0 ||
+		config.MemoryMaxBytes < 1 || config.MemoryMaxBytes%uint64(os.Getpagesize()) != 0 ||
+		config.MemoryMaxBytes > maximumWorkerdCgroupMemoryBytes || config.SwapMaxBytes != 0 ||
 		config.CPUMax.QuotaMicros < minimumWorkerdCgroupCPUQuota || config.CPUMax.QuotaMicros > maximumWorkerdCgroupCPUQuota ||
 		config.CPUMax.PeriodMicros < minimumWorkerdCgroupCPUPeriod || config.CPUMax.PeriodMicros > maximumWorkerdCgroupCPUPeriod ||
 		config.PIDsMax < 1 || config.PIDsMax > maximumWorkerdCgroupPIDs {
@@ -295,6 +302,12 @@ func newWorkerdCgroupControllerWithBackend(config workerdCgroupConfig, backend w
 		} else if missingController {
 			rootErr = fmt.Errorf("%w: required controller is unavailable", errWorkerdCgroupUnavailable)
 		}
+	}
+	// prepare writes memory.swap.max on every leaf and destroy kills through
+	// cgroup.kill. cgroup.kill also implies Linux 5.14 or newer, and with it
+	// the CLONE_INTO_CGROUP (5.7) that attaches each workerd at clone time.
+	if rootErr == nil && (!inspection.KillInterface || !inspection.SwapMaxInterface) {
+		rootErr = fmt.Errorf("%w: delegated root lacks cgroup.kill or memory.swap.max", errWorkerdCgroupUnavailable)
 	}
 	if rootErr != nil {
 		_ = backend.closeFD(inspection.DirectoryFD)
@@ -478,12 +491,29 @@ func (controller *workerdCgroupController) prepare(ctx context.Context, agentIns
 	}
 	fd, identity, err := controller.backend.openChild(controller.rootFD, name)
 	if err != nil {
+		openErr := classifyWorkerdCgroupError(workerdCgroupErrorScopeProvisioned, "open shard cgroup", err)
+		// Running out of descriptors or memory says nothing about the new
+		// leaf's integrity, so remove it by name and keep the controller. A
+		// cgroup with processes or children cannot be removed, so a leaf
+		// replaced in the meantime makes the removal fail and still poisons.
+		if errno, isErrno := err.(unix.Errno); isErrno && (errno == unix.EMFILE || errno == unix.ENFILE || errno == unix.ENOMEM) {
+			controller.beginAuthorityWrite()
+			removeErr := controller.backend.removeChild(controller.rootFD, name)
+			controller.endAuthorityWrite()
+			if removeErr == nil {
+				controller.mu.Lock()
+				controller.reserved--
+				controller.mu.Unlock()
+				return nil, openErr
+			}
+			openErr = errors.Join(openErr, classifyWorkerdCgroupError(workerdCgroupErrorScopeProvisioned, "remove unopened shard cgroup", removeErr))
+		}
 		controller.mu.Lock()
 		controller.reserved--
 		controller.poisoned = true
 		controller.notifyAuthorityChangedLocked()
 		controller.mu.Unlock()
-		return nil, errors.Join(classifyWorkerdCgroupError(workerdCgroupErrorScopeProvisioned, "open shard cgroup", err), errWorkerdCgroupPoisoned)
+		return nil, errors.Join(openErr, errWorkerdCgroupPoisoned)
 	}
 	lease := &workerdCgroupLease{
 		controller: controller, name: name, agentInstanceID: agentInstanceID,
@@ -697,9 +727,16 @@ func parseWorkerdCgroupCounters(value string) (map[string]uint64, error) {
 			return nil, fmt.Errorf("%w: malformed cgroup counter line", errWorkerdCgroupContract)
 		}
 		name := line[:separator]
-		for _, character := range name {
-			if (character < 'a' || character > 'z') && (character < '0' || character > '9') && character != '_' {
+		// Kernel counter names may be dotted (cpu.stat core_sched.force_idle_usec);
+		// each dot-separated segment must be non-empty.
+		for _, segment := range strings.Split(name, ".") {
+			if segment == "" {
 				return nil, fmt.Errorf("%w: malformed cgroup counter name", errWorkerdCgroupContract)
+			}
+			for _, character := range segment {
+				if (character < 'a' || character > 'z') && (character < '0' || character > '9') && character != '_' {
+					return nil, fmt.Errorf("%w: malformed cgroup counter name", errWorkerdCgroupContract)
+				}
 			}
 		}
 		if _, duplicate := counters[name]; duplicate {
@@ -1275,6 +1312,19 @@ func (backend linuxWorkerdCgroupBackend) inspectRoot(rootPath string) (workerdCg
 		_ = unix.Close(currentFD)
 		return workerdCgroupRootInspection{}, err
 	}
+	var interfacePresent [2]bool
+	for index, name := range []string{"cgroup.kill", "memory.swap.max"} {
+		var interfaceStat unix.Stat_t
+		statErr := unix.Fstatat(currentFD, name, &interfaceStat, unix.AT_SYMLINK_NOFOLLOW)
+		if errors.Is(statErr, unix.ENOENT) {
+			continue
+		}
+		if statErr != nil {
+			_ = unix.Close(currentFD)
+			return workerdCgroupRootInspection{}, statErr
+		}
+		interfacePresent[index] = interfaceStat.Mode&unix.S_IFMT == unix.S_IFREG
+	}
 	directoryFD, err := unix.Openat2(currentFD, ".", &unix.OpenHow{
 		Flags: uint64(unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC), Resolve: workerdCgroupSecureResolve,
 	})
@@ -1332,6 +1382,8 @@ func (backend linuxWorkerdCgroupBackend) inspectRoot(rootPath string) (workerdCg
 		Controllers:      controllers,
 		SubtreeControl:   subtreeControl,
 		ChildDirectories: childDirectories,
+		KillInterface:    interfacePresent[0],
+		SwapMaxInterface: interfacePresent[1],
 	}, nil
 }
 

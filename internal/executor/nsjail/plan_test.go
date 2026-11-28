@@ -438,3 +438,41 @@ func TestExplicitRlimitsDoNotRaiseCgroupLimitsAndAreSealed(t *testing.T) {
 		t.Fatal("configuration clone mutated sealed plan")
 	}
 }
+
+func TestUnspecifiedAddressSpaceRlimitIsUnlimitedNotMemorySized(t *testing.T) {
+	planner, err := NewPlanner(validConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := validRequest(t)
+	request.Resources.AddressSpaceBytes = 0
+	plan, err := planner.Build(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configuration := string(plan.Configuration())
+	// Virtual address space is not resident memory: Go and V8 runtimes reserve
+	// far more address space than they touch, so an RLIMIT_AS equal to the
+	// cgroup memory limit kills sandboxd at startup. memory.max is authoritative.
+	if !strings.Contains(configuration, "rlimit_as_type: INF\n") {
+		t.Fatalf("unspecified RLIMIT_AS is not unlimited:\n%s", configuration)
+	}
+	if strings.Contains(configuration, "rlimit_as: ") {
+		t.Fatalf("unspecified RLIMIT_AS emitted a numeric ceiling:\n%s", configuration)
+	}
+	if !strings.Contains(configuration, "cgroup_mem_max: 268435456\ncgroup_mem_swap_max: 0\n") {
+		t.Fatalf("cgroup memory limit is no longer authoritative:\n%s", configuration)
+	}
+
+	request.Resources.AddressSpaceBytes = 4 << 30
+	explicit, err := planner.Build(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(explicit.Configuration()), "rlimit_as: 4096\nrlimit_as_type: VALUE\n") {
+		t.Fatalf("explicit RLIMIT_AS not applied verbatim:\n%s", explicit.Configuration())
+	}
+	if explicit.Digest() == plan.Digest() {
+		t.Fatal("explicit and unlimited RLIMIT_AS share a plan digest")
+	}
+}

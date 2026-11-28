@@ -130,6 +130,29 @@ describe("SessionHost Worker Loader boundary", () => {
     }
   });
 
+  it("checks identifiers with the NFC pinned to Unicode 15.0.0", async () => {
+    // U+105D2 U+0307 is canonical under the pinned normalizer, but a Unicode
+    // 16.0.0 or later runtime normalizer composes it to U+105C9.
+    const pinned = new SessionHost({
+      loader: new FakeLoader(),
+      verifier: new FakeVerifier(),
+      bindings: bindings("pinned-nfc"),
+    });
+    const flags = ["nodejs_compat", "streams_enable_constructors", "x\u{105D2}\u0307"];
+    await expect(pinned.load(await revision({ compatibilityFlags: flags }))).resolves.toMatchObject({
+      workerId: expect.any(String),
+    });
+
+    const decomposed = new SessionHost({
+      loader: new FakeLoader(),
+      verifier: new FakeVerifier(),
+      bindings: bindings("decomposed-nfc"),
+    });
+    await expect(
+      decomposed.load(await revision({ compatibilityFlags: ["e\u0301"] })),
+    ).rejects.toMatchObject({ code: "INVALID_RUNTIME" });
+  });
+
   it("rejects incomplete stable binding sets during construction", () => {
     expect(
       () =>
