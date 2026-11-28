@@ -4,9 +4,11 @@ import {
   type Digest,
 } from "@circulusd/protocol-types";
 
-import { controlError } from "./errors.ts";
+import { controlError, type ControlAggregateErrorCode } from "./errors.ts";
 import {
+  AUDIT_APPEND_MAX_STATE_BYTES,
   AUDIT_EVENT_MAX_BYTES,
+  AUDIT_PRUNE_MAX_ENTRIES,
   AUDIT_STATE_MAX_BYTES,
   assertEncodedSize,
   semanticCommandDigest,
@@ -22,10 +24,14 @@ import {
   CONTROL_STATE_SCHEMA_VERSION,
   type ApplyAuditCommandResult,
   type AuditAggregateState,
+  type AuditCheckpointAttestation,
   type AuditCommand,
   type AuditCommandOutcome,
+  type AuditCorrelation,
   type AuditEntry,
   type AuditEventInput,
+  type AuditReadResult,
+  type AuditRetentionBase,
   type ControlAuthoritySnapshot,
   type ControlCommandReceipt,
   type CreateAuditStateInput,
@@ -33,11 +39,20 @@ import {
 
 export const AUDIT_GENESIS_HASH = `sha256:${"0".repeat(64)}` as Digest;
 
+/** Event types of the entries the cell writes for its own retention commands. */
+export const AUDIT_CHECKPOINT_EVENT_TYPE = "audit.checkpoint";
+export const AUDIT_PRUNE_EVENT_TYPE = "audit.prune";
+/** Ordinary appends may not use this event type prefix. */
+const AUDIT_RESERVED_EVENT_TYPE_PREFIX = "audit.";
+const ED25519_PUBLIC_KEY_BYTES = 32;
+const ED25519_SIGNATURE_BYTES = 64;
+
 const AUDIT_STATE_FIELDS = [
   "schemaVersion",
   "tenantId",
   "sequence",
   "headHash",
+  "retention",
   "entries",
   "commandReceipts",
 ] as const;
@@ -233,21 +248,237 @@ async function auditEntryHash(
   }
 }
 
+
+const NULL_CORRELATION: AuditCorrelation = Object.freeze({
+  userId: null,
+  sessionId: null,
+  turnId: null,
+  effectId: null,
+  runtimeRevision: null,
+  workspaceId: null,
+  agentShardId: null,
+  placementGeneration: null,
+  executionBackend: null,
+  executionEnvironmentRevision: null,
+  sandboxId: null,
+  sandboxGeneration: null,
+  invocationId: null,
+});
+
+export const AUDIT_GENESIS_RETENTION: AuditRetentionBase = Object.freeze({
+  throughSequence: 0,
+  throughHash: AUDIT_GENESIS_HASH,
+});
+
+function hexBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+/**
+ * The 32 bytes a checkpoint signer signs with Ed25519: the raw SHA-256 of the
+ * canonical checkpoint claims.
+ */
+export async function auditCheckpointSigningMessage(
+  tenantId: string,
+  throughSequence: number,
+  throughHash: Digest,
+  keyId: string,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const digest = await digestStructuredValue("circulusd.audit-checkpoint", 1, {
+    tenantId,
+    throughSequence,
+    throughHash,
+    keyId,
+  });
+  return hexBytes(digest.slice("sha256:".length));
+}
+
+function validatedBytes(
+  value: unknown,
+  field: string,
+  length: number,
+  errorCode: ControlAggregateErrorCode,
+): Uint8Array {
+  if (!(value instanceof Uint8Array) || value.byteLength !== length) {
+    controlError(errorCode, `${field} must be ${length} bytes`);
+  }
+  return value;
+}
+
+function validatedCheckpointAttestation(
+  value: unknown,
+  field: string,
+  errorCode: ControlAggregateErrorCode,
+): AuditCheckpointAttestation {
+  const record = validatedExactFields(
+    value,
+    ["throughSequence", "throughHash", "keyId", "publicKey", "signature"],
+    [],
+    field,
+    errorCode,
+  );
+  return {
+    throughSequence: validatedInteger(record.throughSequence, `${field}.throughSequence`, 1),
+    throughHash: validatedDigest(record.throughHash, `${field}.throughHash`),
+    keyId: validatedIdentifier(record.keyId, `${field}.keyId`),
+    publicKey: Uint8Array.from(
+      validatedBytes(record.publicKey, `${field}.publicKey`, ED25519_PUBLIC_KEY_BYTES, errorCode),
+    ),
+    signature: Uint8Array.from(
+      validatedBytes(record.signature, `${field}.signature`, ED25519_SIGNATURE_BYTES, errorCode),
+    ),
+  };
+}
+
+async function verifyCheckpointSignature(
+  tenantId: string,
+  checkpoint: AuditCheckpointAttestation,
+): Promise<void> {
+  const message = await auditCheckpointSigningMessage(
+    tenantId,
+    checkpoint.throughSequence,
+    checkpoint.throughHash,
+    checkpoint.keyId,
+  );
+  let verified = false;
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      Uint8Array.from(checkpoint.publicKey),
+      { name: "Ed25519" },
+      false,
+      ["verify"],
+    );
+    verified = await crypto.subtle.verify(
+      { name: "Ed25519" },
+      key,
+      Uint8Array.from(checkpoint.signature),
+      message,
+    );
+  } catch {
+    verified = false;
+  }
+  if (!verified) {
+    controlError("INVALID_ARGUMENT", "audit checkpoint signature does not verify");
+  }
+}
+
+export type AuditMaintenanceRecord =
+  | {
+      readonly kind: "checkpoint";
+      readonly checkpoint: AuditCheckpointAttestation;
+    }
+  | {
+      readonly kind: "prune";
+      readonly checkpointSequence: number;
+      readonly throughSequence: number;
+      readonly throughHash: Digest;
+    };
+
+/**
+ * Parses the record of a checkpoint or prune entry, or returns null for an
+ * ordinary event. Malformed retention entries fail with errorCode.
+ */
+export function auditMaintenanceRecord(
+  entry: AuditEntry,
+  errorCode: ControlAggregateErrorCode = "FAILED_PRECONDITION",
+): AuditMaintenanceRecord | null {
+  const { event } = entry;
+  if (
+    event.eventType !== AUDIT_CHECKPOINT_EVENT_TYPE &&
+    event.eventType !== AUDIT_PRUNE_EVENT_TYPE
+  ) {
+    return null;
+  }
+  const field = `audit entry ${entry.sequence}.event`;
+  if (
+    event.result !== "success" ||
+    Object.values(event.correlation).some((value) => value !== null)
+  ) {
+    controlError(errorCode, `${field} is not a well-formed retention entry`);
+  }
+  if (event.eventType === AUDIT_CHECKPOINT_EVENT_TYPE) {
+    const checkpoint = validatedCheckpointAttestation(
+      event.metadata,
+      `${field}.metadata`,
+      errorCode,
+    );
+    if (checkpoint.throughSequence >= entry.sequence) {
+      controlError(errorCode, `${field} checkpoints a later chain point`);
+    }
+    return { kind: "checkpoint", checkpoint };
+  }
+  const record = validatedExactFields(
+    event.metadata,
+    ["checkpointSequence", "throughSequence", "throughHash"],
+    [],
+    `${field}.metadata`,
+    errorCode,
+  );
+  const checkpointSequence = validatedInteger(
+    record.checkpointSequence,
+    `${field}.metadata.checkpointSequence`,
+    2,
+  );
+  const throughSequence = validatedInteger(
+    record.throughSequence,
+    `${field}.metadata.throughSequence`,
+    1,
+  );
+  if (throughSequence >= checkpointSequence || checkpointSequence >= entry.sequence) {
+    controlError(errorCode, `${field} prune references are out of order`);
+  }
+  return {
+    kind: "prune",
+    checkpointSequence,
+    throughSequence,
+    throughHash: validatedDigest(record.throughHash, `${field}.metadata.throughHash`),
+  };
+}
+
 export interface AuditAppendHead {
   readonly tenantId: string;
   readonly sequence: number;
   readonly headHash: Digest;
   readonly previousTimestamp: number | null;
+  readonly retentionThroughSequence: number;
 }
 
-export interface PreparedAuditAppendCommand {
+export type PreparedAuditMaintenance =
+  | {
+      readonly kind: "checkpoint";
+      readonly checkpoint: AuditCheckpointAttestation;
+    }
+  | {
+      readonly kind: "prune";
+      readonly checkpointSequence: number;
+      readonly throughSequence: number;
+      readonly throughHash: Digest;
+    };
+
+export interface PreparedAuditCommand {
   readonly commandId: string;
   readonly expectedSequence: number;
+  /** The event the command appends: the caller's, or the cell's own retention record. */
   readonly event: AuditEventInput;
   readonly commandDigest: Digest;
+  readonly maintenance: PreparedAuditMaintenance | null;
 }
 
-export type AppliedAuditAppend =
+/**
+ * Retained entries a checkpoint or prune is checked against. Each is
+ * undefined when that sequence is pruned or beyond the head.
+ */
+export interface AuditMaintenanceView {
+  readonly through: AuditEntry | undefined;
+  readonly checkpoint: AuditEntry | undefined;
+}
+
+export type AppliedAuditCommand =
   | {
       readonly replayed: true;
       readonly outcome: AuditCommandOutcome;
@@ -259,6 +490,8 @@ export type AppliedAuditAppend =
       readonly receipt: ControlCommandReceipt<AuditCommandOutcome>;
       readonly outcome: AuditCommandOutcome;
       readonly commandDigest: Digest;
+      /** The retention base after a prune; null for every other command. */
+      readonly retention: AuditRetentionBase | null;
     };
 
 export async function validateAuditEntryReceipt(
@@ -343,6 +576,29 @@ export async function validateAuditEntryReceipt(
   }
 }
 
+export function validatedAuditRetention(
+  value: unknown,
+  field: string,
+): AuditRetentionBase {
+  const record = validatedExactFields(
+    value,
+    ["throughSequence", "throughHash"],
+    [],
+    field,
+    "FAILED_PRECONDITION",
+  );
+  const throughSequence = validatedInteger(
+    record.throughSequence,
+    `${field}.throughSequence`,
+    0,
+  );
+  const throughHash = validatedDigest(record.throughHash, `${field}.throughHash`);
+  if ((throughSequence === 0) !== (throughHash === AUDIT_GENESIS_HASH)) {
+    controlError("FAILED_PRECONDITION", `${field} genesis point is inconsistent`);
+  }
+  return { throughSequence, throughHash };
+}
+
 function assertAuditStateShape(state: AuditAggregateState): void {
   validatedExactFields(
     state,
@@ -357,17 +613,23 @@ function assertAuditStateShape(state: AuditAggregateState): void {
   validatedIdentifier(state.tenantId, "state.tenantId");
   validatedInteger(state.sequence, "state.sequence", 0);
   validatedDigest(state.headHash, "state.headHash");
+  const retention = validatedAuditRetention(state.retention, "state.retention");
+  const base = retention.throughSequence;
+  if (base > state.sequence) {
+    controlError("FAILED_PRECONDITION", "audit retention base is beyond the head");
+  }
   if (!Array.isArray(state.entries) || !Array.isArray(state.commandReceipts)) {
     controlError("FAILED_PRECONDITION", "audit entries and receipts must be arrays");
   }
   if (
-    state.entries.length !== state.sequence ||
-    state.commandReceipts.length !== state.sequence
+    state.entries.length !== state.sequence - base ||
+    state.commandReceipts.length !== state.sequence - base
   ) {
     controlError("FAILED_PRECONDITION", "audit sequence, entries, and receipts must agree");
   }
-  let expectedPreviousHash = AUDIT_GENESIS_HASH;
+  let expectedPreviousHash = retention.throughHash;
   let previousTimestamp = -1;
+  let latestPrune: Extract<AuditMaintenanceRecord, { kind: "prune" }> | null = null;
   for (const [index, entry] of state.entries.entries()) {
     validatedExactFields(
       entry,
@@ -376,7 +638,7 @@ function assertAuditStateShape(state: AuditAggregateState): void {
       `state.entries[${index}]`,
       "FAILED_PRECONDITION",
     );
-    if (entry.sequence !== index + 1) {
+    if (entry.sequence !== base + index + 1) {
       controlError("FAILED_PRECONDITION", "audit entry sequence is not contiguous");
     }
     validatedDigest(entry.previousHash, `state.entries[${index}].previousHash`);
@@ -392,10 +654,30 @@ function assertAuditStateShape(state: AuditAggregateState): void {
     if (validatedEvent.timestamp < previousTimestamp) {
       controlError("FAILED_PRECONDITION", "audit timestamps must not decrease");
     }
+    const maintenance = auditMaintenanceRecord(entry);
+    if (maintenance?.kind === "prune") {
+      latestPrune = maintenance;
+    } else if (
+      maintenance?.kind === "checkpoint" &&
+      maintenance.checkpoint.throughSequence > base &&
+      state.entries[maintenance.checkpoint.throughSequence - base - 1]?.hash !==
+        maintenance.checkpoint.throughHash
+    ) {
+      controlError("FAILED_PRECONDITION", "audit checkpoint disagrees with the chain");
+    }
     previousTimestamp = validatedEvent.timestamp;
     expectedPreviousHash = entry.hash;
   }
-  const expectedHead = state.entries.at(-1)?.hash ?? AUDIT_GENESIS_HASH;
+  if (
+    (base === 0 && latestPrune !== null) ||
+    (base > 0 &&
+      (latestPrune === null ||
+        latestPrune.throughSequence !== base ||
+        latestPrune.throughHash !== retention.throughHash))
+  ) {
+    controlError("FAILED_PRECONDITION", "audit retention base disagrees with its prune entry");
+  }
+  const expectedHead = state.entries.at(-1)?.hash ?? retention.throughHash;
   if (state.headHash !== expectedHead) {
     controlError("FAILED_PRECONDITION", "audit headHash does not match the chain head");
   }
@@ -414,7 +696,7 @@ function assertAuditStateShape(state: AuditAggregateState): void {
     }
     commandIds.add(commandId);
     validatedDigest(receipt.commandDigest, `receipt[${index}].commandDigest`);
-    if (receipt.committedSequence !== index + 1) {
+    if (receipt.committedSequence !== base + index + 1) {
       controlError("FAILED_PRECONDITION", "audit receipt sequence is not contiguous");
     }
     const outcomeField = `receipt[${index}].outcome`;
@@ -448,6 +730,7 @@ export function createAuditState(input: CreateAuditStateInput): AuditAggregateSt
     tenantId: validatedIdentifier(input.tenantId, "input.tenantId"),
     sequence: 0,
     headHash: AUDIT_GENESIS_HASH,
+    retention: { ...AUDIT_GENESIS_RETENTION },
     entries: [],
     commandReceipts: [],
   };
@@ -457,7 +740,8 @@ export function createAuditState(input: CreateAuditStateInput): AuditAggregateSt
 
 export async function validateAuditState(state: AuditAggregateState): Promise<void> {
   assertAuditStateShape(state);
-  let expectedPreviousHash = AUDIT_GENESIS_HASH;
+  const base = state.retention.throughSequence;
+  let expectedPreviousHash = state.retention.throughHash;
   let previousTimestamp: number | null = null;
   for (const [index, entry] of state.entries.entries()) {
     const receipt = state.commandReceipts[index];
@@ -469,7 +753,7 @@ export async function validateAuditState(state: AuditAggregateState): Promise<vo
     }
     await validateAuditEntryReceipt(
       state.tenantId,
-      index + 1,
+      base + index + 1,
       expectedPreviousHash,
       previousTimestamp,
       entry,
@@ -504,13 +788,26 @@ export function validateAuditReadRequest(
   return { afterSequence, limit };
 }
 
+export function validateAuditStatusRequest(
+  tenantId: string,
+  authority: ControlAuthoritySnapshot,
+  now: number,
+): void {
+  validatedAuthority(
+    authority,
+    { tenantId, subjectKind: "tenant", subjectId: tenantId },
+    now,
+    "audit.read",
+  );
+}
+
 export async function readAuditEntries(
   state: AuditAggregateState,
   afterSequenceInput: number,
   limitInput: number,
   authority: ControlAuthoritySnapshot,
   now: number,
-): Promise<AuditEntry[]> {
+): Promise<AuditReadResult> {
   await validateAuditState(state);
   const { afterSequence, limit } = validateAuditReadRequest(
     state.tenantId,
@@ -519,54 +816,229 @@ export async function readAuditEntries(
     authority,
     now,
   );
-  return structuredClone(
-    state.entries.filter((entry) => entry.sequence > afterSequence).slice(0, limit),
+  const retention = structuredClone(state.retention);
+  if (afterSequence < retention.throughSequence) {
+    return { kind: "pruned", retention };
+  }
+  return {
+    kind: "entries",
+    retention,
+    entries: structuredClone(
+      state.entries.filter((entry) => entry.sequence > afterSequence).slice(0, limit),
+    ),
+  };
+}
+
+function maintenanceEvent(
+  now: number,
+  actorUserId: string,
+  eventType: string,
+  metadata: unknown,
+): AuditEventInput {
+  return validatedAuditEvent(
+    {
+      timestamp: now,
+      actorUserId,
+      eventType,
+      result: "success",
+      correlation: { ...NULL_CORRELATION },
+      metadata,
+    },
+    "retention event",
+    now,
   );
 }
 
-export async function prepareAuditAppendCommand(
+export async function prepareAuditCommand(
   tenantId: string,
   command: AuditCommand,
-): Promise<PreparedAuditAppendCommand> {
+): Promise<PreparedAuditCommand> {
   const commandRecord = validatedDataRecord(command, "command");
-  if (commandRecord.kind !== "append_audit_event") {
+  const kind = commandRecord.kind;
+  if (
+    kind !== "append_audit_event" &&
+    kind !== "record_audit_checkpoint" &&
+    kind !== "prune_audit_prefix"
+  ) {
     controlError("INVALID_ARGUMENT", "unknown Audit command kind");
   }
+  const payloadFields = kind === "append_audit_event"
+    ? ["event"]
+    : kind === "record_audit_checkpoint"
+      ? ["checkpoint"]
+      : ["checkpointSequence", "throughSequence", "throughHash"];
   validatedExactFields(
     command,
-    ["kind", "commandId", "expectedSequence", "now", "authority", "event"],
+    ["kind", "commandId", "expectedSequence", "now", "authority", ...payloadFields],
     [],
     "command",
   );
-  const commandId = validatedIdentifier(command.commandId, "command.commandId");
+  const commandId = validatedIdentifier(commandRecord.commandId, "command.commandId");
   const expectedSequence = validatedInteger(
-    command.expectedSequence,
+    commandRecord.expectedSequence,
     "command.expectedSequence",
     0,
   );
-  const now = validatedInteger(command.now, "command.now", 0);
+  const now = validatedInteger(commandRecord.now, "command.now", 0);
   const authority = validatedAuthority(
-    command.authority,
+    commandRecord.authority,
     { tenantId, subjectKind: "tenant", subjectId: tenantId },
     now,
-    "audit.append",
+    kind === "append_audit_event"
+      ? "audit.append"
+      : kind === "record_audit_checkpoint"
+        ? "audit.checkpoint"
+        : "audit.prune",
   );
-  const event = validatedAuditEvent(command.event, "command.event", now);
-  if (event.actorUserId !== authority.actorUserId) {
-    controlError("PERMISSION_DENIED", "audit actor must match the authenticated actor");
+
+  if (kind === "append_audit_event") {
+    const event = validatedAuditEvent(commandRecord.event, "command.event", now);
+    if (event.actorUserId !== authority.actorUserId) {
+      controlError("PERMISSION_DENIED", "audit actor must match the authenticated actor");
+    }
+    if (event.eventType.startsWith(AUDIT_RESERVED_EVENT_TYPE_PREFIX)) {
+      controlError(
+        "INVALID_ARGUMENT",
+        `audit event types starting with ${AUDIT_RESERVED_EVENT_TYPE_PREFIX} are reserved`,
+      );
+    }
+    const commandDigest = await semanticCommandDigest(
+      "circulusd.state-app.audit-command",
+      { tenantId, kind, commandId, expectedSequence, event },
+    );
+    return { commandId, expectedSequence, event, commandDigest, maintenance: null };
+  }
+
+  if (kind === "record_audit_checkpoint") {
+    const checkpoint = validatedCheckpointAttestation(
+      commandRecord.checkpoint,
+      "command.checkpoint",
+      "INVALID_ARGUMENT",
+    );
+    if (checkpoint.throughSequence > expectedSequence) {
+      controlError("INVALID_ARGUMENT", "an audit checkpoint cannot cover a later sequence");
+    }
+    await verifyCheckpointSignature(tenantId, checkpoint);
+    const commandDigest = await semanticCommandDigest(
+      "circulusd.state-app.audit-command",
+      { tenantId, kind, commandId, expectedSequence, checkpoint },
+    );
+    return {
+      commandId,
+      expectedSequence,
+      event: maintenanceEvent(
+        now,
+        authority.actorUserId,
+        AUDIT_CHECKPOINT_EVENT_TYPE,
+        checkpoint,
+      ),
+      commandDigest,
+      maintenance: { kind: "checkpoint", checkpoint },
+    };
+  }
+
+  const checkpointSequence = validatedInteger(
+    commandRecord.checkpointSequence,
+    "command.checkpointSequence",
+    2,
+  );
+  const throughSequence = validatedInteger(
+    commandRecord.throughSequence,
+    "command.throughSequence",
+    1,
+  );
+  const throughHash = validatedDigest(commandRecord.throughHash, "command.throughHash");
+  if (throughSequence >= checkpointSequence || checkpointSequence > expectedSequence) {
+    controlError(
+      "INVALID_ARGUMENT",
+      "an audit prune must end before a checkpoint entry at or below the head",
+    );
   }
   const commandDigest = await semanticCommandDigest(
     "circulusd.state-app.audit-command",
-    { tenantId, kind: command.kind, commandId, expectedSequence, event },
+    {
+      tenantId,
+      kind,
+      commandId,
+      expectedSequence,
+      checkpointSequence,
+      throughSequence,
+      throughHash,
+    },
   );
-  return { commandId, expectedSequence, event, commandDigest };
+  return {
+    commandId,
+    expectedSequence,
+    event: maintenanceEvent(now, authority.actorUserId, AUDIT_PRUNE_EVENT_TYPE, {
+      checkpointSequence,
+      throughSequence,
+      throughHash,
+    }),
+    commandDigest,
+    maintenance: { kind: "prune", checkpointSequence, throughSequence, throughHash },
+  };
 }
 
-export async function applyPreparedAuditAppend(
+/** The retained sequences a checkpoint or prune must be checked against. */
+export function auditMaintenanceTargets(
+  maintenance: PreparedAuditMaintenance,
+): { readonly through: number; readonly checkpoint: number | null } {
+  return maintenance.kind === "checkpoint"
+    ? { through: maintenance.checkpoint.throughSequence, checkpoint: null }
+    : { through: maintenance.throughSequence, checkpoint: maintenance.checkpointSequence };
+}
+
+function assertMaintenanceAllowed(
+  maintenance: PreparedAuditMaintenance,
   head: AuditAppendHead,
-  command: PreparedAuditAppendCommand,
+  view: AuditMaintenanceView | null,
+): AuditRetentionBase | null {
+  const base = head.retentionThroughSequence;
+  if (maintenance.kind === "checkpoint") {
+    const { throughSequence, throughHash } = maintenance.checkpoint;
+    if (throughSequence <= base) {
+      controlError("FAILED_PRECONDITION", "an audit checkpoint cannot cover a pruned point");
+    }
+    if (view?.through?.sequence !== throughSequence || view.through.hash !== throughHash) {
+      controlError("FAILED_PRECONDITION", "audit checkpoint hash does not match the chain");
+    }
+    return null;
+  }
+  const { checkpointSequence, throughSequence, throughHash } = maintenance;
+  if (throughSequence <= base) {
+    controlError("FAILED_PRECONDITION", "the audit prefix is already pruned");
+  }
+  if (throughSequence - base > AUDIT_PRUNE_MAX_ENTRIES) {
+    controlError(
+      "FAILED_PRECONDITION",
+      `an audit prune may remove at most ${AUDIT_PRUNE_MAX_ENTRIES} entries`,
+    );
+  }
+  const checkpointEntry = view?.checkpoint;
+  const checkpoint = checkpointEntry?.sequence === checkpointSequence
+    ? auditMaintenanceRecord(checkpointEntry)
+    : null;
+  if (checkpoint?.kind !== "checkpoint") {
+    controlError(
+      "FAILED_PRECONDITION",
+      `audit entry ${checkpointSequence} is not a retained checkpoint`,
+    );
+  }
+  if (checkpoint.checkpoint.throughSequence < throughSequence) {
+    controlError("FAILED_PRECONDITION", "the audit prefix is not covered by the checkpoint");
+  }
+  if (view?.through?.sequence !== throughSequence || view.through.hash !== throughHash) {
+    controlError("FAILED_PRECONDITION", "audit prune hash does not match the chain");
+  }
+  return { throughSequence, throughHash };
+}
+
+export async function applyPreparedAuditCommand(
+  head: AuditAppendHead,
+  command: PreparedAuditCommand,
   existingReceipt: ControlCommandReceipt<AuditCommandOutcome> | undefined,
-): Promise<AppliedAuditAppend> {
+  view: AuditMaintenanceView | null,
+): Promise<AppliedAuditCommand> {
   if (existingReceipt !== undefined) {
     if (
       existingReceipt.commandId !== command.commandId ||
@@ -583,6 +1055,14 @@ export async function applyPreparedAuditAppend(
       replayed: true,
     };
   }
+  if (command.expectedSequence < head.retentionThroughSequence) {
+    // Had this command committed, its receipt would now be pruned: whether it
+    // did can no longer be answered, so it is neither replayed nor appended.
+    controlError(
+      "FAILED_PRECONDITION",
+      `audit receipts through sequence ${head.retentionThroughSequence} are outside the retention window`,
+    );
+  }
   if (command.expectedSequence !== head.sequence) {
     controlError(
       "CONFLICT",
@@ -595,6 +1075,9 @@ export async function applyPreparedAuditAppend(
   ) {
     controlError("FAILED_PRECONDITION", "audit event timestamp cannot move backwards");
   }
+  const retention = command.maintenance === null
+    ? null
+    : assertMaintenanceAllowed(command.maintenance, head, view);
 
   const sequence = head.sequence + 1;
   const hash = await auditEntryHash(
@@ -627,7 +1110,16 @@ export async function applyPreparedAuditAppend(
     outcome,
     commandDigest: command.commandDigest,
     replayed: false,
+    retention,
   };
+}
+
+/**
+ * The bound a command's resulting retained segment must fit: ordinary appends
+ * leave the maintenance reserve free for checkpoint and prune entries.
+ */
+export function auditStateLimitBytes(command: PreparedAuditCommand): number {
+  return command.maintenance === null ? AUDIT_APPEND_MAX_STATE_BYTES : AUDIT_STATE_MAX_BYTES;
 }
 
 export async function applyAuditCommand(
@@ -635,19 +1127,34 @@ export async function applyAuditCommand(
   command: AuditCommand,
 ): Promise<ApplyAuditCommandResult> {
   await validateAuditState(state);
-  const prepared = await prepareAuditAppendCommand(state.tenantId, command);
+  const prepared = await prepareAuditCommand(state.tenantId, command);
   const receipt = state.commandReceipts.find(
     (candidate) => candidate.commandId === prepared.commandId,
   );
-  const applied = await applyPreparedAuditAppend(
+  const base = state.retention.throughSequence;
+  const retainedEntry = (sequence: number | null): AuditEntry | undefined =>
+    sequence !== null && sequence > base && sequence <= state.sequence
+      ? state.entries[sequence - base - 1]
+      : undefined;
+  const targets = prepared.maintenance === null
+    ? null
+    : auditMaintenanceTargets(prepared.maintenance);
+  const applied = await applyPreparedAuditCommand(
     {
       tenantId: state.tenantId,
       sequence: state.sequence,
       headHash: state.headHash,
       previousTimestamp: state.entries.at(-1)?.event.timestamp ?? null,
+      retentionThroughSequence: base,
     },
     prepared,
     receipt,
+    targets === null
+      ? null
+      : {
+          through: retainedEntry(targets.through),
+          checkpoint: retainedEntry(targets.checkpoint),
+        },
   );
   if (applied.replayed) {
     return {
@@ -662,7 +1169,20 @@ export async function applyAuditCommand(
   next.headHash = applied.entry.hash;
   next.entries.push(applied.entry);
   next.commandReceipts.push(applied.receipt);
-  assertEncodedSize(next, "next state", AUDIT_STATE_MAX_BYTES, "RESOURCE_EXHAUSTED");
+  if (applied.retention !== null) {
+    const through = applied.retention.throughSequence;
+    next.retention = structuredClone(applied.retention);
+    next.entries = next.entries.filter((entry) => entry.sequence > through);
+    next.commandReceipts = next.commandReceipts.filter(
+      (candidate) => candidate.committedSequence > through,
+    );
+  }
+  assertEncodedSize(
+    next,
+    "next state",
+    auditStateLimitBytes(prepared),
+    "RESOURCE_EXHAUSTED",
+  );
   await validateAuditState(next);
   return {
     state: next,

@@ -46,7 +46,8 @@ import {
   validateUserState,
   type AuditCommand,
   type AuditCommandOutcome,
-  type AuditEntry,
+  type AuditReadResult,
+  type AuditStatus,
   type CapabilityGenerationAggregateState,
   type CapabilityGenerationCommand,
   type CapabilityGenerationCommandOutcome,
@@ -797,7 +798,7 @@ export class AuditCell extends DurableObject<StateHostEnvironment> {
 
   readAuditEntries(
     request: unknown,
-  ): Promise<HostRpcResponse<AuditEntry[]>> {
+  ): Promise<HostRpcResponse<AuditReadResult>> {
     return invokeHostRpc(
       "audit.read",
       request,
@@ -811,6 +812,20 @@ export class AuditCell extends DurableObject<StateHostEnvironment> {
         input.authority,
         input.now,
       ),
+    );
+  }
+
+  readAuditStatus(
+    request: unknown,
+  ): Promise<HostRpcResponse<AuditStatus>> {
+    return invokeHostRpc(
+      "audit.status",
+      request,
+      (payload) => exactQueryPayload<AuthorizedControlQuery>(
+        payload,
+        ["authority", "now"],
+      ),
+      (input) => this.kernel.status(input.authority, input.now),
     );
   }
 }

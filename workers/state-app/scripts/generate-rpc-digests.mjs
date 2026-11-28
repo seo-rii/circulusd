@@ -23,6 +23,7 @@ const OPERATIONS = Object.freeze([
   "audit.initialize",
   "audit.execute",
   "audit.read",
+  "audit.status",
 ]);
 
 export const SCHEMA_SOURCE_FILES = Object.freeze([

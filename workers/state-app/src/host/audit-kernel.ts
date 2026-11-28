@@ -8,20 +8,32 @@ import {
 import {
   AUDIT_GENESIS_HASH,
   CONTROL_STATE_SCHEMA_VERSION,
-  applyPreparedAuditAppend,
+  applyPreparedAuditCommand,
+  auditMaintenanceRecord,
+  auditMaintenanceTargets,
+  auditStateLimitBytes,
   controlError,
   createAuditState,
-  prepareAuditAppendCommand,
+  prepareAuditCommand,
   validateAuditEntryReceipt,
   validateAuditReadRequest,
   validateAuditState,
+  validateAuditStatusRequest,
+  type AuditCapacityPressure,
+  type AuditCheckpointSummary,
   type AuditCommand,
   type AuditCommandOutcome,
   type AuditEntry,
+  type AuditReadResult,
+  type AuditRetentionBase,
+  type AuditStatus,
   type ControlCommandReceipt,
   type CreateAuditStateInput,
 } from "../control/index.ts";
-import { AUDIT_STATE_MAX_BYTES } from "../control/validation.ts";
+import {
+  AUDIT_APPEND_MAX_STATE_BYTES,
+  AUDIT_STATE_MAX_BYTES,
+} from "../control/validation.ts";
 import { auditCellName } from "./names.ts";
 import {
   HostContractError,
@@ -36,6 +48,7 @@ import {
 const AUDIT_STORAGE_FORMAT_VERSION = 1 as const;
 const AUDIT_ANCHOR_KEY = "circulusd.state-app.audit.v1.anchor";
 const AUDIT_HEAD_KEY = "circulusd.state-app.audit.v1.head";
+const AUDIT_RETENTION_KEY = "circulusd.state-app.audit.v1.retention";
 const AUDIT_ENTRY_KEY_PREFIX = "circulusd.state-app.audit.v1.entry";
 const AUDIT_COMMAND_KEY_PREFIX = "circulusd.state-app.audit.v1.command";
 const AUDIT_COMMAND_COPY_KEY_PREFIX = "circulusd.state-app.audit.v1.command-copy";
@@ -43,7 +56,19 @@ const MAX_CELL_NAME_BYTES = 2_048;
 const MAX_PHYSICAL_ID_BYTES = 256;
 const MAX_AGGREGATE_RECORD_ITEMS = 100_000;
 const AGGREGATE_RECORD_WRAPPER_ITEMS = 12;
-const EMPTY_AUDIT_STATE_ITEMS = 13;
+/** Items above the ordinary append limit kept for checkpoint and prune entries. */
+const AUDIT_MAINTENANCE_RESERVE_ITEMS = 1_024;
+const AUDIT_MAXIMUM_STATE_ITEMS =
+  MAX_AGGREGATE_RECORD_ITEMS - AGGREGATE_RECORD_WRAPPER_ITEMS;
+const AUDIT_APPEND_MAX_STATE_ITEMS =
+  AUDIT_MAXIMUM_STATE_ITEMS - AUDIT_MAINTENANCE_RESERVE_ITEMS;
+const AUDIT_PRESSURE_WARNING_RATIO = 0.8;
+const AUDIT_PRESSURE_CRITICAL_RATIO = 0.95;
+/**
+ * Item count of an empty state in the stored per-entry lifetime accounting,
+ * which predates retention and so has no retention field.
+ */
+const EMPTY_AUDIT_LIFETIME_STATE_ITEMS = 13;
 const textEncoder = new TextEncoder();
 
 interface StoredAuditAnchor {
@@ -56,6 +81,11 @@ interface StoredAuditAnchor {
   readonly tenantId: string;
 }
 
+/**
+ * The byte and item sums are cumulative over the whole chain (sequence 1
+ * through the head), including pruned entries; the retained segment's size is
+ * their difference from the retention record's sums.
+ */
 interface StoredAuditHead {
   readonly formatVersion: typeof AUDIT_STORAGE_FORMAT_VERSION;
   readonly aggregateKind: "audit";
@@ -91,6 +121,100 @@ interface StoredAuditCommandIndex {
   readonly formatVersion: typeof AUDIT_STORAGE_FORMAT_VERSION;
   readonly commandId: string;
   readonly committedSequence: number;
+}
+
+/**
+ * Written by the first checkpoint or prune; absent means nothing was pruned
+ * and no checkpoint was recorded. The sums are the cumulative sums at
+ * throughSequence. pruneSequence names the latest prune entry, which carries
+ * the same through point in the chain itself.
+ */
+interface StoredAuditRetention {
+  readonly formatVersion: typeof AUDIT_STORAGE_FORMAT_VERSION;
+  readonly throughSequence: number;
+  readonly throughHash: Digest;
+  readonly entriesEncodedBytes: number;
+  readonly receiptsEncodedBytes: number;
+  readonly entriesItems: number;
+  readonly receiptsItems: number;
+  readonly pruneSequence: number | null;
+  readonly latestCheckpoint: AuditCheckpointSummary | null;
+}
+
+const GENESIS_STORED_RETENTION: StoredAuditRetention = Object.freeze({
+  formatVersion: AUDIT_STORAGE_FORMAT_VERSION,
+  throughSequence: 0,
+  throughHash: AUDIT_GENESIS_HASH,
+  entriesEncodedBytes: 0,
+  receiptsEncodedBytes: 0,
+  entriesItems: 0,
+  receiptsItems: 0,
+  pruneSequence: null,
+  latestCheckpoint: null,
+});
+
+/** The chain point an entry is validated against: its predecessor. */
+interface AuditChainPoint {
+  readonly sequence: number;
+  readonly hash: Digest;
+  readonly timestamp: number | null;
+  readonly entriesEncodedBytes: number;
+  readonly receiptsEncodedBytes: number;
+  readonly entriesItems: number;
+  readonly receiptsItems: number;
+}
+
+interface AuditRetainedUsage {
+  readonly retainedEntries: number;
+  readonly encodedBytes: number;
+  readonly items: number;
+}
+
+function entryPoint(stored: StoredAuditEntry): AuditChainPoint {
+  return {
+    sequence: stored.entry.sequence,
+    hash: stored.entry.hash,
+    timestamp: stored.entry.event.timestamp,
+    entriesEncodedBytes: stored.entriesEncodedBytes,
+    receiptsEncodedBytes: stored.receiptsEncodedBytes,
+    entriesItems: stored.entriesItems,
+    receiptsItems: stored.receiptsItems,
+  };
+}
+
+function headPoint(head: StoredAuditHead): AuditChainPoint {
+  return {
+    sequence: head.sequence,
+    hash: head.headHash,
+    timestamp: head.lastTimestamp,
+    entriesEncodedBytes: head.entriesEncodedBytes,
+    receiptsEncodedBytes: head.receiptsEncodedBytes,
+    entriesItems: head.entriesItems,
+    receiptsItems: head.receiptsItems,
+  };
+}
+
+/**
+ * The retention base as a predecessor: the timestamp of the pruned entry is
+ * gone, so the first retained entry is checked only by its hash link.
+ */
+function retentionPoint(retention: StoredAuditRetention): AuditChainPoint {
+  return {
+    sequence: retention.throughSequence,
+    hash: retention.throughHash,
+    timestamp: null,
+    entriesEncodedBytes: retention.entriesEncodedBytes,
+    receiptsEncodedBytes: retention.receiptsEncodedBytes,
+    entriesItems: retention.entriesItems,
+    receiptsItems: retention.receiptsItems,
+  };
+}
+
+function retentionBase(retention: StoredAuditRetention): AuditRetentionBase {
+  return {
+    throughSequence: retention.throughSequence,
+    throughHash: retention.throughHash,
+  };
 }
 
 function cloneBoundary<Value>(value: Value, label: string): Value {
@@ -197,7 +321,12 @@ function encodedArrayHeaderBytes(length: number): number {
   return 9;
 }
 
-function aggregateStateEncodedBytes(
+/**
+ * The stored per-entry and head size fields: a state holding every entry
+ * since genesis, in the layout that predates retention. They only grow, and
+ * are kept so the records written before retention still validate.
+ */
+function lifetimeStateEncodedBytes(
   tenantId: string,
   sequence: number,
   headHash: Digest,
@@ -214,6 +343,31 @@ function aggregateStateEncodedBytes(
   }).byteLength;
   return emptyStateBytes - 2 +
     encodedArrayHeaderBytes(sequence) * 2 +
+    entriesEncodedBytes +
+    receiptsEncodedBytes;
+}
+
+/** The encoded size of the pure aggregate state holding the retained segment. */
+function retainedStateEncodedBytes(
+  tenantId: string,
+  sequence: number,
+  headHash: Digest,
+  retention: AuditRetentionBase,
+  retainedEntries: number,
+  entriesEncodedBytes: number,
+  receiptsEncodedBytes: number,
+): number {
+  const emptyStateBytes = encodeCanonicalCbor({
+    schemaVersion: CONTROL_STATE_SCHEMA_VERSION,
+    tenantId,
+    sequence,
+    headHash,
+    retention,
+    entries: [],
+    commandReceipts: [],
+  }).byteLength;
+  return emptyStateBytes - 2 +
+    encodedArrayHeaderBytes(retainedEntries) * 2 +
     entriesEncodedBytes +
     receiptsEncodedBytes;
 }
@@ -242,6 +396,63 @@ function normalizedItemCount(value: unknown): number {
     }
   }
   return items;
+}
+
+const EMPTY_AUDIT_RETAINED_STATE_ITEMS = normalizedItemCount(
+  createAuditState({ tenantId: "item-count" }),
+);
+
+function retainedUsage(
+  tenantId: string,
+  head: Pick<
+    StoredAuditHead,
+    | "sequence"
+    | "headHash"
+    | "entriesEncodedBytes"
+    | "receiptsEncodedBytes"
+    | "entriesItems"
+    | "receiptsItems"
+  >,
+  retention: StoredAuditRetention,
+): AuditRetainedUsage {
+  const retainedEntries = head.sequence - retention.throughSequence;
+  const entriesEncodedBytes = head.entriesEncodedBytes - retention.entriesEncodedBytes;
+  const receiptsEncodedBytes = head.receiptsEncodedBytes - retention.receiptsEncodedBytes;
+  const entriesItems = head.entriesItems - retention.entriesItems;
+  const receiptsItems = head.receiptsItems - retention.receiptsItems;
+  if (
+    retainedEntries < 0 ||
+    entriesEncodedBytes < 0 ||
+    receiptsEncodedBytes < 0 ||
+    entriesItems < 0 ||
+    receiptsItems < 0
+  ) {
+    corruptState("stored audit retention sums exceed the head sums");
+  }
+  return {
+    retainedEntries,
+    encodedBytes: retainedStateEncodedBytes(
+      tenantId,
+      head.sequence,
+      head.headHash,
+      retentionBase(retention),
+      retainedEntries,
+      entriesEncodedBytes,
+      receiptsEncodedBytes,
+    ),
+    items: EMPTY_AUDIT_RETAINED_STATE_ITEMS + entriesItems + receiptsItems,
+  };
+}
+
+function capacityPressure(usage: AuditRetainedUsage): AuditCapacityPressure {
+  const ratio = Math.max(
+    usage.encodedBytes / AUDIT_APPEND_MAX_STATE_BYTES,
+    usage.items / AUDIT_APPEND_MAX_STATE_ITEMS,
+  );
+  if (ratio >= AUDIT_PRESSURE_CRITICAL_RATIO) {
+    return "critical";
+  }
+  return ratio >= AUDIT_PRESSURE_WARNING_RATIO ? "warning" : "normal";
 }
 
 function sequenceKey(sequence: number): string {
@@ -319,7 +530,6 @@ export class AuditCellKernel {
     );
     const cellName = auditCellName(candidate.tenantId);
     const physicalCellId = currentPhysicalCellId(this.#route, cellName);
-    const stateEncodedBytes = encodeCanonicalCbor(candidate).byteLength;
     const candidateAnchor: StoredAuditAnchor = {
       formatVersion: AUDIT_STORAGE_FORMAT_VERSION,
       aggregateKind: "audit",
@@ -342,16 +552,25 @@ export class AuditCellKernel {
       lastTimestamp: null,
       entriesEncodedBytes: 0,
       receiptsEncodedBytes: 0,
-      stateEncodedBytes,
+      stateEncodedBytes: lifetimeStateEncodedBytes(
+        candidate.tenantId,
+        0,
+        AUDIT_GENESIS_HASH,
+        0,
+        0,
+      ),
       entriesItems: 0,
       receiptsItems: 0,
-      stateItems: EMPTY_AUDIT_STATE_ITEMS,
+      stateItems: EMPTY_AUDIT_LIFETIME_STATE_ITEMS,
     };
 
     const result = await this.#transact(async (transaction) => {
       const anchor = await this.#readAnchor(transaction);
       const existing = await this.#readHead(transaction);
       if (anchor === undefined && existing === undefined) {
+        if (await transaction.get<unknown>(AUDIT_RETENTION_KEY) !== undefined) {
+          corruptState("stored audit durable header is incomplete");
+        }
         await transaction.put(AUDIT_ANCHOR_KEY, candidateAnchor);
         await transaction.put(AUDIT_HEAD_KEY, candidateHead);
         return { version: 0, replayed: false } satisfies InitializationResult;
@@ -360,7 +579,9 @@ export class AuditCellKernel {
         corruptState("stored audit durable header is incomplete");
       }
       this.#assertAnchorMatchesHead(anchor, existing);
-      await this.#assertHeadEdge(transaction, existing, new Map());
+      const cache = new Map<number, StoredAuditEntry>();
+      const retention = await this.#loadRetention(transaction, existing, cache);
+      await this.#assertHeadEdge(transaction, existing, retention, cache);
       if (existing.initializationDigest !== initializationDigest) {
         throw new HostContractError(
           "INITIALIZATION_CONFLICT",
@@ -380,19 +601,29 @@ export class AuditCellKernel {
     const result = await this.#transact(async (transaction) => {
       const head = await this.#loadInitialized(transaction);
       const cache = new Map<number, StoredAuditEntry>();
-      await this.#assertHeadEdge(transaction, head, cache);
-      const prepared = await prepareAuditAppendCommand(head.tenantId, commandSnapshot);
+      const retention = await this.#loadRetention(transaction, head, cache);
+      await this.#assertHeadEdge(transaction, head, retention, cache);
+      const prepared = await prepareAuditCommand(head.tenantId, commandSnapshot);
+      const appendHead = {
+        tenantId: head.tenantId,
+        sequence: head.sequence,
+        headHash: head.headHash,
+        previousTimestamp: head.lastTimestamp,
+        retentionThroughSequence: retention.throughSequence,
+      };
       const index = await this.#readCommandIndex(
         transaction,
         prepared.commandId,
         head.sequence,
+        retention.throughSequence,
       );
 
       if (index !== undefined) {
         const stored = await this.#readEntry(transaction, index.committedSequence, cache);
         await this.#validateEntryWithPredecessor(
           transaction,
-          head,
+          head.tenantId,
+          retention,
           index.committedSequence,
           stored,
           cache,
@@ -400,15 +631,11 @@ export class AuditCellKernel {
         if (stored.receipt.commandId !== prepared.commandId) {
           corruptState("stored audit command index disagrees with its receipt");
         }
-        const replayed = await applyPreparedAuditAppend(
-          {
-            tenantId: head.tenantId,
-            sequence: head.sequence,
-            headHash: head.headHash,
-            previousTimestamp: head.lastTimestamp,
-          },
+        const replayed = await applyPreparedAuditCommand(
+          appendHead,
           prepared,
           stored.receipt,
+          null,
         );
         if (!replayed.replayed) {
           corruptState("stored audit replay unexpectedly produced an append");
@@ -420,57 +647,109 @@ export class AuditCellKernel {
         } satisfies CommittedCommandResult<AuditCommandOutcome>;
       }
 
-      const applied = await applyPreparedAuditAppend(
-        {
-          tenantId: head.tenantId,
-          sequence: head.sequence,
-          headHash: head.headHash,
-          previousTimestamp: head.lastTimestamp,
-        },
+      const targets = prepared.maintenance === null
+        ? null
+        : auditMaintenanceTargets(prepared.maintenance);
+      const throughStored = targets === null
+        ? undefined
+        : await this.#retainedEntry(transaction, head, retention, targets.through, cache);
+      const checkpointStored = targets === null
+        ? undefined
+        : await this.#retainedEntry(transaction, head, retention, targets.checkpoint, cache);
+      const applied = await applyPreparedAuditCommand(
+        appendHead,
         prepared,
         undefined,
+        targets === null
+          ? null
+          : { through: throughStored?.entry, checkpoint: checkpointStored?.entry },
       );
       if (applied.replayed) {
         corruptState("new audit command unexpectedly replayed");
       }
       const entryEncodedBytes = encodeCanonicalCbor(applied.entry).byteLength;
       const receiptEncodedBytes = encodeCanonicalCbor(applied.receipt).byteLength;
-      const entryItems = normalizedItemCount(applied.entry);
-      const receiptItems = normalizedItemCount(applied.receipt);
       const entriesEncodedBytes = head.entriesEncodedBytes + entryEncodedBytes;
       const receiptsEncodedBytes = head.receiptsEncodedBytes + receiptEncodedBytes;
-      const entriesItems = head.entriesItems + entryItems;
-      const receiptsItems = head.receiptsItems + receiptItems;
-      const stateItems = EMPTY_AUDIT_STATE_ITEMS + entriesItems + receiptsItems;
-      const stateEncodedBytes = aggregateStateEncodedBytes(
+      const entriesItems = head.entriesItems + normalizedItemCount(applied.entry);
+      const receiptsItems = head.receiptsItems + normalizedItemCount(applied.receipt);
+      const stateItems = EMPTY_AUDIT_LIFETIME_STATE_ITEMS + entriesItems + receiptsItems;
+      if (
+        !Number.isSafeInteger(entriesEncodedBytes) ||
+        !Number.isSafeInteger(receiptsEncodedBytes) ||
+        !Number.isSafeInteger(entriesItems) ||
+        !Number.isSafeInteger(receiptsItems) ||
+        !Number.isSafeInteger(stateItems)
+      ) {
+        throw new HostContractError(
+          "INVALID_AGGREGATE_OUTPUT",
+          "audit lifetime size accounting overflowed",
+        );
+      }
+      const stateEncodedBytes = lifetimeStateEncodedBytes(
         head.tenantId,
         applied.entry.sequence,
         applied.entry.hash,
         entriesEncodedBytes,
         receiptsEncodedBytes,
       );
-      if (
-        !Number.isSafeInteger(entriesEncodedBytes) ||
-        !Number.isSafeInteger(receiptsEncodedBytes) ||
-        !Number.isSafeInteger(stateEncodedBytes) ||
-        stateEncodedBytes > AUDIT_STATE_MAX_BYTES
-      ) {
+
+      let nextRetention = retention;
+      if (prepared.maintenance?.kind === "checkpoint") {
+        nextRetention = {
+          ...retention,
+          latestCheckpoint: {
+            sequence: applied.entry.sequence,
+            throughSequence: prepared.maintenance.checkpoint.throughSequence,
+            throughHash: prepared.maintenance.checkpoint.throughHash,
+          },
+        };
+      }
+      if (applied.retention !== null) {
+        if (throughStored === undefined) {
+          corruptState("audit prune lost its through entry");
+        }
+        nextRetention = {
+          ...retention,
+          throughSequence: applied.retention.throughSequence,
+          throughHash: applied.retention.throughHash,
+          entriesEncodedBytes: throughStored.entriesEncodedBytes,
+          receiptsEncodedBytes: throughStored.receiptsEncodedBytes,
+          entriesItems: throughStored.entriesItems,
+          receiptsItems: throughStored.receiptsItems,
+          pruneSequence: applied.entry.sequence,
+        };
+      }
+
+      const usage = retainedUsage(
+        head.tenantId,
+        {
+          sequence: applied.entry.sequence,
+          headHash: applied.entry.hash,
+          entriesEncodedBytes,
+          receiptsEncodedBytes,
+          entriesItems,
+          receiptsItems,
+        },
+        nextRetention,
+      );
+      const limitBytes = auditStateLimitBytes(prepared);
+      if (usage.encodedBytes > limitBytes) {
         controlError(
           "RESOURCE_EXHAUSTED",
-          `next state exceeds the ${AUDIT_STATE_MAX_BYTES}-byte audit limit`,
+          `the retained audit segment would exceed its ${limitBytes}-byte limit; checkpoint and prune it`,
         );
       }
-      if (
-        !Number.isSafeInteger(entriesItems) ||
-        !Number.isSafeInteger(receiptsItems) ||
-        !Number.isSafeInteger(stateItems) ||
-        stateItems + AGGREGATE_RECORD_WRAPPER_ITEMS > MAX_AGGREGATE_RECORD_ITEMS
-      ) {
-        throw new HostContractError(
-          "INVALID_AGGREGATE_OUTPUT",
-          `audit aggregate exceeds the ${MAX_AGGREGATE_RECORD_ITEMS}-item host limit`,
+      const limitItems = prepared.maintenance === null
+        ? AUDIT_APPEND_MAX_STATE_ITEMS
+        : AUDIT_MAXIMUM_STATE_ITEMS;
+      if (usage.items > limitItems) {
+        controlError(
+          "RESOURCE_EXHAUSTED",
+          `the retained audit segment would exceed its ${limitItems}-item limit; checkpoint and prune it`,
         );
       }
+
       const storedEntry: StoredAuditEntry = {
         formatVersion: AUDIT_STORAGE_FORMAT_VERSION,
         entry: cloneBoundary(applied.entry, "audit entry"),
@@ -482,14 +761,11 @@ export class AuditCellKernel {
         receiptsItems,
         stateItems,
       };
-      const previous = head.sequence === 0
-        ? null
-        : await this.#readEntry(transaction, head.sequence, cache);
       await this.#validateStoredEntry(
         head.tenantId,
         applied.entry.sequence,
         storedEntry,
-        previous,
+        headPoint(head),
       );
       const nextHead: StoredAuditHead = {
         ...head,
@@ -509,9 +785,21 @@ export class AuditCellKernel {
         committedSequence: applied.entry.sequence,
       };
 
+      if (applied.retention !== null) {
+        await this.#deletePrunedPrefix(
+          transaction,
+          head,
+          retention,
+          applied.retention.throughSequence,
+          cache,
+        );
+      }
       await transaction.put(sequenceKey(applied.entry.sequence), storedEntry);
       await transaction.put(commandKey(prepared.commandId), commandIndex);
       await transaction.put(commandCopyKey(prepared.commandId), commandIndex);
+      if (nextRetention !== retention) {
+        await transaction.put(AUDIT_RETENTION_KEY, nextRetention);
+      }
       await transaction.put(AUDIT_HEAD_KEY, nextHead);
       return {
         outcome: cloneBoundary(applied.outcome, "aggregate outcome"),
@@ -527,15 +815,16 @@ export class AuditCellKernel {
     limitInput: number,
     authority: Parameters<typeof validateAuditReadRequest>[3],
     now: number,
-  ): Promise<AuditEntry[]> {
+  ): Promise<AuditReadResult> {
     const input = cloneBoundary(
       { afterSequenceInput, limitInput, authority, now },
       "read input",
     );
-    const result = await this.#transact(async (transaction) => {
+    const result = await this.#transact(async (transaction): Promise<AuditReadResult> => {
       const head = await this.#loadInitialized(transaction);
       const cache = new Map<number, StoredAuditEntry>();
-      await this.#assertHeadEdge(transaction, head, cache);
+      const retention = await this.#loadRetention(transaction, head, cache);
+      await this.#assertHeadEdge(transaction, head, retention, cache);
       const { afterSequence, limit } = validateAuditReadRequest(
         head.tenantId,
         input.afterSequenceInput,
@@ -543,31 +832,64 @@ export class AuditCellKernel {
         input.authority,
         input.now,
       );
-      if (afterSequence >= head.sequence) {
-        return [];
-      }
-      const firstSequence = afterSequence + 1;
-      const lastSequence = Math.min(head.sequence, afterSequence + limit);
-      let previous = firstSequence === 1
-        ? null
-        : await this.#readEntry(transaction, firstSequence - 1, cache);
-      if (previous !== null) {
-        await this.#validateStoredEntryContents(
-          head.tenantId,
-          firstSequence - 1,
-          previous,
-        );
+      if (afterSequence < retention.throughSequence) {
+        return { kind: "pruned", retention: retentionBase(retention) };
       }
       const entries: AuditEntry[] = [];
-      for (let sequence = firstSequence; sequence <= lastSequence; sequence += 1) {
-        const stored = await this.#readEntry(transaction, sequence, cache);
-        await this.#validateStoredEntry(head.tenantId, sequence, stored, previous);
-        entries.push(cloneBoundary(stored.entry, "stored audit entry"));
-        previous = stored;
+      if (afterSequence < head.sequence) {
+        const firstSequence = afterSequence + 1;
+        const lastSequence = Math.min(head.sequence, afterSequence + limit);
+        let previous = await this.#predecessor(
+          transaction,
+          head.tenantId,
+          retention,
+          firstSequence,
+          cache,
+        );
+        for (let sequence = firstSequence; sequence <= lastSequence; sequence += 1) {
+          const stored = await this.#readEntry(transaction, sequence, cache);
+          await this.#validateStoredEntry(head.tenantId, sequence, stored, previous);
+          entries.push(cloneBoundary(stored.entry, "stored audit entry"));
+          previous = entryPoint(stored);
+        }
       }
-      return entries;
+      return { kind: "entries", retention: retentionBase(retention), entries };
     });
     return cloneBoundary(result, "read result");
+  }
+
+  async status(
+    authority: Parameters<typeof validateAuditStatusRequest>[1],
+    now: number,
+  ): Promise<AuditStatus> {
+    const input = cloneBoundary({ authority, now }, "status input");
+    const result = await this.#transact(async (transaction): Promise<AuditStatus> => {
+      const head = await this.#loadInitialized(transaction);
+      const cache = new Map<number, StoredAuditEntry>();
+      const retention = await this.#loadRetention(transaction, head, cache);
+      await this.#assertHeadEdge(transaction, head, retention, cache);
+      validateAuditStatusRequest(head.tenantId, input.authority, input.now);
+      const usage = retainedUsage(head.tenantId, head, retention);
+      return {
+        sequence: head.sequence,
+        headHash: head.headHash,
+        retention: retentionBase(retention),
+        retainedEntries: usage.retainedEntries,
+        latestCheckpoint: retention.latestCheckpoint === null
+          ? null
+          : { ...retention.latestCheckpoint },
+        capacity: {
+          encodedBytes: usage.encodedBytes,
+          appendLimitEncodedBytes: AUDIT_APPEND_MAX_STATE_BYTES,
+          maximumEncodedBytes: AUDIT_STATE_MAX_BYTES,
+          items: usage.items,
+          appendLimitItems: AUDIT_APPEND_MAX_STATE_ITEMS,
+          maximumItems: AUDIT_MAXIMUM_STATE_ITEMS,
+          pressure: capacityPressure(usage),
+        },
+      };
+    });
+    return cloneBoundary(result, "status result");
   }
 
   async #loadInitialized(transaction: TransactionPort): Promise<StoredAuditHead> {
@@ -729,7 +1051,7 @@ export class AuditCellKernel {
     }
     let expectedStateEncodedBytes: number;
     try {
-      expectedStateEncodedBytes = aggregateStateEncodedBytes(
+      expectedStateEncodedBytes = lifetimeStateEncodedBytes(
         head.tenantId,
         head.sequence,
         head.headHash,
@@ -741,14 +1063,188 @@ export class AuditCellKernel {
     }
     if (
       head.stateEncodedBytes !== expectedStateEncodedBytes ||
-      head.stateEncodedBytes > AUDIT_STATE_MAX_BYTES ||
       head.stateItems !==
-        EMPTY_AUDIT_STATE_ITEMS + head.entriesItems + head.receiptsItems ||
-      head.stateItems + AGGREGATE_RECORD_WRAPPER_ITEMS > MAX_AGGREGATE_RECORD_ITEMS
+        EMPTY_AUDIT_LIFETIME_STATE_ITEMS + head.entriesItems + head.receiptsItems
     ) {
       corruptState("stored audit size metadata is invalid");
     }
     return head;
+  }
+
+  async #loadRetention(
+    transaction: TransactionPort,
+    head: StoredAuditHead,
+    cache: Map<number, StoredAuditEntry>,
+  ): Promise<StoredAuditRetention> {
+    const stored = await transaction.get<unknown>(AUDIT_RETENTION_KEY);
+    if (stored === undefined) {
+      return GENESIS_STORED_RETENTION;
+    }
+    const candidate = exactStoredRecord(
+      cloneStoredValue(stored, "stored audit retention"),
+      [
+        "entriesEncodedBytes",
+        "entriesItems",
+        "formatVersion",
+        "latestCheckpoint",
+        "pruneSequence",
+        "receiptsEncodedBytes",
+        "receiptsItems",
+        "throughHash",
+        "throughSequence",
+      ],
+      "stored audit retention",
+    );
+    const through = candidate.throughSequence;
+    if (
+      candidate.formatVersion !== AUDIT_STORAGE_FORMAT_VERSION ||
+      !checkedNonNegativeInteger(through) ||
+      !isDigest(candidate.throughHash) ||
+      !checkedNonNegativeInteger(candidate.entriesEncodedBytes) ||
+      !checkedNonNegativeInteger(candidate.receiptsEncodedBytes) ||
+      !checkedNonNegativeInteger(candidate.entriesItems) ||
+      !checkedNonNegativeInteger(candidate.receiptsItems) ||
+      (candidate.pruneSequence !== null &&
+        !checkedNonNegativeInteger(candidate.pruneSequence)) ||
+      through > head.sequence
+    ) {
+      corruptState("stored audit retention metadata is invalid");
+    }
+    if (
+      through === 0 &&
+      (candidate.throughHash !== AUDIT_GENESIS_HASH ||
+        candidate.entriesEncodedBytes !== 0 ||
+        candidate.receiptsEncodedBytes !== 0 ||
+        candidate.entriesItems !== 0 ||
+        candidate.receiptsItems !== 0 ||
+        candidate.pruneSequence !== null)
+    ) {
+      corruptState("stored audit retention genesis point is inconsistent");
+    }
+    const retention = candidate as unknown as StoredAuditRetention;
+    if (retention.pruneSequence !== null) {
+      const prune = await this.#maintenanceEntry(
+        transaction,
+        head,
+        retention,
+        retention.pruneSequence,
+        cache,
+      );
+      if (
+        prune?.kind !== "prune" ||
+        prune.throughSequence !== through ||
+        prune.throughHash !== retention.throughHash
+      ) {
+        corruptState("stored audit retention disagrees with its prune entry");
+      }
+    } else if (through !== 0) {
+      corruptState("stored audit retention has no prune entry");
+    }
+    const latest = candidate.latestCheckpoint;
+    if (latest !== null) {
+      const summary = exactStoredRecord(
+        latest,
+        ["sequence", "throughHash", "throughSequence"],
+        "stored audit latest checkpoint",
+      );
+      if (
+        !checkedNonNegativeInteger(summary.sequence) ||
+        !checkedNonNegativeInteger(summary.throughSequence) ||
+        !isDigest(summary.throughHash)
+      ) {
+        corruptState("stored audit latest checkpoint is invalid");
+      }
+      const checkpoint = await this.#maintenanceEntry(
+        transaction,
+        head,
+        retention,
+        summary.sequence,
+        cache,
+      );
+      if (
+        checkpoint?.kind !== "checkpoint" ||
+        checkpoint.checkpoint.throughSequence !== summary.throughSequence ||
+        checkpoint.checkpoint.throughHash !== summary.throughHash
+      ) {
+        corruptState("stored audit latest checkpoint disagrees with its entry");
+      }
+    }
+    return retention;
+  }
+
+  /** Reads a retained checkpoint or prune entry and parses its record. */
+  async #maintenanceEntry(
+    transaction: TransactionPort,
+    head: StoredAuditHead,
+    retention: StoredAuditRetention,
+    sequence: number,
+    cache: Map<number, StoredAuditEntry>,
+  ) {
+    const stored = await this.#retainedEntry(transaction, head, retention, sequence, cache);
+    if (stored === undefined) {
+      corruptState(`stored audit retention entry ${sequence} is not retained`);
+    }
+    try {
+      return auditMaintenanceRecord(stored.entry);
+    } catch (error) {
+      corruptState(`stored audit retention entry ${sequence} is invalid`, error);
+    }
+  }
+
+  /**
+   * Reads and self-validates a retained entry, or returns undefined when the
+   * sequence is pruned, beyond the head, or null.
+   */
+  async #retainedEntry(
+    transaction: TransactionPort,
+    head: StoredAuditHead,
+    retention: StoredAuditRetention,
+    sequence: number | null,
+    cache: Map<number, StoredAuditEntry>,
+  ): Promise<StoredAuditEntry | undefined> {
+    if (
+      sequence === null ||
+      sequence <= retention.throughSequence ||
+      sequence > head.sequence
+    ) {
+      return undefined;
+    }
+    const stored = await this.#readEntry(transaction, sequence, cache);
+    await this.#validateStoredEntryContents(head.tenantId, sequence, stored);
+    return stored;
+  }
+
+  async #deletePrunedPrefix(
+    transaction: TransactionPort,
+    head: StoredAuditHead,
+    retention: StoredAuditRetention,
+    throughSequence: number,
+    cache: Map<number, StoredAuditEntry>,
+  ): Promise<void> {
+    let previous = retentionPoint(retention);
+    for (
+      let sequence = retention.throughSequence + 1;
+      sequence <= throughSequence;
+      sequence += 1
+    ) {
+      const stored = await this.#readEntry(transaction, sequence, cache);
+      await this.#validateStoredEntry(head.tenantId, sequence, stored, previous);
+      const commandId = stored.receipt.commandId;
+      const index = await this.#readCommandIndex(
+        transaction,
+        commandId,
+        head.sequence,
+        retention.throughSequence,
+      );
+      if (index?.committedSequence !== sequence) {
+        corruptState(`stored audit command index of entry ${sequence} is invalid`);
+      }
+      await transaction.delete(sequenceKey(sequence));
+      await transaction.delete(commandKey(commandId));
+      await transaction.delete(commandCopyKey(commandId));
+      cache.delete(sequence);
+      previous = entryPoint(stored);
+    }
   }
 
   async #readEntry(
@@ -795,10 +1291,15 @@ export class AuditCellKernel {
     return result;
   }
 
+  /**
+   * An index names a retained entry: a prune deletes the indexes of the
+   * entries it removes, so an index at or below the retention base is corrupt.
+   */
   async #readCommandIndex(
     transaction: TransactionPort,
     commandId: string,
     maximumSequence: number,
+    retentionThroughSequence: number,
   ): Promise<StoredAuditCommandIndex | undefined> {
     const stored = await transaction.get<unknown>(commandKey(commandId));
     const storedCopy = await transaction.get<unknown>(commandCopyKey(commandId));
@@ -822,6 +1323,7 @@ export class AuditCellKernel {
         candidate.formatVersion !== AUDIT_STORAGE_FORMAT_VERSION ||
         candidate.commandId !== commandId ||
         !checkedNonNegativeInteger(candidate.committedSequence) ||
+        candidate.committedSequence <= retentionThroughSequence ||
         candidate.committedSequence < 1 ||
         candidate.committedSequence > maximumSequence
       ) {
@@ -855,7 +1357,7 @@ export class AuditCellKernel {
         stored.receipt,
       );
       const entry = stored.entry;
-      const stateEncodedBytes = aggregateStateEncodedBytes(
+      const stateEncodedBytes = lifetimeStateEncodedBytes(
         tenantId,
         expectedSequence,
         entry.hash,
@@ -868,12 +1370,10 @@ export class AuditCellKernel {
         stored.entriesEncodedBytes < encodeCanonicalCbor(entry).byteLength ||
         stored.receiptsEncodedBytes < encodeCanonicalCbor(stored.receipt).byteLength ||
         stored.stateEncodedBytes !== stateEncodedBytes ||
-        stored.stateEncodedBytes > AUDIT_STATE_MAX_BYTES ||
         stored.entriesItems < entryItems ||
         stored.receiptsItems < receiptItems ||
         stored.stateItems !==
-          EMPTY_AUDIT_STATE_ITEMS + stored.entriesItems + stored.receiptsItems ||
-        stored.stateItems + AGGREGATE_RECORD_WRAPPER_ITEMS > MAX_AGGREGATE_RECORD_ITEMS
+          EMPTY_AUDIT_LIFETIME_STATE_ITEMS + stored.entriesItems + stored.receiptsItems
       ) {
         corruptState(`stored audit entry ${expectedSequence} size metadata is invalid`);
       }
@@ -889,27 +1389,17 @@ export class AuditCellKernel {
     tenantId: string,
     expectedSequence: number,
     stored: StoredAuditEntry,
-    previous: StoredAuditEntry | null,
+    previous: AuditChainPoint,
   ): Promise<void> {
     try {
-      if (previous !== null) {
-        await this.#validateStoredEntryContents(
-          tenantId,
-          expectedSequence - 1,
-          previous,
-        );
-      } else if (expectedSequence !== 1) {
+      if (previous.sequence !== expectedSequence - 1) {
         corruptState(`stored audit entry ${expectedSequence} has no predecessor`);
       }
-      const expectedPreviousHash = previous === null
-        ? AUDIT_GENESIS_HASH
-        : previous.entry.hash;
-      const previousTimestamp = previous?.entry.event.timestamp ?? null;
       await validateAuditEntryReceipt(
         tenantId,
         expectedSequence,
-        expectedPreviousHash,
-        previousTimestamp,
+        previous.hash,
+        previous.timestamp,
         stored.entry,
         stored.receipt,
       );
@@ -917,26 +1407,20 @@ export class AuditCellKernel {
       const receiptEncodedBytes = encodeCanonicalCbor(stored.receipt).byteLength;
       const entryItems = normalizedItemCount(stored.entry);
       const receiptItems = normalizedItemCount(stored.receipt);
-      const previousEntryBytes = previous?.entriesEncodedBytes ?? 0;
-      const previousReceiptBytes = previous?.receiptsEncodedBytes ?? 0;
-      const previousEntryItems = previous?.entriesItems ?? 0;
-      const previousReceiptItems = previous?.receiptsItems ?? 0;
       if (
-        stored.entriesEncodedBytes !== previousEntryBytes + entryEncodedBytes ||
-        stored.receiptsEncodedBytes !== previousReceiptBytes + receiptEncodedBytes ||
-        stored.entriesItems !== previousEntryItems + entryItems ||
-        stored.receiptsItems !== previousReceiptItems + receiptItems ||
+        stored.entriesEncodedBytes !== previous.entriesEncodedBytes + entryEncodedBytes ||
+        stored.receiptsEncodedBytes !== previous.receiptsEncodedBytes + receiptEncodedBytes ||
+        stored.entriesItems !== previous.entriesItems + entryItems ||
+        stored.receiptsItems !== previous.receiptsItems + receiptItems ||
         stored.stateItems !==
-          EMPTY_AUDIT_STATE_ITEMS + stored.entriesItems + stored.receiptsItems ||
-        stored.stateEncodedBytes !== aggregateStateEncodedBytes(
+          EMPTY_AUDIT_LIFETIME_STATE_ITEMS + stored.entriesItems + stored.receiptsItems ||
+        stored.stateEncodedBytes !== lifetimeStateEncodedBytes(
           tenantId,
           expectedSequence,
           stored.entry.hash,
           stored.entriesEncodedBytes,
           stored.receiptsEncodedBytes,
-        ) ||
-        stored.stateEncodedBytes > AUDIT_STATE_MAX_BYTES ||
-        stored.stateItems + AGGREGATE_RECORD_WRAPPER_ITEMS > MAX_AGGREGATE_RECORD_ITEMS
+        )
       ) {
         corruptState(`stored audit entry ${expectedSequence} size chain is invalid`);
       }
@@ -948,36 +1432,64 @@ export class AuditCellKernel {
     }
   }
 
+  /**
+   * The chain point before sequence: the retention base when sequence is the
+   * first retained entry, otherwise the self-validated retained predecessor.
+   */
+  async #predecessor(
+    transaction: TransactionPort,
+    tenantId: string,
+    retention: StoredAuditRetention,
+    sequence: number,
+    cache: Map<number, StoredAuditEntry>,
+  ): Promise<AuditChainPoint> {
+    const previousSequence = sequence - 1;
+    if (previousSequence === retention.throughSequence) {
+      return retentionPoint(retention);
+    }
+    if (previousSequence < retention.throughSequence) {
+      corruptState(`stored audit entry ${sequence} is pruned`);
+    }
+    const previous = await this.#readEntry(transaction, previousSequence, cache);
+    await this.#validateStoredEntryContents(tenantId, previousSequence, previous);
+    return entryPoint(previous);
+  }
+
   async #validateEntryWithPredecessor(
     transaction: TransactionPort,
-    head: StoredAuditHead,
+    tenantId: string,
+    retention: StoredAuditRetention,
     expectedSequence: number,
     stored: StoredAuditEntry,
     cache: Map<number, StoredAuditEntry>,
   ): Promise<void> {
-    const previous = expectedSequence === 1
-      ? null
-      : await this.#readEntry(transaction, expectedSequence - 1, cache);
-    await this.#validateStoredEntry(
-      head.tenantId,
+    const previous = await this.#predecessor(
+      transaction,
+      tenantId,
+      retention,
       expectedSequence,
-      stored,
-      previous,
+      cache,
     );
+    await this.#validateStoredEntry(tenantId, expectedSequence, stored, previous);
   }
 
   async #assertHeadEdge(
     transaction: TransactionPort,
     head: StoredAuditHead,
+    retention: StoredAuditRetention,
     cache: Map<number, StoredAuditEntry>,
   ): Promise<void> {
     if (head.sequence === 0) {
       return;
     }
+    if (head.sequence <= retention.throughSequence) {
+      corruptState("stored audit head is not retained");
+    }
     const stored = await this.#readEntry(transaction, head.sequence, cache);
     await this.#validateEntryWithPredecessor(
       transaction,
-      head,
+      head.tenantId,
+      retention,
       head.sequence,
       stored,
       cache,
