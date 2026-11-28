@@ -15,13 +15,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
-	"golang.org/x/text/unicode/norm"
+	"github.com/hancomac/circulusd/internal/canonical"
 )
 
 var (
@@ -180,7 +179,7 @@ func (store *S3Store) validate(ctx context.Context, bucket Bucket, key string) e
 	if bucket != BucketCelldState {
 		return ErrInvalidBucket
 	}
-	if key == "" || !utf8.ValidString(key) || norm.NFC.String(key) != key || len(key) > maximumKeyBytes || strings.ContainsRune(key, '\\') || path.IsAbs(key) || path.Clean(key) != key {
+	if key == "" || !canonical.IsCanonicalText(key) || len(key) > maximumKeyBytes || strings.ContainsRune(key, '\\') || path.IsAbs(key) || path.Clean(key) != key {
 		return ErrInvalidKey
 	}
 	for _, segment := range strings.Split(key, "/") {

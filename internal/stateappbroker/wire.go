@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	v1 "github.com/hancomac/circulusd/api/generated/circulus/v1alpha"
 	"github.com/hancomac/circulusd/internal/broker"
@@ -17,7 +16,6 @@ import (
 	"github.com/hancomac/circulusd/internal/dependency"
 	"github.com/hancomac/circulusd/internal/identity"
 	"github.com/hancomac/circulusd/internal/stateappcodec"
-	"golang.org/x/text/unicode/norm"
 )
 
 func isNil(value any) bool {
@@ -76,11 +74,11 @@ func errorValue(value *v1.PublicError) (canonical.Value, error) {
 		return nil, broker.ErrInvalidRequest
 	}
 	metadata := canonical.Map{}
-	if !utf8.ValidString(value.Reason) || !norm.NFC.IsNormalString(value.Reason) || !utf8.ValidString(value.Message) || !norm.NFC.IsNormalString(value.Message) {
+	if !canonical.IsCanonicalText(value.Reason) || !canonical.IsCanonicalText(value.Message) {
 		return nil, broker.ErrInvalidRequest
 	}
 	for key, item := range value.Metadata {
-		if !utf8.ValidString(key) || !norm.NFC.IsNormalString(key) || !utf8.ValidString(item) || !norm.NFC.IsNormalString(item) {
+		if !canonical.IsCanonicalText(key) || !canonical.IsCanonicalText(item) {
 			return nil, broker.ErrInvalidRequest
 		}
 		metadata[key] = item
@@ -130,7 +128,7 @@ func (d *decoder) record(value canonical.Value, fields ...string) canonical.Map 
 }
 func (d *decoder) text(value canonical.Value) string {
 	s, ok := value.(string)
-	if !ok || !utf8.ValidString(s) || !norm.NFC.IsNormalString(s) {
+	if !ok || !canonical.IsCanonicalText(s) {
 		d.fail()
 	}
 	return s

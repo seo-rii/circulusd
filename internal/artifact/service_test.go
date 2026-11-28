@@ -952,6 +952,45 @@ func TestCreateBoundsAllCallerControlledInput(t *testing.T) {
 	}
 }
 
+func TestCreateUsesPinnedNFCForMetadataAndPath(t *testing.T) {
+	t.Parallel()
+	// x/text NFC rewrites this NFC text by inserting U+034F; canonical
+	// encoding rejects it, so metadata must not change it silently.
+	streamUnsafe := "á" + strings.Repeat("́", 30)
+	for name, mutate := range map[string]func(*CreateRequest){
+		"name":            func(request *CreateRequest) { request.Metadata.Name = streamUnsafe },
+		"decomposed name": func(request *CreateRequest) { request.Metadata.Name = "résumé.pdf" },
+		"media type":      func(request *CreateRequest) { request.Metadata.MediaType = "text/" + streamUnsafe },
+		"attribute key":   func(request *CreateRequest) { request.Metadata.Attributes = map[string]string{streamUnsafe: "v"} },
+		"attribute value": func(request *CreateRequest) { request.Metadata.Attributes = map[string]string{"k": streamUnsafe} },
+		"source path":     func(request *CreateRequest) { request.Source.Path = "out/" + streamUnsafe },
+	} {
+		t.Run(name, func(t *testing.T) {
+			harness := newHarness(t, []byte("bounded"), 1<<20)
+			request := harness.createRequest(invocationA)
+			mutate(&request)
+			if _, err := harness.service.CreateFromWorkspace(context.Background(), request); !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("CreateFromWorkspace() error = %v, want ErrInvalidRequest", err)
+			}
+		})
+	}
+
+	harness := newHarness(t, []byte("normalized"), 1<<20)
+	request := harness.createRequest(invocationA)
+	request.Metadata.Attributes = map[string]string{"café": "résumé"}
+	ref, err := harness.service.CreateFromWorkspace(context.Background(), request)
+	if err != nil {
+		t.Fatalf("CreateFromWorkspace(decomposed attribute) error = %v", err)
+	}
+	opened, err := harness.service.Open(context.Background(), OpenRequest{Access: request.Access, ArtifactID: ref.ArtifactID})
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	if got := opened.Metadata.Attributes; len(got) != 1 || got["café"] != "résumé" {
+		t.Fatalf("Open().Metadata.Attributes = %+q, want the NFC attribute", got)
+	}
+}
+
 func TestOpenDetectsContentAddressedStorageCorruption(t *testing.T) {
 	t.Parallel()
 	harness := newHarness(t, []byte("trusted"), 1<<20)

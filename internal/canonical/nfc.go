@@ -3,6 +3,7 @@ package canonical
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -37,6 +38,16 @@ func NormalizeNFC(text string) (string, error) {
 		return "", fmt.Errorf("%w: x/text NFC result is not canonically equivalent to the text", ErrInvalidValue)
 	}
 	return normalized, nil
+}
+
+// IsCanonicalText reports whether text is valid UTF-8 that Encode accepts as a
+// text string unchanged: it is in Unicode 15.0.0 NFC and NormalizeNFC does not
+// reject it. Validation outside this package uses it instead of
+// golang.org/x/text norm, whose Unicode version follows the module version and
+// whose NFC inserts U+034F into text with more than 30 consecutive
+// non-starters, text that Encode rejects.
+func IsCanonicalText(text string) bool {
+	return utf8.ValidString(text) && isNFC(text)
 }
 
 // isNFC reports whether NormalizeNFC accepts text unchanged. It is false for

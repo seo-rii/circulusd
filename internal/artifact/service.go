@@ -13,7 +13,6 @@ import (
 
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/identity"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -117,17 +116,17 @@ func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateR
 	}
 
 	metadata := Metadata{
-		Name: norm.NFC.String(request.Metadata.Name), MediaType: norm.NFC.String(request.Metadata.MediaType),
+		Name: request.Metadata.Name, MediaType: request.Metadata.MediaType,
 		RetainFor: request.Metadata.RetainFor,
 	}
 	if metadata.RetainFor == 0 {
 		metadata.RetainFor = service.defaultRetention
 	}
 	if metadata.RetainFor < 0 || metadata.RetainFor > service.maximumRetention ||
-		!utf8.ValidString(request.Metadata.Name) || norm.NFC.String(request.Metadata.Name) != request.Metadata.Name ||
+		!canonical.IsCanonicalText(request.Metadata.Name) ||
 		metadata.Name == "" || len(metadata.Name) > maximumArtifactNameBytes || metadata.Name == "." || metadata.Name == ".." ||
 		strings.ContainsAny(metadata.Name, `/\`) ||
-		!utf8.ValidString(request.Metadata.MediaType) || norm.NFC.String(request.Metadata.MediaType) != request.Metadata.MediaType ||
+		!canonical.IsCanonicalText(request.Metadata.MediaType) ||
 		metadata.MediaType == "" || len(metadata.MediaType) > maximumMediaTypeBytes || strings.Count(metadata.MediaType, "/") != 1 {
 		return ArtifactRef{}, fmt.Errorf("%w: artifact metadata is invalid", ErrInvalidRequest)
 	}
@@ -147,7 +146,11 @@ func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateR
 		if !utf8.ValidString(rawKey) || !utf8.ValidString(rawValue) {
 			return ArtifactRef{}, fmt.Errorf("%w: metadata attribute is not UTF-8", ErrInvalidRequest)
 		}
-		key, value := norm.NFC.String(rawKey), norm.NFC.String(rawValue)
+		key, keyErr := canonical.NormalizeNFC(rawKey)
+		value, valueErr := canonical.NormalizeNFC(rawValue)
+		if keyErr != nil || valueErr != nil {
+			return ArtifactRef{}, fmt.Errorf("%w: metadata attribute is not canonical text", ErrInvalidRequest)
+		}
 		if key == "" || len(key) > maximumAttributeKeyBytes || len(value) > maximumAttributeValueBytes {
 			return ArtifactRef{}, fmt.Errorf("%w: metadata attribute exceeds a bound", ErrInvalidRequest)
 		}
@@ -726,7 +729,7 @@ func validateAccess(access AccessContext) error {
 }
 
 func validateWorkspacePath(value string) error {
-	if value == "" || !utf8.ValidString(value) || norm.NFC.String(value) != value || strings.HasPrefix(value, "/") || len(value) > maximumWorkspacePathBytes {
+	if value == "" || !canonical.IsCanonicalText(value) || strings.HasPrefix(value, "/") || len(value) > maximumWorkspacePathBytes {
 		return fmt.Errorf("%w: source path is not canonical", ErrInvalidRequest)
 	}
 	for _, component := range strings.Split(value, "/") {
