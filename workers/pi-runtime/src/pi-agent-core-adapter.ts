@@ -18,6 +18,8 @@ import {
   type UserMessage,
 } from "@earendil-works/pi-ai";
 import {
+  isCanonicalText,
+  normalizeCanonicalText,
   normalizeProtocolValue,
   type NormalizedValue,
   type ReplayPolicy,
@@ -51,6 +53,33 @@ export const PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2 as const;
 export const PI_AGENT_CORE_STATE_VERSION = 2 as const;
 
 const maximumAdapterValueBytes = 4 << 20;
+const maximumErrorMessageBytes = 256;
+const errorMessageEncoder = new TextEncoder();
+
+/**
+ * Provider error text is free-form, but a turn error message must be a
+ * non-empty NFC single-line string of at most 256 UTF-8 bytes. The full text
+ * stays on the durable assistant message.
+ */
+function boundedPiErrorMessage(value: string, fallback: string): string {
+  const codePoints = Array.from(
+    normalizeCanonicalText(value).replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim(),
+  );
+  let bytes = 0;
+  let end = 0;
+  while (end < codePoints.length) {
+    const size = errorMessageEncoder.encode(codePoints[end]).byteLength;
+    if (bytes + size > maximumErrorMessageBytes) break;
+    bytes += size;
+    end += 1;
+  }
+  let message = codePoints.slice(0, end).join("").trimEnd();
+  // A truncated prefix can, in rare cases, stop being NFC; shorten until stable.
+  while (message.length > 0 && !isCanonicalText(message)) {
+    message = Array.from(message).slice(0, -1).join("").trimEnd();
+  }
+  return message.length === 0 ? fallback : message;
+}
 
 export interface PiAgentCoreModelConfiguration {
   readonly id: string;
@@ -644,7 +673,7 @@ export function createPiAgentCoreFactory(
         const stopReason = messageRecord.stopReason;
         if (stopReason === "aborted" || stopReason === "error") {
           const message = typeof messageRecord.errorMessage === "string"
-            ? messageRecord.errorMessage
+            ? boundedPiErrorMessage(messageRecord.errorMessage, `Pi model ${stopReason}`)
             : `Pi model ${stopReason}`;
           return {
             kind: "turn_error",
