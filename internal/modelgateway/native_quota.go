@@ -40,13 +40,14 @@ func nativeQuotaPermit(request QuotaRequest) QuotaPermit {
 
 type nativeQuota struct{ factory *NativeFactory }
 
+// nativeReservationCharge is the reservation's outstanding amount. A final
+// Session projection, released or consumed, is no longer outstanding: the
+// limit bounds tokens in flight, not cumulative usage.
 func nativeReservationCharge(state *nativeModelState, reservation nativeQuotaReservation) uint64 {
 	if projection, found := state.Projections[reservation.Request.InvocationID.String()]; found {
 		switch projection.Receipt.Disposition {
-		case QuotaDispositionRelease:
+		case QuotaDispositionRelease, QuotaDispositionConsume:
 			return 0
-		case QuotaDispositionConsume:
-			return projection.Receipt.Usage.InputTokens + projection.Receipt.Usage.OutputTokens
 		}
 	}
 	return reservation.Request.ContextTokens + reservation.Request.OutputTokens
