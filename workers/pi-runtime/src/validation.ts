@@ -1,6 +1,7 @@
 import {
   ProtocolValidationError,
   encodeCanonicalCbor,
+  isCanonicalText,
   normalizeProtocolValue,
   parseDigest,
   type Digest,
@@ -82,7 +83,7 @@ export function boundedIdentifier(
   if (
     typeof value !== "string" ||
     value.length === 0 ||
-    value !== value.normalize("NFC") ||
+    !isCanonicalText(value) ||
     textEncoder.encode(value).byteLength > 256 ||
     /\p{Cc}/u.test(value)
   ) {

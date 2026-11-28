@@ -1,4 +1,4 @@
-import { digestStructuredValue, encodeCanonicalCbor, type Digest } from "@circulusd/protocol-types";
+import { digestStructuredValue, encodeCanonicalCbor, normalizeCanonicalText, type Digest } from "@circulusd/protocol-types";
 
 export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
@@ -23,7 +23,7 @@ export function normalizeExtensionJson(value: unknown): JsonValue {
         if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error("JSON text must contain Unicode scalar values");
       } else if (code >= 0xdc00 && code <= 0xdfff) throw new Error("JSON text must contain Unicode scalar values");
     }
-    const normalized = input.normalize("NFC");
+    const normalized = normalizeCanonicalText(input);
     const size = new TextEncoder().encode(normalized).byteLength;
     bytes += size;
     if (size > maximum || bytes > 1_048_576) throw new Error("extension JSON text exceeds its byte limit");

@@ -1,4 +1,4 @@
-import { digestBytes } from "@circulusd/protocol-types";
+import { digestBytes, isCanonicalText } from "@circulusd/protocol-types";
 import { digestExtensionJson, normalizeExtensionJson, type JsonValue } from "./configuration-codec.ts";
 import { validateExtensionSchema } from "./configuration-schema.ts";
 export * from "./configuration-codec.ts";
@@ -217,7 +217,7 @@ function boundedString(
       fail(path, "must contain only Unicode scalar values");
     }
   }
-  if (options.requireNfc !== false && value !== value.normalize("NFC")) {
+  if (options.requireNfc !== false && !isCanonicalText(value)) {
     fail(path, "must be NFC-normalized");
   }
   if (options.allowControls !== true && /\p{Cc}/u.test(value)) {

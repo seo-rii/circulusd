@@ -14,7 +14,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/canonical"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -80,6 +79,12 @@ type Entry struct {
 	SymlinkTarget string
 }
 
+// normalizeNFC returns canonical.NormalizeNFC(text). Canonicalize cannot call
+// it directly because a local variable there shadows the package name.
+func normalizeNFC(text string) (string, error) {
+	return canonical.NormalizeNFC(text)
+}
+
 // Canonicalize returns a validated, NFC-normalized, bytewise path-sorted copy
 // of entries. It also validates that every non-root entry has an explicitly
 // represented directory parent. The input slice and its entries are not
@@ -93,7 +98,11 @@ func Canonicalize(entries []Entry) ([]Entry, error) {
 			return nil, fmt.Errorf("%w: entry %d is not valid UTF-8", ErrInvalidPath, i)
 		}
 
-		entry.Path = norm.NFC.String(entry.Path)
+		normalizedPath, err := normalizeNFC(entry.Path)
+		if err != nil {
+			return nil, fmt.Errorf("%w: entry %d has no verifiable NFC form: %v", ErrInvalidPath, i, err)
+		}
+		entry.Path = normalizedPath
 		if entry.Path == "" {
 			return nil, fmt.Errorf("%w: entry %d is empty", ErrInvalidPath, i)
 		}
@@ -213,7 +222,16 @@ func Canonicalize(entries []Entry) ([]Entry, error) {
 				)
 			}
 
-			entry.SymlinkTarget = norm.NFC.String(entry.SymlinkTarget)
+			normalizedTarget, err := normalizeNFC(entry.SymlinkTarget)
+			if err != nil {
+				return nil, fmt.Errorf(
+					"%w: symlink %q target has no verifiable NFC form: %v",
+					ErrInvalidSymlink,
+					entry.Path,
+					err,
+				)
+			}
+			entry.SymlinkTarget = normalizedTarget
 			if entry.SymlinkTarget == "" ||
 				strings.IndexByte(entry.SymlinkTarget, 0) >= 0 ||
 				path.IsAbs(entry.SymlinkTarget) {

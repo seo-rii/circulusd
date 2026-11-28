@@ -1,5 +1,6 @@
 import {
   digestStructuredValue,
+  isCanonicalText,
   normalizeStringSet,
   parseDigest,
   parseExternalizedAgentCheckpoint,
@@ -430,7 +431,7 @@ function validatedIdentifier(value: unknown, field: string, code: SessionHostErr
     typeof value !== "string" ||
     value.length === 0 ||
     value.length > 512 ||
-    value.normalize("NFC") !== value ||
+    !isCanonicalText(value) ||
     textEncoder.encode(value).byteLength > 512 ||
     /\p{Cc}/u.test(value)
   ) {

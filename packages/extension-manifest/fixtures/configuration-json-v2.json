@@ -49,6 +49,20 @@
       "schemaVersion": 2,
       "digest": "sha256:74faf1d5c3148ec21e726693214c1f461d8d0ee082ac1ba99621d72377077f5f",
       "encodedPayloadHex": "83781863697263756c7573642e657874656e73696f6e2d6a736f6e0282666f626a656374a16c6f6666696369616c2f70646682666f626a656374a363ee80808266737472696e676064f09080808266737472696e6760657363616c6582666e756d6265727033666530303030303030303030303030"
+    },
+    {
+      "name": "unicode16-todhri-decomposed",
+      "json": "{\"official/pdf\":{\"\\ud801\\uddd2\\u0307\":\"\\ud801\\uddd2\\u0307\"}}",
+      "schemaVersion": 1,
+      "digest": "sha256:abf1b270563f355c3bed961247f5305fa80f6c8a59df832412fc8c377d8d31d9",
+      "encodedPayloadHex": "a16c6f6666696369616c2f706466a166f0909792cc8766f0909792cc87"
+    },
+    {
+      "name": "unicode16-todhri-precomposed",
+      "json": "{\"official/pdf\":{\"\\ud801\\uddc9\":\"\\ud801\\uddc9\"}}",
+      "schemaVersion": 1,
+      "digest": "sha256:fe4056dc7230fc2889f4b43ff179775be4dd3358f418270dd9e0e7a25fcea17b",
+      "encodedPayloadHex": "a16c6f6666696369616c2f706466a164f090978964f0909789"
     }
   ]
 }

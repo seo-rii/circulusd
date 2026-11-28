@@ -3,6 +3,7 @@ import {
   decodeCanonicalCbor,
   digestStructuredValue,
   encodeCanonicalCbor,
+  isCanonicalText,
   parseDigest,
   validateAgentCheckpoint,
   type AgentCheckpoint,
@@ -104,7 +105,7 @@ export async function snapshotPiGenesisRequest(value: unknown): Promise<PiGenesi
     if (descriptor === undefined || !descriptor.enumerable || !("value" in descriptor)) invalid();
     const message = exactRecord(descriptor.value, ["role", "content"], [], "genesis.message", "INVALID_CONTEXT");
     if (message.role !== "user" || typeof message.content !== "string" || message.content.length < 1 ||
-      message.content.length > maximumInputBytes - totalBytes || message.content !== message.content.normalize("NFC")) invalid();
+      message.content.length > maximumInputBytes - totalBytes || !isCanonicalText(message.content)) invalid();
     assertUnicodeScalarString(message.content, "genesis.message.content");
     totalBytes += encoder.encode(message.content).byteLength;
     if (totalBytes > maximumInputBytes) invalid();

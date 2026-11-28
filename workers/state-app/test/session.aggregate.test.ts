@@ -1112,6 +1112,74 @@ describe("Session authoritative aggregate", () => {
     expect(consumedAndPrepared.state.activeTurn?.activeEffectId).toBe("effect_02");
   });
 
+  it("rejects non-object fence, effectIdentity, and settlement as invalid arguments", async () => {
+    const malformedValues: readonly unknown[] = [null, "abc", 5, []];
+    const admitted = await enqueueTurn(newSession(), "turn_01", "enqueue_01");
+    const prepared = await prepareEffect(admitted.state, "safe", "01");
+    const dispatched = await dispatchActiveEffect(prepared.state, "dispatch_01");
+
+    for (const [index, malformed] of malformedValues.entries()) {
+      const admittedBefore = structuredClone(admitted.state);
+      await expect(
+        applySessionCommand(admitted.state, {
+          kind: "request_abort",
+          commandId: `abort_malformed_fence_${index}`,
+          expectedEventSequence: admitted.state.eventSequence,
+          turnId: "turn_01",
+          fence: malformed as SessionFence,
+          transactionTime: TRANSACTION_TIME,
+          reason: "user request",
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      await expect(
+        applySessionCommand(admitted.state, {
+          kind: "commit_engine_step",
+          commandId: `prepare_malformed_identity_${index}`,
+          expectedEventSequence: admitted.state.eventSequence,
+          turnId: "turn_01",
+          fence: currentFence(admitted.state),
+          transactionTime: TRANSACTION_TIME,
+          consumedSettlementEffectId: null,
+          effectIdentity: malformed as never,
+          step: {
+            kind: "effect_request",
+            checkpoint: await nextCheckpoint(admitted.state),
+            request: {
+              service: "model",
+              operation: "complete",
+              replayPolicy: "safe",
+              requestDigest: await effectRequestDigest({
+                service: "model",
+                operation: "complete",
+                replayPolicy: "safe",
+                payload: null,
+              }),
+              payload: null,
+            },
+          },
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      expect(admitted.state).toEqual(admittedBefore);
+
+      const dispatchedBefore = structuredClone(dispatched.state);
+      await expect(
+        applySessionCommand(dispatched.state, {
+          kind: "settle_effect",
+          commandId: `settle_malformed_${index}`,
+          expectedEventSequence: dispatched.state.eventSequence,
+          turnId: "turn_01",
+          effectId: "effect_01",
+          invocationId: "invocation_01",
+          requestDigest: activeEffect(dispatched.state).requestDigest,
+          dispatchAttempt: 1,
+          fence: currentFence(dispatched.state),
+          settlement: malformed as EffectSettlement,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      expect(dispatched.state).toEqual(dispatchedBefore);
+    }
+  });
+
   it("rejects success and abandonment before a dispatch permit exists", async () => {
     const admitted = await enqueueTurn(newSession(), "turn_01", "enqueue_01");
     const prepared = await prepareEffect(admitted.state, "safe", "01");

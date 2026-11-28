@@ -105,10 +105,8 @@ const LEGACY_SESSION_STATE_V2_FIELDS = [
 
 const SESSION_STATE_FIELDS = LEGACY_SESSION_STATE_V2_FIELDS;
 
-function validatedExactFields(
+function validatedPlainObject(
   value: unknown,
-  requiredFields: readonly string[],
-  optionalFields: readonly string[],
   field: string,
   errorCode: SessionAggregateErrorCode,
 ): Record<string, unknown> {
@@ -119,7 +117,17 @@ function validatedExactFields(
   if (prototype !== Object.prototype && prototype !== null) {
     sessionError(errorCode, `${field} must be a plain object`);
   }
-  const record = value as Record<string, unknown>;
+  return value as Record<string, unknown>;
+}
+
+function validatedExactFields(
+  value: unknown,
+  requiredFields: readonly string[],
+  optionalFields: readonly string[],
+  field: string,
+  errorCode: SessionAggregateErrorCode,
+): Record<string, unknown> {
+  const record = validatedPlainObject(value, field, errorCode);
   for (const key of Reflect.ownKeys(record)) {
     if (
       typeof key !== "string" ||
@@ -3009,6 +3017,7 @@ async function applySessionCoreCommand(
       "sandboxGeneration",
       "authorizationGeneration",
     ];
+    validatedPlainObject(command.fence, "fence", "INVALID_ARGUMENT");
     for (const key of Reflect.ownKeys(command.fence)) {
       if (typeof key !== "string" || !fenceFields.includes(key)) {
         sessionError("INVALID_ARGUMENT", `unknown field ${String(key)} on fence`);
@@ -3301,6 +3310,7 @@ async function applySessionCoreCommand(
           sessionError("INVALID_ARGUMENT", "effect_request requires effectIdentity");
         }
         const effectIdentityFields = ["effectId", "invocationId"];
+        validatedPlainObject(command.effectIdentity, "effectIdentity", "INVALID_ARGUMENT");
         for (const key of Reflect.ownKeys(command.effectIdentity)) {
           if (typeof key !== "string" || !effectIdentityFields.includes(key)) {
             sessionError(
@@ -3792,6 +3802,7 @@ async function applySessionCoreCommand(
       if (effect.phase === "settled" || effect.phase === "blocked") {
         sessionError("FAILED_PRECONDITION", `cannot settle an effect in ${effect.phase} state`);
       }
+      validatedPlainObject(command.settlement, "settlement", "INVALID_ARGUMENT");
       if (command.settlement.kind === "abandoned") {
         sessionError(
           "FAILED_PRECONDITION",
