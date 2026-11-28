@@ -50,7 +50,13 @@ type PeerUIDAuthority struct {
 }
 
 type ServerConfig struct {
-	SocketPath         string
+	SocketPath string
+	// SocketGroupGID, when set, makes the socket group-accessible: the server
+	// gives it this group and mode 0660 so peers running under other UIDs can
+	// reach it. Reaching the socket grants nothing by itself; every connection
+	// is still admitted only for an allowlisted SO_PEERCRED UID. When nil the
+	// socket stays owner-only (0600).
+	SocketGroupGID     *uint32
 	AllowedUIDs        []uint32
 	AllowedPeers       []v1.ProtocolPeer
 	PeerUIDAuthorities []PeerUIDAuthority
@@ -180,6 +186,10 @@ func ListenServer(config ServerConfig) (*Server, error) {
 		return nil, fmt.Errorf("controlrpc: configure static capabilities or a provider, not both")
 	}
 
+	access := newSocketAccessPolicy(config.SocketGroupGID)
+	if access.groupConfigured && access.group == math.MaxUint32 {
+		return nil, fmt.Errorf("controlrpc: socket group is invalid")
+	}
 	if _, err := os.Lstat(config.SocketPath); err == nil {
 		return nil, fmt.Errorf("controlrpc: socket path already exists")
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -197,8 +207,24 @@ func ListenServer(config ServerConfig) (*Server, error) {
 		cleanup()
 		return nil, fmt.Errorf("controlrpc: set socket permissions: %w", err)
 	}
+	if access.groupConfigured {
+		// Change the group while the socket is still owner-only, then open it
+		// to that group. A non-root server must be a member of the group.
+		if err := os.Lchown(config.SocketPath, -1, int(access.group)); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("controlrpc: set socket group: %w", err)
+		}
+		if err := os.Chmod(config.SocketPath, access.serverMode()); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("controlrpc: set socket permissions: %w", err)
+		}
+	}
 	identity, err := inspectSocket(config.SocketPath)
 	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	if err := access.checkServerSocket(identity); err != nil {
 		cleanup()
 		return nil, err
 	}
@@ -343,12 +369,21 @@ func (listener *credentialListener) Accept() (net.Conn, error) {
 			_ = connection.Close()
 			continue
 		}
-		if _, allowed := listener.allowedUIDs[credential.uid]; !allowed {
+		if !admitPeerCredential(listener.allowedUIDs, credential) {
 			_ = connection.Close()
 			continue
 		}
 		return &credentialConn{Conn: connection, credential: credential}, nil
 	}
+}
+
+// admitPeerCredential is the server's transport admission decision. Socket
+// file permissions only decide who can reach the socket; the kernel-reported
+// peer UID must still be explicitly allowlisted, so a group member that is not
+// configured is refused.
+func admitPeerCredential(allowedUIDs map[uint32]struct{}, credential peerCredential) bool {
+	_, allowed := allowedUIDs[credential.uid]
+	return allowed
 }
 
 func socketPeerCredential(connection net.Conn) (peerCredential, error) {
@@ -615,10 +650,18 @@ func validateSocketDirectory(path string, effectiveUID uint32) error {
 	if !ok || stat == nil {
 		return fmt.Errorf("controlrpc: socket directory identity is unavailable")
 	}
-	if stat.Uid != effectiveUID {
-		return fmt.Errorf("controlrpc: socket directory is owned by UID %d, want %d", stat.Uid, effectiveUID)
+	return checkSocketDirectory(stat.Uid, info.Mode().Perm(), effectiveUID)
+}
+
+// checkSocketDirectory keeps the socket parent private to the server: only the
+// server UID may own it and nobody else may create or replace entries in it.
+// Group or other read and search access is allowed, so that a group-accessible
+// socket can be reached.
+func checkSocketDirectory(ownerUID uint32, perm os.FileMode, serverUID uint32) error {
+	if ownerUID != serverUID {
+		return fmt.Errorf("controlrpc: socket directory is owned by UID %d, want %d", ownerUID, serverUID)
 	}
-	if info.Mode().Perm()&0o022 != 0 {
+	if perm&0o022 != 0 {
 		return fmt.Errorf("controlrpc: socket directory is group or other writable")
 	}
 	return nil
@@ -628,6 +671,85 @@ type socketIdentity struct {
 	device uint64
 	inode  uint64
 	uid    uint32
+	gid    uint32
+	perm   os.FileMode
+}
+
+// socketAccessPolicy is the filesystem access a control socket may grant:
+// owner-only (0600) by default, or owner and one configured group (0660).
+// Access for "other" is never allowed.
+type socketAccessPolicy struct {
+	groupConfigured bool
+	group           uint32
+}
+
+func newSocketAccessPolicy(group *uint32) socketAccessPolicy {
+	if group == nil {
+		return socketAccessPolicy{}
+	}
+	return socketAccessPolicy{groupConfigured: true, group: *group}
+}
+
+func (policy socketAccessPolicy) serverMode() os.FileMode {
+	if policy.groupConfigured {
+		return 0o660
+	}
+	return 0o600
+}
+
+// checkServerSocket verifies that the socket the server just created carries
+// exactly the configured access.
+func (policy socketAccessPolicy) checkServerSocket(identity socketIdentity) error {
+	if identity.perm != policy.serverMode() {
+		return fmt.Errorf("controlrpc: Unix socket mode is %04o, want %04o", identity.perm, policy.serverMode())
+	}
+	if policy.groupConfigured && identity.gid != policy.group {
+		return fmt.Errorf("controlrpc: Unix socket group is %d, want %d", identity.gid, policy.group)
+	}
+	return nil
+}
+
+// checkClientSocket accepts an owner-only socket, or a socket shared with the
+// one group the client was configured to expect. Any other access, including
+// any access for "other" and group access for an unexpected group, is refused.
+func (policy socketAccessPolicy) checkClientSocket(identity socketIdentity) error {
+	switch identity.perm {
+	case 0o600:
+		return nil
+	case 0o660:
+		if !policy.groupConfigured {
+			return fmt.Errorf("controlrpc: Unix socket grants group access, but no socket group is expected")
+		}
+		if identity.gid != policy.group {
+			return fmt.Errorf("controlrpc: Unix socket group is %d, want %d", identity.gid, policy.group)
+		}
+		return nil
+	default:
+		if policy.groupConfigured {
+			return fmt.Errorf("controlrpc: Unix socket mode is %04o, want 0600 or 0660", identity.perm)
+		}
+		return fmt.Errorf("controlrpc: Unix socket mode is %04o, want 0600", identity.perm)
+	}
+}
+
+// checkSocketOwner pins the socket owner to the expected server UID when the
+// client was given one. Without it the observed owner is trusted; the parent
+// directory and SO_PEERCRED checks are still bound to that owner.
+func checkSocketOwner(identity socketIdentity, expectedServerUID *uint32) error {
+	if expectedServerUID != nil && identity.uid != *expectedServerUID {
+		return fmt.Errorf("controlrpc: Unix socket is owned by UID %d, want %d", identity.uid, *expectedServerUID)
+	}
+	return nil
+}
+
+// checkServerPeer binds the connected server to the socket the client
+// inspected: the path must still name the same socket with the same owner and
+// access, and the kernel-reported peer UID must be that owner.
+func checkServerPeer(before, after socketIdentity, credential peerCredential) error {
+	if after != before || credential.uid != before.uid {
+		return fmt.Errorf("controlrpc: Unix socket peer identity mismatch")
+	}
+	return nil
 }
 
 func inspectSocket(path string) (socketIdentity, error) {
@@ -638,12 +760,15 @@ func inspectSocket(path string) (socketIdentity, error) {
 	if info.Mode()&os.ModeSocket == 0 {
 		return socketIdentity{}, fmt.Errorf("controlrpc: endpoint is not a Unix socket")
 	}
-	if info.Mode().Perm() != 0o600 {
-		return socketIdentity{}, fmt.Errorf("controlrpc: Unix socket mode is %04o, want 0600", info.Mode().Perm())
-	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || stat == nil {
 		return socketIdentity{}, fmt.Errorf("controlrpc: Unix socket identity is unavailable")
 	}
-	return socketIdentity{device: uint64(stat.Dev), inode: stat.Ino, uid: stat.Uid}, nil
+	return socketIdentity{
+		device: uint64(stat.Dev),
+		inode:  stat.Ino,
+		uid:    stat.Uid,
+		gid:    stat.Gid,
+		perm:   info.Mode().Perm(),
+	}, nil
 }
