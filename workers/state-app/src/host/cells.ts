@@ -24,8 +24,12 @@ import {
   assertWorkspaceInvariants,
   createWorkspaceState,
   lookupWorkspaceInvocation,
+  migrateWorkspaceState,
+  readArchivedWorkspaceInvocation,
+  type ApplyWorkspaceCommandResult,
   type CreateWorkspaceStateInput,
   type WorkspaceAggregateState,
+  type WorkspaceApplyContext,
   type WorkspaceAuthoritySnapshot,
   type WorkspaceCommand,
   type WorkspaceCommandOutcome,
@@ -78,6 +82,7 @@ import {
 import { AuditCellKernel } from "./audit-kernel.ts";
 import { TransactionalAggregateKernel } from "./kernel.ts";
 import { SessionHistoryStore, sessionHistoryCompanion } from "./session-history-store.ts";
+import { WorkspaceArchive, workspaceArchiveCompanion } from "./workspace-archive.ts";
 import { brokerCommand, brokerLookupKey, parseTypedBrokerPayload, sessionBrokerHostPolicy } from "./broker.ts";
 import { assertSessionAdmissionPlanningAuthority, parseSessionAdmissionPlanningRequest, planSessionAdmission,
   sessionAdmissionHostPolicy, validateSessionAdmissionPlanningDigests } from "./admission.ts";
@@ -135,12 +140,16 @@ const workspaceAdapter: AggregateAdapter<
   WorkspaceAggregateState,
   CreateWorkspaceStateInput,
   WorkspaceCommand,
-  WorkspaceCommandOutcome
+  WorkspaceCommandOutcome,
+  WorkspaceCommandOutcome,
+  WorkspaceApplyContext,
+  ApplyWorkspaceCommandResult
 > = {
   kind: "workspace",
   cellName: (initialization) =>
     workspaceCellName(initialization.tenantId, initialization.workspaceId),
   create: createWorkspaceState,
+  migrate: migrateWorkspaceState,
   validate: assertWorkspaceInvariants,
   apply: applyWorkspaceCommand,
   version: (state) => state.eventSequence,
@@ -531,7 +540,10 @@ export class WorkspaceCell extends DurableObject<StateHostEnvironment> {
     WorkspaceAggregateState,
     CreateWorkspaceStateInput,
     WorkspaceCommand,
-    WorkspaceCommandOutcome
+    WorkspaceCommandOutcome,
+    WorkspaceCommandOutcome,
+    WorkspaceApplyContext,
+    ApplyWorkspaceCommandResult
   >;
 
   constructor(
@@ -545,6 +557,7 @@ export class WorkspaceCell extends DurableObject<StateHostEnvironment> {
       workspaceAdapter,
       cellRoute(state, environment, "WORKSPACE_CELL"),
       clock,
+      workspaceArchiveCompanion,
     );
   }
 
@@ -580,12 +593,17 @@ export class WorkspaceCell extends DurableObject<StateHostEnvironment> {
       ),
       (input) => this.kernel.query(
         input,
-        (state, query) => lookupWorkspaceInvocation(
+        async (state, query, context) => lookupWorkspaceInvocation(
           state,
           query.invocationId,
           query.requestDigest,
           query.authority,
           query.now,
+          await readArchivedWorkspaceInvocation(
+            state,
+            new WorkspaceArchive(context.transaction, state.archive),
+            query.invocationId,
+          ),
         ),
       ),
     );

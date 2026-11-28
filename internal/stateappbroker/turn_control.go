@@ -11,8 +11,8 @@ import (
 
 // Turn control is bound to the turn rather than to an event-sequence snapshot,
 // so it does not race with the lease holder's own effect transitions. These
-// operations are not part of broker.DurableStore: the coordinator does not yet
-// renew leases or relay aborts, so their call sites are left to their callers.
+// operations are not part of broker.DurableStore: internal/turncontrol renews
+// the lease of a turn while it runs and relays a running turn's abort.
 
 // RenewTurnLeaseCommand asks the state owner to extend the current lease. Only
 // the exact current fence may renew; the owner computes the new expiry from its

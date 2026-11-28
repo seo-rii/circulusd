@@ -32,8 +32,10 @@ export interface AggregateTransactionCompanion<State, Command, StoredOutcome,
   Applied extends AggregateApplyResult<State, StoredOutcome>> {
   prepareContext(transaction: TransactionPort, stored: StoredStateRecord<State>,
     command: Command, context: AggregateApplyContext): Promise<Context>;
+  // Returns the Session history root to anchor in the manifest, or undefined
+  // when the companion keeps its archive anchor inside the hot state itself.
   persist(transaction: TransactionPort, stored: StoredStateRecord<State>,
-    command: Command, applied: Applied): Promise<SessionHistoryIndexRoot>;
+    command: Command, applied: Applied, context: Context): Promise<SessionHistoryIndexRoot | undefined>;
   reduceArchiveBatch?(context: Context): Context | undefined;
 }
 
@@ -344,7 +346,7 @@ export class TransactionalAggregateKernel<
           const writer = planned ?? transaction;
           try {
             const sessionHistory = this.companion === undefined ? undefined
-              : await this.companion.persist(writer, stored, commandSnapshot, applied);
+              : await this.companion.persist(writer, stored, commandSnapshot, applied, context);
             await this.records.write(
               writer,
               nextRecord,
