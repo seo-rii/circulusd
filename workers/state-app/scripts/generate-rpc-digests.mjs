@@ -34,6 +34,7 @@ export const SCHEMA_SOURCE_FILES = Object.freeze([
   "../../../packages/protocol-types/src/types.ts",
   "../../../packages/protocol-types/src/validation.ts",
   "../src/control/audit.ts",
+  "../src/control/ed25519-key.ts",
   "../src/control/capability-generation.ts",
   "../src/control/errors.ts",
   "../src/control/extension-state.ts",

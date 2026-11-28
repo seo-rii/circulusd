@@ -35,6 +35,7 @@ import {
   applyExtensionStateCommand,
   applyUserCommand,
   assertCurrentCapabilityGeneration,
+  auditCheckpointTrustPolicy,
   controlError,
   createCapabilityGenerationState,
   createExtensionState,
@@ -198,6 +199,7 @@ type StateBindingName =
 interface StateHostEnvironment {
   readonly CIRCULUSD_STATE_ADMISSION_POLICY?: unknown;
   readonly CIRCULUSD_STATE_BROKER_POLICY?: unknown;
+  readonly CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS?: unknown;
   readonly SESSION_CELL: DurableObjectNamespacePort;
   readonly WORKSPACE_CELL: DurableObjectNamespacePort;
   readonly USER_CELL: DurableObjectNamespacePort;
@@ -770,9 +772,12 @@ export class AuditCell extends DurableObject<StateHostEnvironment> {
 
   constructor(state: StateHostContext, environment: StateHostEnvironment) {
     super(state, environment);
+    // A malformed key binding fails every Audit request, as a malformed
+    // Session host policy does; an absent one only disables retention.
     this.kernel = new AuditCellKernel(
       state,
       cellRoute(state, environment, "AUDIT_CELL"),
+      auditCheckpointTrustPolicy(environment.CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS),
     );
   }
 

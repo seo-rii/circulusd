@@ -21,6 +21,7 @@ import {
   validateAuditStatusRequest,
   type AuditCapacityPressure,
   type AuditCheckpointSummary,
+  type AuditCheckpointTrust,
   type AuditCommand,
   type AuditCommandOutcome,
   type AuditEntry,
@@ -513,10 +514,20 @@ function corruptState(label: string, cause?: unknown): never {
 export class AuditCellKernel {
   readonly #storage: TransactionalStoragePort;
   readonly #route: CellRoutePort;
+  readonly #checkpointTrust: AuditCheckpointTrust;
 
-  constructor(state: DurableObjectStatePort, route: CellRoutePort) {
+  /**
+   * checkpointTrust is the pinned checkpoint signer keys from the trusted
+   * host; with none, checkpoint and prune commands are refused.
+   */
+  constructor(
+    state: DurableObjectStatePort,
+    route: CellRoutePort,
+    checkpointTrust: AuditCheckpointTrust = [],
+  ) {
     this.#storage = transactionalStorage(state);
     this.#route = route;
+    this.#checkpointTrust = checkpointTrust;
   }
 
   async initialize(initialization: CreateAuditStateInput): Promise<InitializationResult> {
@@ -603,7 +614,11 @@ export class AuditCellKernel {
       const cache = new Map<number, StoredAuditEntry>();
       const retention = await this.#loadRetention(transaction, head, cache);
       await this.#assertHeadEdge(transaction, head, retention, cache);
-      const prepared = await prepareAuditCommand(head.tenantId, commandSnapshot);
+      const prepared = await prepareAuditCommand(
+        head.tenantId,
+        commandSnapshot,
+        this.#checkpointTrust,
+      );
       const appendHead = {
         tenantId: head.tenantId,
         sequence: head.sequence,
@@ -636,6 +651,7 @@ export class AuditCellKernel {
           prepared,
           stored.receipt,
           null,
+          this.#checkpointTrust,
         );
         if (!replayed.replayed) {
           corruptState("stored audit replay unexpectedly produced an append");
@@ -663,6 +679,7 @@ export class AuditCellKernel {
         targets === null
           ? null
           : { through: throughStored?.entry, checkpoint: checkpointStored?.entry },
+        this.#checkpointTrust,
       );
       if (applied.replayed) {
         corruptState("new audit command unexpectedly replayed");

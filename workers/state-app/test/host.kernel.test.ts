@@ -41,6 +41,7 @@ import {
 import {
   applyAuditCommand,
   auditCheckpointSigningMessage,
+  auditCheckpointTrustPolicy,
   createAuditState,
   readAuditEntries,
 } from "../src/control/index.ts";
@@ -665,10 +666,30 @@ const AUDIT_RETENTION_PERMISSIONS: ControlAuthoritySnapshot["permissions"] = [
   "audit.read",
 ];
 
-async function auditHarness() {
+function hexBytes(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString("hex");
+}
+
+const AUDIT_CHECKPOINT_KEYS = JSON.stringify({
+  keys: [{ keyId: "checkpoint-v1", publicKeyHex: hexBytes(auditCheckpointPublicKey) }],
+});
+
+async function auditHarness(
+  options: { readonly checkpointKeys?: unknown; readonly signer?: CryptoKeyPair } = {},
+) {
   const storage = new FakeTransactionalStorage();
   const route = routedCellContext(storage, "AUDIT_CELL", auditCellName("tenant-1"));
-  const cell = new AuditCell(route.state, route.environment);
+  const checkpointKeys = Object.hasOwn(options, "checkpointKeys")
+    ? options.checkpointKeys
+    : AUDIT_CHECKPOINT_KEYS;
+  const signer = options.signer ?? auditCheckpointKeys;
+  const signerPublicKey = new Uint8Array(await crypto.subtle.exportKey("raw", signer.publicKey));
+  const cell = new AuditCell(route.state, {
+    ...route.environment,
+    ...(checkpointKeys === undefined
+      ? {}
+      : { CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS: checkpointKeys }),
+  } as never);
   await hostRpcResult(
     "audit.initialize",
     auditInitialization(),
@@ -714,7 +735,7 @@ async function auditHarness() {
       keyId,
     );
     const signature = new Uint8Array(
-      await crypto.subtle.sign({ name: "Ed25519" }, auditCheckpointKeys.privateKey, message),
+      await crypto.subtle.sign({ name: "Ed25519" }, signer.privateKey, message),
     );
     if (forgeSignature) {
       signature[0] ^= 0xff;
@@ -729,7 +750,7 @@ async function auditHarness() {
         throughSequence,
         throughHash,
         keyId,
-        publicKey: auditCheckpointPublicKey,
+        publicKey: signerPublicKey,
         signature,
       },
     };
@@ -3211,6 +3232,79 @@ describe("named aggregate cells", () => {
     await expect(harness.append(5)).resolves.toMatchObject({ replayed: false, version: 6 });
   });
 
+  it("refuses Audit checkpoints and prunes without a pinned checkpoint key", async () => {
+    const unpinned = await auditHarness({ checkpointKeys: undefined });
+    for (let sequence = 0; sequence < 3; sequence += 1) {
+      await unpinned.append(sequence);
+    }
+    const [, second, third] = await unpinned.read(0, 10);
+    await expect(unpinned.checkpoint(3, third!.hash)).rejects.toMatchObject({
+      code: "FAILED_PRECONDITION",
+    });
+    await expect(unpinned.execute(unpinned.pruneCommand(3, 3, 2, second!.hash)))
+      .rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    await expect(unpinned.append(3)).resolves.toMatchObject({ replayed: false, version: 4 });
+
+    const otherSigner = await crypto.subtle.generateKey(
+      { name: "Ed25519" },
+      true,
+      ["sign", "verify"],
+    ) as CryptoKeyPair;
+    const selfSigned = await auditHarness({ signer: otherSigner });
+    for (let sequence = 0; sequence < 3; sequence += 1) {
+      await selfSigned.append(sequence);
+    }
+    const [, , selfThird] = await selfSigned.read(0, 10);
+    await expect(selfSigned.checkpoint(3, selfThird!.hash)).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+    expect((await selfSigned.status()).sequence).toBe(3);
+
+    const pinned = await auditHarness({
+      signer: otherSigner,
+      checkpointKeys: {
+        keys: [{
+          keyId: "checkpoint-v1",
+          publicKeyHex: hexBytes(
+            new Uint8Array(await crypto.subtle.exportKey("raw", otherSigner.publicKey)),
+          ),
+        }],
+      },
+    });
+    for (let sequence = 0; sequence < 3; sequence += 1) {
+      await pinned.append(sequence);
+    }
+    const [, pinnedSecond, pinnedThird] = await pinned.read(0, 10);
+    await expect(pinned.checkpoint(3, pinnedThird!.hash)).resolves.toMatchObject({
+      replayed: false,
+      sequence: 4,
+    });
+    await expect(pinned.prune(4, 2, pinnedSecond!.hash)).resolves.toMatchObject({
+      replayed: false,
+      version: 5,
+    });
+  });
+
+  it("fails every Audit request closed on a malformed checkpoint key binding", () => {
+    const route = routedCellContext(
+      new FakeTransactionalStorage(),
+      "AUDIT_CELL",
+      auditCellName("tenant-1"),
+    );
+    for (const checkpointKeys of [
+      "not json",
+      { keys: [] },
+      { keys: [{ keyId: "checkpoint-v1", publicKeyHex: "00".repeat(32) }] },
+      { keys: [{ keyId: "checkpoint-v1", publicKeyHex: `01${"00".repeat(31)}` }] },
+      { keys: [{ keyId: "checkpoint-v1", publicKeyHex: "ab" }] },
+    ]) {
+      expect(() => new AuditCell(route.state, {
+        ...route.environment,
+        CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS: checkpointKeys,
+      } as never)).toThrow(expect.objectContaining({ code: "FAILED_PRECONDITION" }));
+    }
+  });
+
   it("matches the pure Audit aggregate's retained state, entries, and size", async () => {
     const harness = await auditHarness();
     let pure = createAuditState(auditInitialization());
@@ -3218,6 +3312,7 @@ describe("named aggregate cells", () => {
     for (let sequence = 0; sequence < 4; sequence += 1) {
       commands.push(harness.appendCommand(sequence, { padding: "y".repeat(100 * sequence) }));
     }
+    const trust = auditCheckpointTrustPolicy(AUDIT_CHECKPOINT_KEYS);
     for (const command of commands) {
       await harness.execute(command);
       pure = (await applyAuditCommand(pure, command)).state;
@@ -3225,10 +3320,10 @@ describe("named aggregate cells", () => {
     const third = pure.entries[2]!;
     const checkpoint = await harness.checkpointCommand(4, 3, third.hash);
     await harness.execute(checkpoint);
-    pure = (await applyAuditCommand(pure, checkpoint)).state;
+    pure = (await applyAuditCommand(pure, checkpoint, trust)).state;
     const prune = harness.pruneCommand(5, 5, 3, third.hash);
     await harness.execute(prune);
-    pure = (await applyAuditCommand(pure, prune)).state;
+    pure = (await applyAuditCommand(pure, prune, trust)).state;
     const after = harness.appendCommand(6, { padding: "z" });
     await harness.execute(after);
     pure = (await applyAuditCommand(pure, after)).state;

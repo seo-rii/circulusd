@@ -4,6 +4,7 @@ import {
   AUDIT_GENESIS_HASH,
   applyAuditCommand,
   auditCheckpointSigningMessage,
+  auditCheckpointTrustPolicy,
   createAuditState,
   readAuditEntries,
   validateAuditState,
@@ -93,6 +94,18 @@ async function signedCheckpoint(
       await crypto.subtle.sign({ name: "Ed25519" }, checkpointKeys.privateKey, message),
     ),
   };
+}
+
+function hex(bytes: Uint8Array): string {
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+const checkpointTrust = auditCheckpointTrustPolicy({
+  keys: [{ keyId: "checkpoint-v1", publicKeyHex: hex(checkpointPublicKey) }],
+});
+
+function applyTrusted(current: AuditAggregateState, command: AuditCommand) {
+  return applyAuditCommand(current, command, checkpointTrust);
 }
 
 const retentionAuthority = authority({
@@ -391,7 +404,7 @@ describe("Audit aggregate", () => {
 
   it("prunes a checkpointed prefix, keeps appending, and verifies from the prune point", async () => {
     const appended = await appendEvents(state(), 3);
-    const checkpointed = (await applyAuditCommand(
+    const checkpointed = (await applyTrusted(
       appended,
       await checkpointCommand(appended, 3),
     )).state;
@@ -399,7 +412,7 @@ describe("Audit aggregate", () => {
       eventType: "audit.checkpoint",
       metadata: { throughSequence: 3, throughHash: hashAt(appended, 3) },
     });
-    const pruned = await applyAuditCommand(checkpointed, pruneCommand(checkpointed, 4, 3));
+    const pruned = await applyTrusted(checkpointed, pruneCommand(checkpointed, 4, 3));
     expect(pruned.outcome).toMatchObject({ kind: "audit_event_appended", sequence: 5 });
     expect(pruned.state.retention).toEqual({
       throughSequence: 3,
@@ -442,20 +455,20 @@ describe("Audit aggregate", () => {
 
   it("refuses prunes no retained checkpoint covers and unverifiable checkpoints", async () => {
     const appended = await appendEvents(state(), 3);
-    const checkpointed = (await applyAuditCommand(
+    const checkpointed = (await applyTrusted(
       appended,
       await checkpointCommand(appended, 2),
     )).state;
-    await expect(applyAuditCommand(checkpointed, pruneCommand(checkpointed, 4, 3)))
+    await expect(applyTrusted(checkpointed, pruneCommand(checkpointed, 4, 3)))
       .rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
-    await expect(applyAuditCommand(checkpointed, {
+    await expect(applyTrusted(checkpointed, {
       ...pruneCommand(checkpointed, 3, 2),
     })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
-    await expect(applyAuditCommand(checkpointed, {
+    await expect(applyTrusted(checkpointed, {
       ...pruneCommand(checkpointed, 4, 2),
       throughHash: hashAt(checkpointed, 1),
     })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
-    await expect(applyAuditCommand(checkpointed, {
+    await expect(applyTrusted(checkpointed, {
       ...pruneCommand(checkpointed, 4, 2),
       authority: authority(),
     })).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
@@ -466,16 +479,16 @@ describe("Audit aggregate", () => {
     }
     const signature = forged.checkpoint.signature.slice();
     signature[0] ^= 0xff;
-    await expect(applyAuditCommand(checkpointed, {
+    await expect(applyTrusted(checkpointed, {
       ...forged,
       checkpoint: { ...forged.checkpoint, signature },
     })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     const misplaced = await signedCheckpoint(3, hashAt(checkpointed, 2));
-    await expect(applyAuditCommand(checkpointed, {
+    await expect(applyTrusted(checkpointed, {
       ...forged,
       checkpoint: misplaced,
     })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
-    await expect(applyAuditCommand(checkpointed, {
+    await expect(applyTrusted(checkpointed, {
       kind: "append_audit_event",
       commandId: "audit-forged-checkpoint",
       expectedSequence: checkpointed.sequence,
@@ -484,12 +497,12 @@ describe("Audit aggregate", () => {
       event: event({ timestamp: 200, eventType: "audit.checkpoint" }),
     })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
 
-    const pruned = (await applyAuditCommand(
+    const pruned = (await applyTrusted(
       checkpointed,
       pruneCommand(checkpointed, 4, 2),
     )).state;
     expect(pruned.retention.throughSequence).toBe(2);
-    await expect(applyAuditCommand(pruned, {
+    await expect(applyTrusted(pruned, {
       ...pruneCommand(pruned, 4, 3),
     })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
   });
@@ -497,13 +510,13 @@ describe("Audit aggregate", () => {
   it("expires command receipts with their pruned entries", async () => {
     const appended = await appendEvents(state(), 3);
     const checkpoint = await checkpointCommand(appended, 3);
-    const checkpointed = (await applyAuditCommand(appended, checkpoint)).state;
-    const pruned = (await applyAuditCommand(
+    const checkpointed = (await applyTrusted(appended, checkpoint)).state;
+    const pruned = (await applyTrusted(
       checkpointed,
       pruneCommand(checkpointed, 4, 3),
     )).state;
 
-    await expect(applyAuditCommand(pruned, {
+    await expect(applyTrusted(pruned, {
       kind: "append_audit_event",
       commandId: "audit-1",
       expectedSequence: 0,
@@ -511,7 +524,7 @@ describe("Audit aggregate", () => {
       authority: authority(),
       event: event({ timestamp: 100 }),
     })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
-    await expect(applyAuditCommand(pruned, {
+    await expect(applyTrusted(pruned, {
       kind: "append_audit_event",
       commandId: "audit-3",
       expectedSequence: 2,
@@ -519,8 +532,122 @@ describe("Audit aggregate", () => {
       authority: authority(),
       event: event({ timestamp: 102 }),
     })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
-    const replay = await applyAuditCommand(pruned, checkpoint);
+    const replay = await applyTrusted(pruned, checkpoint);
     expect(replay).toMatchObject({ replayed: true, outcome: { sequence: 4 } });
     expect(replay.state).toBe(pruned);
+  });
+
+  it("refuses checkpoints and prunes unless a pinned key signed the checkpoint", async () => {
+    const appended = await appendEvents(state(), 3);
+    const checkpoint = await checkpointCommand(appended, 3);
+    await expect(applyAuditCommand(appended, checkpoint)).rejects.toMatchObject({
+      code: "FAILED_PRECONDITION",
+    });
+    const checkpointed = (await applyTrusted(appended, checkpoint)).state;
+    const prune = pruneCommand(checkpointed, 4, 3);
+    await expect(applyAuditCommand(checkpointed, prune)).rejects.toMatchObject({
+      code: "FAILED_PRECONDITION",
+    });
+    await expect(appendEvents(checkpointed, 1)).resolves.toMatchObject({ sequence: 5 });
+
+    const otherKeys = await crypto.subtle.generateKey(
+      { name: "Ed25519" },
+      true,
+      ["sign", "verify"],
+    ) as CryptoKeyPair;
+    const otherPublicKey = new Uint8Array(
+      await crypto.subtle.exportKey("raw", otherKeys.publicKey),
+    );
+    const message = await auditCheckpointSigningMessage(
+      "tenant-1",
+      3,
+      hashAt(appended, 3),
+      "checkpoint-v1",
+    );
+    const selfSigned = {
+      ...checkpoint,
+      checkpoint: {
+        throughSequence: 3,
+        throughHash: hashAt(appended, 3),
+        keyId: "checkpoint-v1",
+        publicKey: otherPublicKey,
+        signature: new Uint8Array(
+          await crypto.subtle.sign({ name: "Ed25519" }, otherKeys.privateKey, message),
+        ),
+      },
+    } as AuditCommand;
+    await expect(applyTrusted(appended, selfSigned)).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+    const otherTrust = auditCheckpointTrustPolicy({
+      keys: [{ keyId: "checkpoint-v2", publicKeyHex: hex(otherPublicKey) }],
+    });
+    await expect(applyAuditCommand(appended, checkpoint, otherTrust)).rejects.toMatchObject({
+      code: "PERMISSION_DENIED",
+    });
+    // A checkpoint authorizes a prune only while its signer is still pinned.
+    await expect(applyAuditCommand(checkpointed, prune, otherTrust)).rejects.toMatchObject({
+      code: "FAILED_PRECONDITION",
+    });
+    const rotated = auditCheckpointTrustPolicy({
+      keys: [
+        { keyId: "checkpoint-v1", publicKeyHex: hex(checkpointPublicKey) },
+        { keyId: "checkpoint-v2", publicKeyHex: hex(otherPublicKey) },
+      ],
+    });
+    await expect(applyAuditCommand(checkpointed, prune, rotated)).resolves.toMatchObject({
+      replayed: false,
+      outcome: { sequence: 5 },
+    });
+  });
+
+  it("loads only canonical prime-order checkpoint keys with unique IDs", () => {
+    const valid = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+    const policy = (keys: unknown) => auditCheckpointTrustPolicy({ keys });
+    expect(auditCheckpointTrustPolicy(undefined)).toEqual([]);
+    expect(policy([{ keyId: "checkpoint-v1", publicKeyHex: valid }])).toHaveLength(1);
+    expect(auditCheckpointTrustPolicy(
+      JSON.stringify({ keys: [{ keyId: "checkpoint-v1", publicKeyHex: valid }] }),
+    )).toHaveLength(1);
+    const orderTwo = `ec${"ff".repeat(30)}7f`;
+    const invalidKeys = {
+      identity: `01${"00".repeat(31)}`,
+      "non-canonical identity": `01${"00".repeat(30)}80`,
+      "order two": orderTwo,
+      "order four": "00".repeat(32),
+      "mixed order": "03b5939c1d63adf5410aaf84ecd13a066ab889514141846dbde11596ebb92dd3",
+      "off curve": `02${"00".repeat(31)}`,
+      "non-canonical y": `ee${"ff".repeat(30)}7f`,
+      short: valid.slice(0, 62),
+      uppercase: valid.toUpperCase(),
+      "not hex": `zz${valid.slice(2)}`,
+    };
+    for (const [name, publicKeyHex] of Object.entries(invalidKeys)) {
+      expect(() => policy([{ keyId: "checkpoint-v1", publicKeyHex }]), name).toThrow(
+        expect.objectContaining({ code: "FAILED_PRECONDITION" }),
+      );
+    }
+    for (const malformed of [
+      { keys: [] },
+      { keys: Array.from({ length: 9 }, (_, index) => ({
+        keyId: `checkpoint-${index}`,
+        publicKeyHex: valid,
+      })) },
+      { keys: [{ keyId: "checkpoint-v1", publicKeyHex: valid }], extra: true },
+      { keys: [{ keyId: "Checkpoint", publicKeyHex: valid }] },
+      { keys: [{ keyId: "checkpoint-v1", publicKeyHex: valid, extra: 1 }] },
+      {
+        keys: [
+          { keyId: "checkpoint-v1", publicKeyHex: valid },
+          { keyId: "checkpoint-v1", publicKeyHex: valid },
+        ],
+      },
+      "not json",
+      null,
+    ]) {
+      expect(() => auditCheckpointTrustPolicy(malformed)).toThrow(
+        expect.objectContaining({ code: "FAILED_PRECONDITION" }),
+      );
+    }
   });
 });
