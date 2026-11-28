@@ -4563,9 +4563,15 @@ platformctl ↔ daemons
 - deadline/cancellation
 
 현재 Linux `controlrpc`는 socket path를 canonical absolute Linux UDS path로 제한하고,
-symlink parent와 group/other-writable parent를 거부하며 socket mode를 정확히 `0600`으로
-고정한다. client는 path의 device/inode/owner를 dial 전후에 다시 확인하고 kernel
-`SO_PEERCRED` UID가 socket owner와 같은지 검증한다. agentd/executord shell의 server
+symlink parent와 group/other-writable parent를 거부한다. socket parent는 server UID 소유여야
+한다. 기본 socket mode는 정확히 `0600`이다. daemon에 control group GID(`--socket-group`)를
+지정하면 server는 owner-only 상태에서 그 group으로 바꾼 뒤 그 group에만 `0660`으로 열며,
+other 접근은 어떤 경우에도 허용하지 않는다. 파일 권한은 socket에 도달할 수 있는 주체만
+정하고, admission은 `SO_PEERCRED` UID-role authority가 결정하므로 allowlist에 없는 group
+member는 거부된다. client는 path의 device/inode/owner/group/mode를 dial 전후에 다시 확인하고,
+예상한 group이 설정된 경우에만 `0660`을 받으며, 설정 시 socket owner를 예상 server UID로
+고정한다. kernel `SO_PEERCRED` UID가 socket owner와 같은지도 검증한다. daemon별 UID를 쓰려면
+socket parent를 daemon별 디렉터리(각 daemon 소유, group/other 쓰기 금지)로 둔다. agentd/executord shell의 server
 authority는 `(UID, ProtocolPeer)` pair로 표현한다. 기존 independent allowlist compatibility
 경로도 남아 있지만 multi-UID/multi-role Cartesian product가 생기는 구성은 거부한다. 두
 shell은 `PLATFORMD`와 `PLATFORMCTL` 권한을 각각 명시적으로 설정하고, 한 UID에 두 role을
