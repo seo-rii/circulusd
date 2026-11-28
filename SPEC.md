@@ -3872,7 +3872,7 @@ Reference state app의 abort 진입점은 broker 연산이다. 세 turn 제어 �
 
 - `request-abort`는 active turn이면 abort 요청(1단계)을 기록하고, queued turn이면 `cancel_queued_turn`으로 취소를 기록한다. 취소된 queued turn은 FIFO 위치를 유지하다가 head가 될 때 `aborted`로 건너뛴다. 처음 요청한 reason만 남고, 다른 operation key의 두 번째 요청은 거부한다. 그 Session의 broker authority를 가진 caller는 누구나 abort를 요청할 수 있다.
 - `finalize-abort`는 abort가 요청된 active turn을 active effect가 없거나 안전하게 settle된 뒤 `aborted`로 종결한다(5단계).
-- 현재 구현 상태: Go `stateappbroker.Store`는 세 연산(`RenewTurnLease`, `RequestTurnAbort`, `FinalizeTurnAbort`)을 제공하지만, coordinator는 아직 lease를 자동 갱신하거나 abort를 중계하지 않는다.
+- 현재 구현 상태: Go `stateappbroker.Store`는 세 연산(`RenewTurnLease`, `RequestTurnAbort`, `FinalizeTurnAbort`)을 제공한다. `internal/turncontrol.Runner`는 turn 실행 동안 남은 lease 시간의 약 1/3 시점에 lease를 갱신하고, 갱신이 거부되거나 lease가 만료되거나 wall-clock deadline에 도달하면 turn을 즉시 취소한다(fail closed). `turncontrol.Abort`는 request → 로컬 실행 정지 → finalize 순서로 abort를 중계한다. 다만 production Go turn runner와 public abort route(§36.7)가 아직 없어 두 진입점의 실제 호출처는 없다.
 
 ## 35. Tool Invocation 보장
 
