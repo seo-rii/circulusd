@@ -101,11 +101,7 @@ func (client *Client) GetCapabilities(ctx context.Context) (*v1.GetCapabilitiesR
 	if client.closed.Load() {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("control RPC client is closed"))
 	}
-	requestContext := ctx
-	cancel := func() {}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		requestContext, cancel = context.WithTimeout(ctx, defaultRequestTimeout)
-	}
+	requestContext, cancel := boundedRequestContext(ctx)
 	defer cancel()
 
 	session, err := client.ensureHandshake(requestContext)
@@ -325,4 +321,20 @@ func contextConnectError(err error) error {
 		return connect.NewError(connect.CodeCanceled, context.Canceled)
 	}
 	return err
+}
+
+// boundedRequestContext gives a request the default deadline when the caller
+// set none and clamps a longer caller deadline to the protocol bound, so the
+// metadata deadline derived from it is never rejected by the server, which
+// refuses only deadlines strictly beyond maximumRequestDeadline.
+func boundedRequestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	now := time.Now()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithDeadline(ctx, now.Add(defaultRequestTimeout))
+	}
+	if maximum := now.Add(maximumRequestDeadline); deadline.After(maximum) {
+		return context.WithDeadline(ctx, maximum)
+	}
+	return ctx, func() {}
 }

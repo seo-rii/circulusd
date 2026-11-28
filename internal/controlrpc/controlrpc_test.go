@@ -392,6 +392,39 @@ func TestClientPerformsHandshakeBeforeCapabilitiesAndChecksRequestDigest(t *test
 	}
 }
 
+func TestClientClampsCallerDeadlineToProtocolBound(t *testing.T) {
+	var providerDeadline atomic.Int64
+	server := startTestServer(t, ServerConfig{
+		SocketPath:  testSocketPath(t),
+		AllowedUIDs: []uint32{uint32(os.Getuid())},
+		CapabilityProvider: func(ctx context.Context) ([]*v1.CapabilityStatus, error) {
+			if deadline, ok := ctx.Deadline(); ok {
+				providerDeadline.Store(deadline.UnixMilli())
+			}
+			return nil, nil
+		},
+	})
+	client, err := NewClient(ClientConfig{SocketPath: server.SocketPath()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+	before := time.Now()
+	if _, err := client.GetCapabilities(ctx); err != nil {
+		t.Fatalf("GetCapabilities() with a caller deadline beyond the protocol bound error = %v", err)
+	}
+	after := time.Now()
+	deadline := time.UnixMilli(providerDeadline.Load())
+	if deadline.After(after.Add(maximumRequestDeadline)) {
+		t.Fatalf("wire deadline = %v from call start, want at most %v", deadline.Sub(before), maximumRequestDeadline)
+	}
+	if deadline.Before(before.Add(maximumRequestDeadline - time.Second)) {
+		t.Fatalf("wire deadline = %v from call start, want the protocol bound %v", deadline.Sub(before), maximumRequestDeadline)
+	}
+}
+
 func TestClientRejectsUnnegotiatedHandshakeFeatures(t *testing.T) {
 	path := startScriptedServer(t, &scriptedControlService{mutateHandshake: func(response *v1.HandshakeResponse) {
 		response.FeatureBitmap = 1 << uint64(v1.ProtocolFeature_PROTOCOL_FEATURE_PROCESS_STREAMING)

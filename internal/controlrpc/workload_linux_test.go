@@ -24,15 +24,19 @@ type referenceTransportFixture struct {
 	calls      atomic.Int64
 	handshakes atomic.Int64
 	requests   atomic.Int64
+	// receiverDeadline is the last receiver deadline in Unix milliseconds.
+	receiverDeadline atomic.Int64
 }
 
 func newReferenceTransportFixture(t *testing.T) *referenceTransportFixture {
 	t.Helper()
 	fixture := &referenceTransportFixture{}
 	service, err := NewReferenceWorkloadService(func(ctx context.Context, claim *v1.ReferenceWorkloadClaim, command []byte) (*v1.ReferenceWorkloadResult, error) {
-		if _, ok := ctx.Deadline(); !ok {
+		deadline, ok := ctx.Deadline()
+		if !ok {
 			return nil, errors.New("receiver lacks bounded deadline")
 		}
+		fixture.receiverDeadline.Store(deadline.UnixMilli())
 		fixture.calls.Add(1)
 		return &v1.ReferenceWorkloadResult{Result: bytes.Clone(command), ResultDigest: sha256Digest(command)}, nil
 	})
@@ -217,5 +221,23 @@ func TestReferenceWorkloadTransportRejectsUnqualifiedConstruction(t *testing.T) 
 	}
 	if _, err := fixture.rpc.Start(context.Background(), &v1.ReferenceWorkloadClaim{}, []byte("command")); err == nil {
 		t.Fatal("closed transport sent")
+	}
+}
+
+func TestReferenceWorkloadClampsCallerDeadlineToProtocolBound(t *testing.T) {
+	fixture := newReferenceTransportFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+	before := time.Now()
+	if _, err := fixture.rpc.Start(ctx, &v1.ReferenceWorkloadClaim{}, []byte("opaque reference payload")); err != nil {
+		t.Fatalf("Start() with a caller deadline beyond the protocol bound error = %v", err)
+	}
+	after := time.Now()
+	deadline := time.UnixMilli(fixture.receiverDeadline.Load())
+	if deadline.After(after.Add(maximumRequestDeadline)) {
+		t.Fatalf("wire deadline = %v from call start, want at most %v", deadline.Sub(before), maximumRequestDeadline)
+	}
+	if deadline.Before(before.Add(maximumRequestDeadline - time.Second)) {
+		t.Fatalf("wire deadline = %v from call start, want the protocol bound %v", deadline.Sub(before), maximumRequestDeadline)
 	}
 }
