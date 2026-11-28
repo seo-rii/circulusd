@@ -14,7 +14,9 @@ import (
 
 // NativeAuthorityGrant retains a hash of an operator-provisioned bearer, never
 // its bytes. TTL gates admission; cleanup follows the current persisted fence
-// and exact admitted reservation instead of the admission deadline.
+// and exact admitted reservation instead of the admission deadline. Grants of
+// an invocation whose reservation was released or consumed are pruned with it
+// once the settled retention has passed after the latest of them expired.
 type NativeAuthorityGrant struct {
 	BearerDigest      Digest
 	Scope             ValidatedAuthority
@@ -83,10 +85,20 @@ func (factory *NativeFactory) SetCurrentAuthority(ctx context.Context, scope Val
 				return struct{}{}, ErrStaleAuthority
 			}
 		}
-		state.Fences[key] = scope
+		factory.writeFence(state, scope)
 		return struct{}{}, nil
 	})
 	return err
+}
+
+// writeFence records the fence and the native time of its latest change.
+// Pruning a fence relies on that time to outlast every earlier grant.
+func (factory *NativeFactory) writeFence(state *nativeModelState, scope ValidatedAuthority) {
+	key := nativeFenceKey(scope)
+	if previous, found := state.Fences[key]; !found || !sameNativeFence(previous, scope) {
+		state.FenceWrittenAt[key] = factory.now().UnixNano()
+	}
+	state.Fences[key] = scope
 }
 
 func (factory *NativeFactory) ProvisionGrant(ctx context.Context, grant NativeAuthorityGrant) error {
@@ -105,14 +117,14 @@ func (factory *NativeFactory) ProvisionGrant(ctx context.Context, grant NativeAu
 		}
 		now := factory.now()
 		expires := time.Unix(0, grant.ExpiresAtUnixNano)
-		if !expires.After(now) || expires.After(now.Add(24*time.Hour)) {
+		if !expires.After(now) || expires.After(now.Add(nativeMaximumGrantLifetime)) {
 			return struct{}{}, ErrStaleAuthority
 		}
 		fence, found := state.Fences[nativeFenceKey(grant.Scope)]
 		if found && !sameNativeFence(fence, grant.Scope) {
 			return struct{}{}, ErrStaleAuthority
 		}
-		state.Fences[nativeFenceKey(grant.Scope)] = grant.Scope
+		factory.writeFence(state, grant.Scope)
 		state.Grants[key] = grant
 		return struct{}{}, nil
 	})

@@ -196,6 +196,8 @@ func TestNativeModelRequiresConcreteQualifiedStorageAndImmutableUnavailablePolic
 		func(c *NativeFactoryConfig) { c.MaximumStateBytes = celldbridge.MaximumStateBytes + 1 },
 		func(c *NativeFactoryConfig) { c.QuotaLimits = []NativeQuotaLimit{c.QuotaLimits[0], c.QuotaLimits[0]} },
 		func(c *NativeFactoryConfig) { c.QuotaLimits = []NativeQuotaLimit{{MaximumTokens: 100}} },
+		func(c *NativeFactoryConfig) { c.SettledRetention = -time.Second },
+		func(c *NativeFactoryConfig) { c.SettledRetention = maximumNativeSettledRetention + time.Second },
 	} {
 		candidate := config
 		mutate(&candidate)
