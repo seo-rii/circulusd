@@ -64,6 +64,36 @@ describe("canonical text pinned to Unicode 15.0.0 NFC", () => {
     expect(normalizeStringSet(["\u{105D2}\u0307", "\u{105C9}"])).toHaveLength(2);
   });
 
+  it("rejects runs of more than 30 non-starters exactly as Go does", () => {
+    expect(fixture.nonStarterLimit.length).toBeGreaterThan(0);
+    for (const vector of fixture.nonStarterLimit) {
+      const input = text(vector.inputHex);
+      const encodedInput = decodeHex(
+        `${textHead(decodeHex(vector.inputHex).byteLength)}${vector.inputHex}`,
+      );
+      if (vector.canonicalHex === null) {
+        expect(() => normalizeCanonicalText(input), vector.name).toThrow(ProtocolValidationError);
+        expect(() => encodeCanonicalCbor(input), vector.name)
+          .toThrow(/more than 30 consecutive non-starters/);
+        expect(() => encodeCanonicalCbor({ [input]: 1 }), vector.name)
+          .toThrow(/more than 30 consecutive non-starters/);
+        expect(() => normalizeStringSet([input]), vector.name).toThrow(ProtocolValidationError);
+        expect(() => decodeCanonicalCbor(encodedInput), vector.name).toThrow(/NFC/);
+        expect(isCanonicalText(input), vector.name).toBe(false);
+        continue;
+      }
+      const expected = `${textHead(decodeHex(vector.canonicalHex).byteLength)}${vector.canonicalHex}`;
+      expect(encodeHex(encodeCanonicalCbor(input)), vector.name).toBe(expected);
+      const unchanged = vector.canonicalHex === vector.inputHex;
+      expect(isCanonicalText(input), vector.name).toBe(unchanged);
+      if (unchanged) {
+        expect(decodeCanonicalCbor(encodedInput), vector.name).toBe(input);
+      } else {
+        expect(() => decodeCanonicalCbor(encodedInput), vector.name).toThrow(ProtocolValidationError);
+      }
+    }
+  });
+
   it("exports the pinned normalizer and embeds the shared range table", () => {
     for (const vector of fixture.text) {
       const input = text(vector.inputHex);

@@ -1,6 +1,6 @@
 import {
   assertUnicodeScalarString, decodeCanonicalCbor, digestBytes,
-  encodeCanonicalCbor, isDigest, type Digest,
+  encodeCanonicalCbor, isCanonicalText, isDigest, type Digest,
 } from "@circulusd/protocol-types";
 import {
   MAXIMUM_BOUNDS, MAXIMUM_REVISION, NativeStorageError, resolveNativeStorageBounds,
@@ -46,7 +46,7 @@ export function record(value: unknown, fields: readonly string[]): Record<string
   return value as Record<string, unknown>;
 }
 export function identifier(value: unknown): string {
-  if (typeof value !== "string" || value.length === 0 || value.normalize("NFC") !== value || /\p{Cc}/u.test(value)) invalid();
+  if (typeof value !== "string" || value.length === 0 || !isCanonicalText(value) || /\p{Cc}/u.test(value)) invalid();
   try { assertUnicodeScalarString(value, "$identifier"); } catch { invalid(); }
   if (encoder.encode(value).byteLength > 256) invalid();
   return value;

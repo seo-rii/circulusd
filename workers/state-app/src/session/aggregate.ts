@@ -3,6 +3,7 @@ import {
   digestStructuredValue,
   encodeCanonicalCbor,
   externalizeAgentCheckpoint,
+  isCanonicalText,
   normalizeProtocolValue,
   parseAgentCheckpoint,
   parseAgentError,
@@ -168,7 +169,7 @@ function validatedNormalizedValue(
       while (pending.length > 0) {
         const current = pending.pop();
         if (typeof current === "string") {
-          if (current !== current.normalize("NFC")) {
+          if (!isCanonicalText(current)) {
             sessionError(errorCode, `${field} must contain only NFC-normalized strings`);
           }
           continue;
@@ -185,7 +186,7 @@ function validatedNormalizedValue(
           continue;
         }
         for (const key of Object.keys(current)) {
-          if (key !== key.normalize("NFC")) {
+          if (!isCanonicalText(key)) {
             sessionError(errorCode, `${field} must contain only NFC-normalized field names`);
           }
           pending.push((current as Record<string, unknown>)[key]);
