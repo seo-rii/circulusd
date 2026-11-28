@@ -7,13 +7,11 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/broker"
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/celld"
 	"github.com/hancomac/circulusd/internal/identity"
-	"golang.org/x/text/unicode/norm"
 )
 
 const nativeLedgerProtocol = "circulusd.provider-observation-ledger.v1"
@@ -97,7 +95,7 @@ func nativeText(value string, maximum int, optional bool) bool {
 	if value == "" {
 		return optional
 	}
-	return len(value) <= maximum && utf8.ValidString(value) && norm.NFC.IsNormalString(value) && strings.TrimSpace(value) == value &&
+	return len(value) <= maximum && canonical.IsCanonicalText(value) && strings.TrimSpace(value) == value &&
 		strings.IndexFunc(value, func(r rune) bool { return unicode.IsControl(r) || unicode.In(r, unicode.Cf) }) < 0
 }
 

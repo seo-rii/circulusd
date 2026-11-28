@@ -6,9 +6,8 @@ import (
 	"math"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
-	"golang.org/x/text/unicode/norm"
+	"github.com/hancomac/circulusd/internal/canonical"
 )
 
 const maximumIdentityBytes = 256
@@ -110,7 +109,7 @@ func validateAccount(account Account) error {
 }
 
 func validateBoundedText(value string) error {
-	if value == "" || len(value) > maximumIdentityBytes || !utf8.ValidString(value) || !norm.NFC.IsNormalString(value) {
+	if value == "" || len(value) > maximumIdentityBytes || !canonical.IsCanonicalText(value) {
 		return errors.New("must be non-empty bounded NFC text")
 	}
 	for _, character := range value {

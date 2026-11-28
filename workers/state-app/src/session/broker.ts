@@ -4,7 +4,7 @@ import {
   parseDigest, parseDispatchPermitClaims, type Digest, type NormalizedValue,
 } from "@circulusd/protocol-types";
 import {
-  assertSessionCapacity, checkpointDigest, sessionReferencedBlobDigests, validateSessionState,
+  assertSessionCapacity, checkpointDigest, dispatchStartGraceElapsed, sessionReferencedBlobDigests, validateSessionState,
 } from "./aggregate.ts";
 import { compactSessionHistory } from "./history.ts";
 import { readSessionPayload, storeSessionPayload, validateSessionPayloadRef } from "./payload.ts";
@@ -92,9 +92,15 @@ function assertLive(state: SessionAggregateState, now: number, allowAbort = fals
   if (now >= state.activeTurn.leaseExpiresAt) sessionError("FAILED_PRECONDITION", "turn lease has expired");
   if (!allowAbort && state.activeTurn.abortRequested) sessionError("FAILED_PRECONDITION", "turn abort blocks new work");
 }
-function assertNoStart(effect: SessionEffect): void {
-  if (effect.lastDispatch?.start !== null && effect.lastDispatch?.start !== undefined) {
-    sessionError("DISPATCH_ALREADY_STARTED", "dispatch attempt already has a durable start claim");
+// A durable start claim is never reopened. Until trusted time passes the
+// attempt's permit deadline plus the start grace, its provider may still be
+// called, so no transition may close or replace the attempt. Afterwards the
+// attempt may be closed as unknown (interrupted, blocked, or replaced by
+// attempt+1); the caller's subordinate-ledger reading cannot override this.
+function assertStartClosable(effect: SessionEffect, now: number): void {
+  if (effect.lastDispatch?.start !== null && effect.lastDispatch?.start !== undefined &&
+    !dispatchStartGraceElapsed(effect, now)) {
+    sessionError("DISPATCH_ALREADY_STARTED", "dispatch attempt has a durable start claim within its start grace");
   }
 }
 
@@ -470,7 +476,7 @@ export async function applySessionBrokerCommand(state: SessionAggregateState, co
         preparation.permit.deadline !== request.body.deadlineUnixMs || preparation.permit.deadline <= now ||
         request.body.nowUnixMs > now || !same(preparation.permit.fence, fence(state))) sessionError("FAILED_PRECONDITION", "dispatch lacks its exact live preparation");
       if (preparation.retry) {
-        assertNoStart(effect);
+        assertStartClosable(effect, now);
         core = effect.phase === "blocked" ? { ...common, ...coreTime, ...request.body.key, kind: "resolve_confirmation", decision: "retry",
           deadline: request.body.deadlineUnixMs, providerRequestId: request.body.providerRequestId, providerRouteDigest: request.body.providerRouteDigest } :
           { ...common, ...coreTime, ...request.body.key, kind: "recover_effect", deadline: request.body.deadlineUnixMs,
@@ -546,7 +552,7 @@ export async function applySessionBrokerCommand(state: SessionAggregateState, co
     case "prepare-retry": {
       assertLive(state, now);
       const effect = assertKey(next, request.body.key);
-      assertNoStart(effect);
+      assertStartClosable(effect, now);
       if (request.body.nowUnixMs > now || request.body.deadlineUnixMs <= now || request.body.deadlineUnixMs > next.activeTurn!.leaseExpiresAt) sessionError("FAILED_PRECONDITION", "effect preparation deadline is invalid");
       const initial = effect.phase === "prepared";
       if (initial) {
@@ -567,7 +573,7 @@ export async function applySessionBrokerCommand(state: SessionAggregateState, co
     }
     case "block": {
       const effect = assertKey(next, request.body.key);
-      assertNoStart(effect);
+      assertStartClosable(effect, now);
       if (effect.phase !== "dispatched" || effect.replayPolicy !== "confirm") sessionError("FAILED_PRECONDITION", "only an uncertain confirm effect can block");
       effect.phase = "blocked"; next.activeTurn!.status = "needs_confirmation"; broker.preparation = null;
       appendBrokerPublicEvent(next, effect, "turn.needs_confirmation");
@@ -584,7 +590,7 @@ export async function applySessionBrokerCommand(state: SessionAggregateState, co
         // attempt even after its start claim. No external retry is authorized.
         if (effect.phase === "blocked") sessionError("FAILED_PRECONDITION", "blocked recovery requires cancellation or confirmation");
       } else {
-        assertNoStart(effect);
+        assertStartClosable(effect, now);
         if (effect.phase !== "dispatched" && !next.activeTurn!.abortRequested) sessionError("FAILED_PRECONDITION", "prepared or blocked interruption requires a turn abort");
       }
       if (effect.phase === "blocked") {

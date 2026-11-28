@@ -11,6 +11,30 @@ import (
 
 const maximumDispatchStartTimeout = 5 * time.Minute
 
+// dispatchStartFactAllowance covers the bounded subordinate-ledger fact writes
+// a starter performs after its provider call ends (the model gateway allows
+// 5s per write) plus modest clock skew between the coordinator's request time
+// and the Session store's trusted transaction time.
+const dispatchStartFactAllowance = time.Minute
+
+// DispatchStartGrace is how long after a dispatch permit deadline a claimed
+// attempt may still reach its provider or record ledger facts. A fresh start
+// claim requires now < permit deadline, and StartExactAttempt then runs the
+// starter on a detached timeout of at most maximumDispatchStartTimeout, so a
+// claim made just before the deadline may call its provider shortly after it.
+// Once deadline+grace has passed, an absent or unknown ledger record can no
+// longer turn into a provider start, and recovery may close that attempt as
+// unknown without ever starting the same attempt again. The Session store
+// enforces the same bound with its own clock; workers/state-app
+// SESSION_DISPATCH_START_GRACE_MS must stay equal to this value.
+const DispatchStartGrace = maximumDispatchStartTimeout + dispatchStartFactAllowance
+
+// dispatchStartGraceElapsed reports whether a claimed attempt is past its
+// start grace at now. It is false for an unclaimed attempt.
+func dispatchStartGraceElapsed(dispatch *DispatchMetadata, now time.Time) bool {
+	return dispatch != nil && dispatch.Start != nil && !now.Before(dispatch.Deadline.Add(DispatchStartGrace))
+}
+
 // DispatchConsumer owns the complete durable-claim-to-provider-start boundary.
 // Its registry is immutable after construction and every starter must honor
 // the finite context supplied to Start.
