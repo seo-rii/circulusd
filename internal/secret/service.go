@@ -995,7 +995,7 @@ func validateBinding(exposure ExposureClass, injectionName string, endpoint stri
 }
 
 func validateEndpoint(value string) error {
-	if validateBoundedText(value, false) != nil || len(value) > maximumEndpointBytes {
+	if validateTextWithin(value, false, maximumEndpointBytes) != nil {
 		return ErrInvalidRequest
 	}
 	parsed, err := url.Parse(value)
@@ -1007,7 +1007,11 @@ func validateEndpoint(value string) error {
 }
 
 func validateBoundedText(value string, allowEmpty bool) error {
-	if (!allowEmpty && value == "") || len(value) > maximumTextBytes || !utf8.ValidString(value) ||
+	return validateTextWithin(value, allowEmpty, maximumTextBytes)
+}
+
+func validateTextWithin(value string, allowEmpty bool, maximumBytes int) error {
+	if (!allowEmpty && value == "") || len(value) > maximumBytes || !utf8.ValidString(value) ||
 		!norm.NFC.IsNormalString(value) {
 		return ErrInvalidRequest
 	}
