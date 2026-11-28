@@ -98,3 +98,20 @@ func TestExtensionJSONRejectsTextThatXTextNormalizesIncorrectly(t *testing.T) {
 		}
 	}
 }
+
+func TestExtensionJSONDigestDomainUsesPinnedNFC(t *testing.T) {
+	t.Parallel()
+	for name, domain := range map[string]string{
+		"decomposed":                    "é",
+		"decomposed 31 combining marks": "a" + strings.Repeat("́", 31),
+		// NFC, but x/text NFC inserts U+034F and canonical encoding rejects it.
+		"NFC 31 combining marks": "á" + strings.Repeat("́", 30),
+	} {
+		if digest, err := extensionJSONDigest(domain, canonical.Map{}, false); err == nil {
+			t.Errorf("extensionJSONDigest(%s) = %q, want an error", name, digest)
+		}
+	}
+	if _, err := extensionJSONDigest("café"+strings.Repeat("́", 29), canonical.Map{}, false); err != nil {
+		t.Errorf("extensionJSONDigest(NFC domain) error = %v", err)
+	}
+}

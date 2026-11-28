@@ -6,9 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"unicode"
-	"unicode/utf8"
 
-	"golang.org/x/text/unicode/norm"
+	"github.com/hancomac/circulusd/internal/canonical"
 )
 
 const (
@@ -258,7 +257,7 @@ func (host *Host) Execute(ctx context.Context, request Request) (Result, error) 
 }
 
 func validProtocolIdentifier(value string) bool {
-	if value == "" || !utf8.ValidString(value) || norm.NFC.String(value) != value || len(value) > maxProtocolIdentifierBytes {
+	if value == "" || !canonical.IsCanonicalText(value) || len(value) > maxProtocolIdentifierBytes {
 		return false
 	}
 	for _, character := range value {

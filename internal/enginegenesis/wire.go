@@ -17,7 +17,6 @@ import (
 	"github.com/hancomac/circulusd/internal/identity"
 	"github.com/hancomac/circulusd/internal/stateappadmission"
 	"github.com/hancomac/circulusd/internal/stateappcodec"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -106,7 +105,7 @@ func snapshotRequest(request stateappadmission.GenesisRequest) (stateappadmissio
 			return request, nil, ErrInvalidRequest
 		}
 		content, ok := message["content"].(string)
-		if !ok || content == "" || !norm.NFC.IsNormalString(content) {
+		if !ok || content == "" || !canonical.IsCanonicalText(content) {
 			return request, nil, ErrInvalidRequest
 		}
 	}

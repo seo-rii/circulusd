@@ -10,7 +10,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/canonical"
-	"golang.org/x/text/unicode/norm"
 )
 
 // Extension JSON is a separate, versioned representation. It never relaxes the
@@ -166,7 +165,7 @@ func extensionJSONTagged(value canonical.Value) canonical.Value {
 
 func extensionJSONDigest(domain string, normalized canonical.Value, version2 bool) (string, error) {
 	if !version2 {
-		if domain == "" || !utf8.ValidString(domain) || norm.NFC.String(domain) != domain {
+		if domain == "" || !canonical.IsCanonicalText(domain) {
 			return "", fmt.Errorf("JSON digest domain must be non-empty NFC UTF-8")
 		}
 		// This is the unchanged v1 hash envelope, with the same 72-level
