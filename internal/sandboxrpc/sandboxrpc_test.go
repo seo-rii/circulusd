@@ -1506,6 +1506,11 @@ func startTestTransport(t *testing.T) (*Server, *Client, *sandboxd.FakeRunner) {
 
 func startTestTransportWithRunner(t *testing.T, runner sandboxd.Runner, configure ...func(*Server)) (*Server, *Client) {
 	t.Helper()
+	return startTestTransportWithSupervisor(t, runner, nil, configure...)
+}
+
+func startTestTransportWithSupervisor(t *testing.T, runner sandboxd.Runner, configureSupervisor func(*sandboxd.Config), configure ...func(*Server)) (*Server, *Client) {
+	t.Helper()
 	root, err := os.MkdirTemp("", "circulusd-srpc-")
 	if err != nil {
 		t.Fatalf("MkdirTemp() error = %v", err)
@@ -1522,7 +1527,7 @@ func startTestTransportWithRunner(t *testing.T, runner sandboxd.Runner, configur
 	if err := os.Mkdir(workspace, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	supervisor, err := sandboxd.NewSupervisor(sandboxd.Config{
+	supervisorConfig := sandboxd.Config{
 		Authority:         sandboxd.LaunchAuthority{SandboxID: "sandbox-alpha", Generation: 7},
 		WorkspaceRoot:     workspace,
 		Commands:          map[string]string{"echo": "/bin/echo"},
@@ -1531,7 +1536,11 @@ func startTestTransportWithRunner(t *testing.T, runner sandboxd.Runner, configur
 		ReplayLimitEvents: 128,
 		SubscriberBuffer:  16,
 		ReadChunkBytes:    4096,
-	})
+	}
+	if configureSupervisor != nil {
+		configureSupervisor(&supervisorConfig)
+	}
+	supervisor, err := sandboxd.NewSupervisor(supervisorConfig)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -80,9 +80,16 @@ type rpcHandler struct {
 	processKey [sha256.Size]byte
 	sequence   atomic.Uint64
 
+	// now is the supervisor's clock. It times receipt retention and the
+	// Spawn permit checks, so a Spawn receipt provably outlives its permits.
+	now func() time.Time
+	// keyLimit is maximumIdempotencyKeys; tests lower it before serving.
+	keyLimit int
+
 	mu         sync.Mutex
 	processes  map[string]*processBinding
 	operations map[string]*operationCall
+	nextSweep  time.Time
 }
 
 type processBinding struct {
@@ -109,7 +116,31 @@ type operationCall struct {
 	// abandoned marks a call that its own caller's deadline or cancellation
 	// ended. It leaves no receipt, so joined callers start over.
 	abandoned bool
+	// expiresAt is set, under rpcHandler.mu, when the completed call is kept
+	// as a receipt. It is zero while the call is in flight.
+	expiresAt time.Time
 }
+
+// receiptRule says which outcomes of a keyed operation runOnce keeps as an
+// idempotency receipt after the call completes. Kept receipts live for
+// idempotencyReceiptRetention, and at least until until.
+type receiptRule struct {
+	keepSuccess bool
+	keepFailure bool
+	until       time.Time
+}
+
+var (
+	// keepReceipt is for operations whose repetition is not harmless.
+	keepReceipt = receiptRule{keepSuccess: true, keepFailure: true}
+	// keepFailureReceipt is for WriteStdin: the binding's accepted chunk
+	// sequence and digest answer a repeated successful chunk, while a failed
+	// write may have delivered a prefix and closed stdin.
+	keepFailureReceipt = receiptRule{keepFailure: true}
+	// keepNoReceipt is for Wait, which only reads an immutable terminal
+	// result. Concurrent duplicates still share one call.
+	keepNoReceipt = receiptRule{}
+)
 
 type peerCredential struct {
 	pid int32
@@ -192,6 +223,8 @@ func ListenServer(config ServerConfig) (*Server, error) {
 		generation: config.SandboxGeneration,
 		backend:    config.Backend,
 		supervisor: config.Supervisor,
+		now:        config.Supervisor.Now,
+		keyLimit:   maximumIdempotencyKeys,
 		processes:  make(map[string]*processBinding),
 		operations: make(map[string]*operationCall),
 	}
@@ -449,7 +482,7 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 	// sandboxes, backends, or generations.
 	dispatch := message.GetDispatchPermit()
 	workspace := message.GetWorkspaceProtection()
-	nowUnixMS := uint64(time.Now().UnixMilli())
+	nowUnixMS := uint64(handler.now().UnixMilli())
 	validBackend := message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_NSJAIL ||
 		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_DOCKER ||
 		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_FIRECRACKER
@@ -545,8 +578,13 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("cannot bind idempotent request"))
 	}
+	// Keep the receipt while the permits still admit this exact request; past
+	// that, a retry is refused above and can never start a second process.
+	authorityExpiry := min(dispatch.GetDeadlineUnixMs(), workspace.GetExpiresAtUnixMs())
+	spawnReceipt := keepReceipt
+	spawnReceipt.until = time.UnixMilli(int64(authorityExpiry))
 
-	stored, err := handler.runOnce(requestContext, "spawn", message.GetMeta(), logicalDigest, func() (proto.Message, error) {
+	stored, err := handler.runOnce(requestContext, "spawn", message.GetMeta(), logicalDigest, spawnReceipt, func() (proto.Message, error) {
 		processID := deriveProcessID(handler.processKey, message.GetMeta().GetIdempotencyKey(), logicalDigest)
 		result, spawnError := handler.supervisor.Spawn(requestContext, sandboxd.SpawnRequest{
 			RequestID:        base64.RawURLEncoding.EncodeToString(message.GetMeta().GetIdempotencyKey()),
@@ -569,14 +607,18 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 			Generation:   handler.generation,
 		}
 		handler.mu.Lock()
-		if existing := handler.processes[string(processID)]; existing != nil && !proto.Equal(existing.wire, wireHandle) {
-			handler.mu.Unlock()
-			return nil, connect.NewError(connect.CodeAlreadyExists, errors.New("process identity collision"))
-		}
-		handler.processes[string(processID)] = &processBinding{
-			handle:    result.Handle,
-			wire:      proto.Clone(wireHandle).(*v1.ProcessHandle),
-			stdinGate: make(chan struct{}, 1),
+		if existing := handler.processes[string(processID)]; existing != nil {
+			if !proto.Equal(existing.wire, wireHandle) || existing.handle != result.Handle {
+				handler.mu.Unlock()
+				return nil, connect.NewError(connect.CodeAlreadyExists, errors.New("process identity collision"))
+			}
+			// A reused supervisor process keeps its accepted stdin state.
+		} else {
+			handler.processes[string(processID)] = &processBinding{
+				handle:    result.Handle,
+				wire:      proto.Clone(wireHandle).(*v1.ProcessHandle),
+				stdinGate: make(chan struct{}, 1),
+			}
 		}
 		handler.mu.Unlock()
 		return &v1.SpawnProcessResponse{Process: wireHandle}, nil
@@ -682,7 +724,7 @@ func (handler *rpcHandler) WriteStdin(ctx context.Context, request *connect.Requ
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("cannot bind idempotent request"))
 	}
-	stored, err := handler.runOnce(requestContext, "write-stdin", message.GetMeta(), logicalDigest, func() (proto.Message, error) {
+	stored, err := handler.runOnce(requestContext, "write-stdin", message.GetMeta(), logicalDigest, keepFailureReceipt, func() (proto.Message, error) {
 		select {
 		case binding.stdinGate <- struct{}{}:
 			defer func() { <-binding.stdinGate }()
@@ -746,7 +788,7 @@ func (handler *rpcHandler) CloseStdin(ctx context.Context, request *connect.Requ
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("cannot bind idempotent request"))
 	}
-	stored, err := handler.runOnce(requestContext, "close-stdin", request.Msg.GetMeta(), logicalDigest, func() (proto.Message, error) {
+	stored, err := handler.runOnce(requestContext, "close-stdin", request.Msg.GetMeta(), logicalDigest, keepReceipt, func() (proto.Message, error) {
 		if err := handler.supervisor.CloseStdin(requestContext, binding.handle); err != nil {
 			return nil, redactedError(err)
 		}
@@ -791,7 +833,7 @@ func (handler *rpcHandler) Signal(ctx context.Context, request *connect.Request[
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("cannot bind idempotent request"))
 	}
-	stored, err := handler.runOnce(requestContext, "signal", request.Msg.GetMeta(), logicalDigest, func() (proto.Message, error) {
+	stored, err := handler.runOnce(requestContext, "signal", request.Msg.GetMeta(), logicalDigest, keepReceipt, func() (proto.Message, error) {
 		if err := handler.supervisor.Signal(requestContext, binding.handle, signal); err != nil {
 			return nil, redactedError(err)
 		}
@@ -828,7 +870,7 @@ func (handler *rpcHandler) Cancel(ctx context.Context, request *connect.Request[
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("cannot bind idempotent request"))
 	}
-	stored, err := handler.runOnce(requestContext, "cancel", request.Msg.GetMeta(), logicalDigest, func() (proto.Message, error) {
+	stored, err := handler.runOnce(requestContext, "cancel", request.Msg.GetMeta(), logicalDigest, keepReceipt, func() (proto.Message, error) {
 		if err := handler.supervisor.Signal(requestContext, binding.handle, sandboxd.SignalCancel); err != nil {
 			return nil, redactedError(err)
 		}
@@ -864,7 +906,7 @@ func (handler *rpcHandler) Wait(ctx context.Context, request *connect.Request[v1
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("cannot bind idempotent request"))
 	}
-	stored, err := handler.runOnce(requestContext, "wait", request.Msg.GetMeta(), logicalDigest, func() (proto.Message, error) {
+	stored, err := handler.runOnce(requestContext, "wait", request.Msg.GetMeta(), logicalDigest, keepNoReceipt, func() (proto.Message, error) {
 		result, waitError := handler.supervisor.Wait(requestContext, binding.handle)
 		if waitError != nil {
 			return nil, redactedError(waitError)
@@ -984,7 +1026,9 @@ func (handler *rpcHandler) process(handle *v1.ProcessHandle) (*processBinding, e
 	binding := handler.processes[string(handle.GetProcessId().GetValue())]
 	handler.mu.Unlock()
 	if binding == nil {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("process handle is unknown"))
+		// Bindings of evicted processes are dropped, so this also answers a
+		// handle whose finished process is no longer retained.
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("process handle is unknown or expired"))
 	}
 	if !proto.Equal(binding.wire, handle) {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("process handle binding mismatch"))
@@ -992,9 +1036,10 @@ func (handler *rpcHandler) process(handle *v1.ProcessHandle) (*processBinding, e
 	return binding, nil
 }
 
-func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.RpcRequestMeta, digest [sha256.Size]byte, execute func() (proto.Message, error)) (proto.Message, error) {
+func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.RpcRequestMeta, digest [sha256.Size]byte, rule receiptRule, execute func() (proto.Message, error)) (proto.Message, error) {
 	key := method + "\x00" + string(meta.GetIdempotencyKey())
 	handler.mu.Lock()
+	handler.sweepLocked(false)
 	for {
 		call := handler.operations[key]
 		if call == nil {
@@ -1018,7 +1063,10 @@ func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.
 		}
 		handler.mu.Lock()
 	}
-	if len(handler.operations) >= maximumIdempotencyKeys {
+	if len(handler.operations) >= handler.keyLimit {
+		handler.sweepLocked(true)
+	}
+	if len(handler.operations) >= handler.keyLimit {
 		handler.mu.Unlock()
 		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("idempotency ledger is full"))
 	}
@@ -1051,6 +1099,15 @@ func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.
 			call.response = proto.Clone(response)
 		}
 		call.err = err
+		if (err == nil && rule.keepSuccess) || (err != nil && rule.keepFailure) {
+			call.expiresAt = handler.now().Add(idempotencyReceiptRetention)
+			if call.expiresAt.Before(rule.until) {
+				call.expiresAt = rule.until
+			}
+		} else {
+			// Joined callers still read this outcome from call.
+			delete(handler.operations, key)
+		}
 	}
 	close(call.done)
 	handler.mu.Unlock()
@@ -1058,6 +1115,27 @@ func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.
 		return nil, err
 	}
 	return proto.Clone(call.response), nil
+}
+
+// sweepLocked drops expired receipts and the bindings of processes the
+// supervisor has evicted. Unless forced, it runs at most once per
+// idempotencyLedgerSweep. Callers hold handler.mu.
+func (handler *rpcHandler) sweepLocked(force bool) {
+	now := handler.now()
+	if !force && now.Before(handler.nextSweep) {
+		return
+	}
+	handler.nextSweep = now.Add(idempotencyLedgerSweep)
+	for key, call := range handler.operations {
+		if !call.expiresAt.IsZero() && !now.Before(call.expiresAt) {
+			delete(handler.operations, key)
+		}
+	}
+	for processID, binding := range handler.processes {
+		if handler.supervisor.Expired(binding.handle) {
+			delete(handler.processes, processID)
+		}
+	}
 }
 
 func (handler *rpcHandler) responseMeta(meta *v1.RpcRequestMeta) *v1.RpcResponseMeta {
@@ -1108,6 +1186,8 @@ func redactedError(err error) error {
 		return connect.NewError(connect.CodeAlreadyExists, errors.New("process request identity conflicts"))
 	case errors.Is(err, sandboxd.ErrCommandNotAllowed):
 		return connect.NewError(connect.CodePermissionDenied, errors.New("logical command is not allowed"))
+	case errors.Is(err, sandboxd.ErrProcessExpired):
+		return connect.NewError(connect.CodeNotFound, errors.New("process record has expired"))
 	case errors.Is(err, sandboxd.ErrUnknownProcess):
 		return connect.NewError(connect.CodeNotFound, errors.New("process handle is unknown"))
 	case errors.Is(err, sandboxd.ErrStaleGeneration), errors.Is(err, sandboxd.ErrSandboxFenced),

@@ -32,6 +32,10 @@ var (
 	ErrInvalidGeneration  = errors.New("generation must increase monotonically")
 )
 
+// ErrProcessExpired reports a handle this supervisor issued whose terminal
+// record has since been evicted. It also matches ErrUnknownProcess.
+var ErrProcessExpired = fmt.Errorf("%w: terminal process record is no longer retained", ErrUnknownProcess)
+
 // CommandName is a logical environment allowlist key, never a host path.
 type CommandName struct {
 	value string
@@ -128,7 +132,24 @@ type Config struct {
 	// MaximumAttachments bounds outstanding attachments across all processes,
 	// including completed replay streams until Close. Zero selects 64.
 	MaximumAttachments int
+
+	// TerminalRetention is how long a finished process keeps its record,
+	// result and replay buffer for Wait, Attach and Spawn deduplication.
+	// Zero selects DefaultTerminalRetention.
+	TerminalRetention time.Duration
+	// MaximumTerminalProcesses bounds the finished process records retained
+	// at once; the oldest is evicted first. Zero selects
+	// DefaultMaximumTerminalProcesses.
+	MaximumTerminalProcesses int
+	// Clock supplies the time used for terminal results and retention.
+	// Nil selects time.Now.
+	Clock func() time.Time
 }
+
+const (
+	DefaultTerminalRetention        = 10 * time.Minute
+	DefaultMaximumTerminalProcesses = 256
+)
 
 // ProcessSignal always targets the runner's process group abstraction.
 type ProcessSignal string
