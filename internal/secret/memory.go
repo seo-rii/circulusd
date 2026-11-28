@@ -457,7 +457,7 @@ func validateRecoveryBinding(recovery UseRecoveryBinding) error {
 	}
 	if validateBoundedText(recovery.Permission, false) != nil ||
 		validateBoundedText(recovery.ServiceBinding, false) != nil || recovery.AuthorityExpiresAt.IsZero() ||
-		!recovery.AuthorityExpiresAt.Equal(recovery.AuthorityExpiresAt.Round(0).UTC()) {
+		recovery.AuthorityExpiresAt != recovery.AuthorityExpiresAt.Round(0).UTC() {
 		return ErrUseLeaseInvalid
 	}
 	if _, err := identity.Parse(identity.Operation, recovery.RecoveryID); err != nil {
