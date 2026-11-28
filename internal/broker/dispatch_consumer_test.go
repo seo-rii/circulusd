@@ -661,7 +661,9 @@ func TestAbortAndElapsedDeadlinePreventClaimAndStarter(t *testing.T) {
 	}
 }
 
-func TestClaimedDispatchStartMakesAbsentLedgerRecoveryWait(t *testing.T) {
+// A claimed attempt with no terminal fact waits only until its start grace has
+// passed; it is then closed by replay policy instead of waiting forever.
+func TestClaimedDispatchStartMakesAbsentLedgerRecoveryWaitUntilStartGrace(t *testing.T) {
 	t.Parallel()
 	for index, test := range []struct {
 		name            string
@@ -669,9 +671,10 @@ func TestClaimedDispatchStartMakesAbsentLedgerRecoveryWait(t *testing.T) {
 		abort           bool
 		wantAction      RecoveryAction
 		wantSettlements int
+		wantAfterGrace  RecoveryAction
 	}{
-		{name: "absent", status: LedgerAbsent, wantAction: RecoveryWaitExternal},
-		{name: "absent after abort", status: LedgerAbsent, abort: true, wantAction: RecoveryWaitExternal},
+		{name: "absent", status: LedgerAbsent, wantAction: RecoveryWaitExternal, wantAfterGrace: RecoveryReplay},
+		{name: "absent after abort", status: LedgerAbsent, abort: true, wantAction: RecoveryWaitExternal, wantAfterGrace: RecoverySettleInterrupted},
 		{name: "authoritative failed after abort", status: LedgerFailed, abort: true, wantAction: RecoverySettleFailed, wantSettlements: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -714,6 +717,17 @@ func TestClaimedDispatchStartMakesAbsentLedgerRecoveryWait(t *testing.T) {
 			store.mu.Unlock()
 			if preparations != 0 || dispatches != 1 || settlements != test.wantSettlements || blocks != 0 {
 				t.Fatalf("retry/dispatch/settle/block transitions = %d/%d/%d/%d", preparations, dispatches, settlements, blocks)
+			}
+			if test.wantAfterGrace == "" {
+				return
+			}
+			closeAt := dispatch.Deadline.Add(DispatchStartGrace)
+			store.mu.Lock()
+			store.trustedNow = closeAt
+			store.mu.Unlock()
+			decision, err = coordinator.RecoverEffect(context.Background(), baseRecoveryRequest(closeAt, "claimed-start-recovery-after-grace"))
+			if err != nil || decision.Action != test.wantAfterGrace || decision.DispatchPermit != nil && decision.DispatchPermit.DispatchAttempt != dispatch.DispatchAttempt+1 {
+				t.Fatalf("RecoverEffect() after start grace = %#v, %v; want %s", decision, err, test.wantAfterGrace)
 			}
 		})
 	}
