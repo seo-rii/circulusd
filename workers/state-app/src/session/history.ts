@@ -60,6 +60,7 @@ export function planSessionHistoryReads(
     const kinds: Record<typeof command.operation, SessionBrokerReceiptKind> = {
       "acquire-step": "acquire", "commit-step": "commit", dispatch: "dispatch", "claim-start": "claim",
       confirm: "confirmation", settle: "settlement", block: "block", "prepare-retry": "retry", "settle-recovery": "recovery_settlement",
+      "renew-lease": "renew", "request-abort": "abort", "finalize-abort": "finalize_abort",
     };
     const kind = kinds[command.operation];
     // Claim keys are computed by the trusted host from the exact dispatch proof.

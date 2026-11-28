@@ -160,6 +160,25 @@ export interface SessionBrokerBlockReceipt extends SessionBrokerScope, SessionBr
   durable: true;
 }
 
+// A renewal extends the current lease holder's lease without changing its
+// fence or event sequence; generation rotation is rotate_turn_lease.
+export interface SessionBrokerLeaseRenewal extends SessionBrokerScope {
+  fence: SessionFence;
+  leaseExpiresAt: number;
+  wallClockDeadline: number;
+  eventSequence: number;
+  durable: true;
+}
+
+// status "active"/"needs_confirmation": abort is recorded and the active
+// effect must settle before finalize-abort; "aborted": the turn is terminal;
+// "queued": the queued turn is cancelled and is skipped when it reaches the head.
+export interface SessionBrokerAbortReceipt extends SessionBrokerScope {
+  status: "active" | "needs_confirmation" | "aborted" | "queued";
+  eventSequence: number;
+  durable: true;
+}
+
 export interface SessionBrokerTurn {
   tenantId: string;
   workspaceId: string;
@@ -182,10 +201,12 @@ export interface SessionBrokerTurn {
 }
 
 export type SessionBrokerLookupKind = "dispatch" | "confirmation" | "settlement" | "recovery_settlement" | "block";
-export type SessionBrokerReceiptKind = SessionBrokerLookupKind | "acquire" | "commit" | "retry" | "claim";
+export type SessionBrokerReceiptKind = SessionBrokerLookupKind | "acquire" | "commit" | "retry" | "claim" |
+  "renew" | "abort" | "finalize_abort";
 export type SessionBrokerReceiptValue = SessionBrokerEngineGrant | SessionBrokerStepReceipt |
   SessionBrokerPreparationPermit | SessionBrokerDispatchPermit | SessionBrokerDispatchStartClaim |
-  SessionBrokerConfirmationReceipt | SessionBrokerSettlementReceipt | SessionBrokerBlockReceipt;
+  SessionBrokerConfirmationReceipt | SessionBrokerSettlementReceipt | SessionBrokerBlockReceipt |
+  SessionBrokerLeaseRenewal | SessionBrokerAbortReceipt;
 
 export interface SessionBrokerOperationLookup {
   kind: SessionBrokerLookupKind;
@@ -267,6 +288,25 @@ export interface SessionBrokerRecoverySettlement extends EffectMutationBase {
   error: SessionBrokerPublicError;
 }
 
+// Turn control is fenced by turn identity, not by an event-sequence snapshot,
+// so it does not race with the lease holder's own effect transitions. A
+// renewal additionally requires the holder's exact current fence.
+export interface SessionBrokerRenewLease {
+  turnId: string;
+  fence: SessionFence;
+  operationKey: string;
+  nowUnixMs: number;
+}
+export interface SessionBrokerRequestAbort {
+  turnId: string;
+  operationKey: string;
+  abortReason: string;
+}
+export interface SessionBrokerFinalizeAbort {
+  turnId: string;
+  operationKey: string;
+}
+
 export type SessionBrokerMutation =
   | { operation: "acquire-step"; body: SessionBrokerAcquire }
   | { operation: "commit-step"; body: SessionBrokerCommit }
@@ -276,7 +316,10 @@ export type SessionBrokerMutation =
   | { operation: "settle"; body: SessionBrokerSettle }
   | { operation: "block"; body: SessionBrokerBlock }
   | { operation: "prepare-retry"; body: SessionBrokerRetry }
-  | { operation: "settle-recovery"; body: SessionBrokerRecoverySettlement };
+  | { operation: "settle-recovery"; body: SessionBrokerRecoverySettlement }
+  | { operation: "renew-lease"; body: SessionBrokerRenewLease }
+  | { operation: "request-abort"; body: SessionBrokerRequestAbort }
+  | { operation: "finalize-abort"; body: SessionBrokerFinalizeAbort };
 
 export type SessionBrokerRequest = SessionBrokerMutation |
   { operation: "read-turn"; body: Record<string, never> } |

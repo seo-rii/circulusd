@@ -456,7 +456,17 @@ authorization generation, proposed turn ID and idempotency digest. It does not
 accept a checkpoint, runtime override, CAS version, lease or policy from the
 caller. Configure `CIRCULUSD_STATE_ADMISSION_POLICY` as an immutable object or
 JSON string containing exactly `{"turnLeaseTTLms":120000}`; permitted TTLs are
-1–300000 milliseconds. Missing or malformed policy prevents planning.
+1–300000 milliseconds. An optional `maxTurnWallClockMs` (default 7200000, more
+than the TTL and at most 86400000) bounds how long one turn's lease can be
+renewed. Missing or malformed policy prevents planning, lease renewal, and
+activation-time lease grants.
+
+A turn's lease is granted when it becomes active, so a queued turn does not
+expire while the turn before it runs. The lease holder extends it with the
+broker `renew-lease` operation (its exact fence; the new expiry is
+min(now + TTL, activation + maxTurnWallClockMs)). The broker `request-abort`
+operation aborts the active turn or cancels a queued one, and
+`finalize-abort` ends an aborted turn once its effect is settled.
 
 The authoritative Session transaction checks scope/current authorization and
 digests before archived receipt lookup. A replay returns the original accepted

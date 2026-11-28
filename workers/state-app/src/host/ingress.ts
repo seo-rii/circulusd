@@ -326,7 +326,7 @@ const ADMISSION_INGRESS = Object.freeze({
 } as const satisfies IngressWireContract);
 
 // Matches internal/stateappclient/broker.go's exact UTF-8 descriptor:
-// circulus.state-broker-ingress.v1alpha1|major=1|minor=0|typed-session-broker|operations=read-turn,lookup-operation,acquire-step,commit-step,dispatch,claim-start,confirm,settle,block,prepare-retry,settle-recovery|fields=protocol,major,minor,schemaDigest,requestId,sentAtUnixMs,tenantId,workspaceId,sessionId,actorSubjectId,expectedAuthorizationGeneration,operation,body|maxBytes=9437184|maxDepth=72|maxItems=100000
+// circulus.state-broker-ingress.v1alpha1|major=1|minor=0|typed-session-broker|operations=read-turn,lookup-operation,acquire-step,commit-step,dispatch,claim-start,confirm,settle,block,prepare-retry,settle-recovery,renew-lease,request-abort,finalize-abort|fields=protocol,major,minor,schemaDigest,requestId,sentAtUnixMs,tenantId,workspaceId,sessionId,actorSubjectId,expectedAuthorizationGeneration,operation,body|maxBytes=9437184|maxDepth=72|maxItems=100000
 // Descriptor: circulus.state-turn-plan-ingress.v1alpha1|major=1|minor=0|scoped-session-admission-plan|fields=protocol,major,minor,schemaDigest,requestId,sentAtUnixMs,tenantId,actorSubjectId,sessionId,expectedAuthorizationGeneration,proposedTurnId,input,inputDigest,idempotencyKeyDigest,requestDigest|maxBytes=2097152|maxDepth=72|maxItems=100000
 const ADMISSION_PLAN_INGRESS = Object.freeze({
   kind: "plan-turn", path: "/circulusd/state/v1/session-turn:plan",
@@ -344,7 +344,7 @@ const BROKER_INGRESS = Object.freeze({
   path: "/circulusd/state/v1/session-broker:execute",
   contentType: "application/vnd.circulusd.state-broker-ingress+cbor",
   protocol: "circulus.state-broker-ingress.v1alpha1",
-  schemaDigest: "sha256:cf0d52d18c7e797d834fc20d73cf0e8976a7e8eb67f9f28a85d87a5239bc1891",
+  schemaDigest: "sha256:0b14f8ced858be4c26dfdccfd0b4a3dba599ed8939496fe02a9d985397186df1",
   requestFields: ["protocol", "major", "minor", "schemaDigest", "requestId", "sentAtUnixMs", "tenantId", "workspaceId", "sessionId", "actorSubjectId", "expectedAuthorizationGeneration", "operation", "body"],
   requestMaxBytes: 9 * 1_048_576, requestMaxDepth: 72, requestMaxItems: 100_000,
   requestMacDomain: "circulusd.state-broker-ingress.request.v1",
@@ -366,6 +366,9 @@ const BROKER_BODY_FIELDS = Object.freeze({
   block: ["snapshot", "key", "operationKey", "operationDigest", "reason"],
   "prepare-retry": ["snapshot", "key", "operationKey", "operationDigest", "nowUnixMs", "deadlineUnixMs", "userConfirmed"],
   "settle-recovery": ["snapshot", "key", "operationKey", "operationDigest", "kind", "error"],
+  "renew-lease": ["turnId", "fence", "operationKey", "nowUnixMs"],
+  "request-abort": ["turnId", "operationKey", "abortReason"],
+  "finalize-abort": ["turnId", "operationKey"],
 } as const);
 
 function ordinaryBuffer(bytes: Uint8Array): ArrayBuffer {
