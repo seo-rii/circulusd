@@ -7,13 +7,11 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/auth"
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/celld"
 	"github.com/hancomac/circulusd/internal/identity"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -450,7 +448,7 @@ func validDigest(text string) bool {
 }
 
 func validText(text string) bool {
-	if text == "" || len(text) > 256 || !utf8.ValidString(text) || !norm.NFC.IsNormalString(text) {
+	if text == "" || len(text) > 256 || !canonical.IsCanonicalText(text) {
 		return false
 	}
 	for _, c := range text {
