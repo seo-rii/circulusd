@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"time"
 
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/dependency"
@@ -56,6 +55,8 @@ func (NativeFactoryConfig) GoString() string { return "native-mcp-factory-config
 // It contains a digest of the bearer, never bearer bytes or an external secret.
 // Current validation ignores admission TTL after an effect was admitted, but
 // always checks the currently persisted native fence and exact request identity.
+// A settled invocation's grants are pruned with its records once the
+// repository's settled retention has passed after the latest of them expired.
 type NativeAuthorityGrant struct {
 	BearerDigest      Digest
 	Scope             ValidatedAuthority
@@ -251,7 +252,7 @@ func (factory *NativeFactory) ProvisionGrant(ctx context.Context, grant NativeAu
 			return struct{}{}, ErrStaleAuthority
 		}
 		now := factory.repository.now()
-		if grant.ExpiresAtUnixNano <= now.UnixNano() || grant.ExpiresAtUnixNano-now.UnixNano() > int64(24*time.Hour) {
+		if grant.ExpiresAtUnixNano <= now.UnixNano() || grant.ExpiresAtUnixNano-now.UnixNano() > int64(nativeMaximumGrantLifetime) {
 			return struct{}{}, ErrStaleAuthority
 		}
 		key := nativeGrantKey(grant.BearerDigest)
@@ -262,7 +263,7 @@ func (factory *NativeFactory) ProvisionGrant(ctx context.Context, grant NativeAu
 		if found && !sameFence(current, grant.Scope) {
 			return struct{}{}, ErrStaleAuthority
 		}
-		if err := state.Repository.SetCurrentAuthority(grant.Scope); err != nil {
+		if err := factory.repository.writeFence(state, grant.Scope); err != nil {
 			return struct{}{}, err
 		}
 		state.PolicyDigest = factory.policyDigest
