@@ -12,7 +12,7 @@ import (
 	"github.com/hancomac/circulusd/internal/identity"
 )
 
-const nativeModelProtocol = "circulus.native-model-admission.v2"
+const nativeModelProtocol = "circulus.native-model-admission.v3"
 
 // Exact v1 input remains readable. Its original field set is deliberately
 // separate so missing v2 fields cannot alias an empty projection map.
@@ -25,6 +25,18 @@ type nativeModelStateV1 struct {
 	Reservations map[string]nativeQuotaReservation
 }
 
+// Exact v2 input predates fence write times. Compaction records the first
+// observation time, which never shortens a fence's retention.
+type nativeModelStateV2 struct {
+	Protocol     string
+	ObjectID     string
+	PolicyDigest Digest
+	Fences       map[string]ValidatedAuthority
+	Grants       map[string]NativeAuthorityGrant
+	Reservations map[string]nativeQuotaReservation
+	Projections  map[string]nativeSessionQuotaRecord
+}
+
 var errNativeState = errors.New("model gateway: corrupt native admission state")
 var nativeIdentityType = reflect.TypeOf(identity.ID{})
 
@@ -34,13 +46,25 @@ func (factory *NativeFactory) stateOptions() canonical.Options {
 
 func (factory *NativeFactory) newState() *nativeModelState {
 	return &nativeModelState{Protocol: nativeModelProtocol, ObjectID: factory.objectID, PolicyDigest: factory.policyDigest,
-		Fences: make(map[string]ValidatedAuthority), Grants: make(map[string]NativeAuthorityGrant), Reservations: make(map[string]nativeQuotaReservation), Projections: make(map[string]nativeSessionQuotaRecord)}
+		Fences: make(map[string]ValidatedAuthority), Grants: make(map[string]NativeAuthorityGrant), Reservations: make(map[string]nativeQuotaReservation), Projections: make(map[string]nativeSessionQuotaRecord),
+		FenceWrittenAt: make(map[string]int64)}
+}
+
+type nativeDispatchBinding struct {
+	Scope         ValidatedAuthority
+	RequestDigest Digest
 }
 
 func (factory *NativeFactory) validateState(state *nativeModelState) error {
 	if state == nil || state.Protocol != nativeModelProtocol || state.ObjectID != factory.objectID || state.PolicyDigest != factory.policyDigest ||
-		state.Fences == nil || state.Grants == nil || state.Reservations == nil || state.Projections == nil {
+		state.Fences == nil || state.Grants == nil || state.Reservations == nil || state.Projections == nil || state.FenceWrittenAt == nil {
 		return errNativeState
+	}
+	// Write times are bounded by Fences and are not counted separately.
+	for key, written := range state.FenceWrittenAt {
+		if _, found := state.Fences[key]; !found || written <= 0 {
+			return errNativeState
+		}
 	}
 	if len(state.Fences)+len(state.Grants)+len(state.Reservations)+len(state.Projections) > factory.maximumRecords {
 		return ErrInputLimit
@@ -50,12 +74,16 @@ func (factory *NativeFactory) validateState(state *nativeModelState) error {
 			return errNativeState
 		}
 	}
+	dispatchGrants := make(map[nativeDispatchBinding]bool, len(state.Grants))
 	for key, grant := range state.Grants {
 		if !validNativeGrant(grant) || key != nativeDigestKey(grant.BearerDigest) {
 			return errNativeState
 		}
 		if _, ok := state.Fences[nativeFenceKey(grant.Scope)]; !ok {
 			return errNativeState
+		}
+		if slices.Contains(grant.Permissions, "model.dispatch") {
+			dispatchGrants[nativeDispatchBinding{grant.Scope, grant.RequestDigest}] = true
 		}
 	}
 	reserved := make(map[string]uint64)
@@ -70,14 +98,7 @@ func (factory *NativeFactory) validateState(state *nativeModelState) error {
 		if !validNativeQuotaRequest(request) || key != request.InvocationID.String() || reservation.Permit != nativeQuotaPermit(request) {
 			return errNativeState
 		}
-		bound := false
-		for _, grant := range state.Grants {
-			if grant.Scope == quotaRequestScope(request) && grant.RequestDigest == request.RequestDigest && slices.Contains(grant.Permissions, "model.dispatch") {
-				bound = true
-				break
-			}
-		}
-		if !bound {
+		if !dispatchGrants[nativeDispatchBinding{quotaRequestScope(request), request.RequestDigest}] {
 			return errNativeState
 		}
 		budgetKey := nativeQuotaKey(request.TenantID, request.UserID)
@@ -113,12 +134,18 @@ func (factory *NativeFactory) decodeState(encoded []byte) (*nativeModelState, er
 	var state nativeModelState
 	members, _ := value.(canonical.Map)
 	protocol, _ := members["Protocol"].(canonical.Bytes)
-	if bytes.Equal(protocol, []byte("circulus.native-model-admission.v1")) {
-		var legacy nativeModelStateV1
-		if nativeDecodeValue(value, reflect.ValueOf(&legacy).Elem()) != nil {
+	var legacy reflect.Value
+	switch string(protocol) {
+	case "circulus.native-model-admission.v1":
+		legacy = reflect.New(reflect.TypeOf(nativeModelStateV1{})).Elem()
+	case "circulus.native-model-admission.v2":
+		legacy = reflect.New(reflect.TypeOf(nativeModelStateV2{})).Elem()
+	}
+	if legacy.IsValid() {
+		if nativeDecodeValue(value, legacy) != nil {
 			return nil, errNativeState
 		}
-		rebuiltValue, err := nativeEncodeValue(reflect.ValueOf(legacy))
+		rebuiltValue, err := nativeEncodeValue(legacy)
 		if err != nil {
 			return nil, errNativeState
 		}
@@ -126,8 +153,14 @@ func (factory *NativeFactory) decodeState(encoded []byte) (*nativeModelState, er
 		if err != nil || !bytes.Equal(encoded, rebuilt) {
 			return nil, errNativeState
 		}
-		state = nativeModelState{Protocol: nativeModelProtocol, ObjectID: legacy.ObjectID, PolicyDigest: legacy.PolicyDigest,
-			Fences: legacy.Fences, Grants: legacy.Grants, Reservations: legacy.Reservations, Projections: make(map[string]nativeSessionQuotaRecord)}
+		target := reflect.ValueOf(&state).Elem()
+		for i := 0; i < legacy.NumField(); i++ {
+			target.FieldByName(legacy.Type().Field(i).Name).Set(legacy.Field(i))
+		}
+		state.Protocol, state.FenceWrittenAt = nativeModelProtocol, make(map[string]int64)
+		if string(protocol) == "circulus.native-model-admission.v1" {
+			state.Projections = make(map[string]nativeSessionQuotaRecord)
+		}
 		if factory.validateState(&state) != nil {
 			return nil, errNativeState
 		}

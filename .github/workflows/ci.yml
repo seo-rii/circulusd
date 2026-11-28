@@ -1,0 +1,162 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go:
+    name: Go
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # setup-go reads the go.mod toolchain directive (go1.26.9) and then
+      # exports GOTOOLCHAIN=local. Do not set GOTOOLCHAIN before this step:
+      # with GOTOOLCHAIN=local already set, setup-go uses the go directive.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Check the Go toolchain
+        run: |
+          want="go$(sed -n 's/^toolchain go//p' go.mod)"
+          got="$(go env GOVERSION)"
+          echo "GOTOOLCHAIN=$(go env GOTOOLCHAIN) GOVERSION=$got"
+          if [ "$got" != "$want" ]; then
+            echo "::error::go.mod pins $want, but the job runs $got"
+            exit 1
+          fi
+      - name: go build
+        run: go build ./...
+      - name: go vet
+        run: go vet ./...
+      - name: gofmt
+        run: |
+          unformatted="$(git ls-files -z '*.go' | xargs -0 gofmt -l)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::these files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go test -race
+        run: go test -race ./...
+
+  node:
+    name: Node
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No version input: the action reads packageManager from package.json.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .tool-versions
+          cache: pnpm
+      - name: pnpm install
+        run: pnpm install --frozen-lockfile
+      - name: pnpm check
+        run: pnpm check
+      - name: pnpm lint
+        run: pnpm lint
+      - name: pnpm test
+        run: pnpm test
+      - name: State-app host RPC schema digests
+        run: pnpm --filter @circulusd/state-app check:rpc-digests
+      # native-rpc-output-gate.test.mjs needs an external patched celld
+      # checkout (CIRCULUSD_NATIVE_CELLD_SOURCE) and is not run here.
+      - name: Script tests (Node)
+        run: |
+          node --test \
+            scripts/tests/prepare-native-pi.test.mjs \
+            scripts/tests/prepare-native-state-app.test.mjs \
+            scripts/tests/prepare-native-storage.test.mjs \
+            scripts/tests/update-rpc-digests.test.mjs
+      - name: Working tree is clean
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --short
+            echo "::error::the steps above changed or created files that git does not ignore"
+            exit 1
+          fi
+
+  contracts:
+    name: Contracts and scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Python packages
+        run: python -m pip install protobuf==7.36.1 jsonschema==4.26.0
+      - name: Install protoc
+        env:
+          PROTOC_RELEASE: "21.12"
+          # SHA-256 of protoc-21.12-linux-x86_64.zip from the v21.12 release.
+          PROTOC_SHA256: 3a4c1e5f2516c639d3079b1586e703fc7bcfa2136d58bda24d1d54f949c315e8
+        run: |
+          archive="$RUNNER_TEMP/protoc.zip"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_RELEASE}/protoc-${PROTOC_RELEASE}-linux-x86_64.zip"
+          echo "${PROTOC_SHA256}  ${archive}" | sha256sum -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+      - name: Check the protoc version
+        run: |
+          want="libprotoc $(awk '$1 == "protoc" { print $2 }' .tool-versions)"
+          got="$(protoc --version)"
+          if [ "$got" != "$want" ]; then
+            echo "::error::.tool-versions pins $want, but protoc is $got"
+            exit 1
+          fi
+      - name: Contract checker tests
+        run: python3 -m unittest api.proto.check_contract_test
+      - name: API contract check
+        run: python3 api/proto/check_contract.py
+      - name: Script tests (Python)
+        run: python3 scripts/tests/test_isolated_codex_test.py
+      - name: Native celld build tests
+        run: python3 deploy/native-celld/test_build.py
+      - name: Working tree is clean
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --short
+            echo "::error::the steps above changed or created files that git does not ignore"
+            exit 1
+          fi
+
+  helm:
+    name: Helm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.19.0
+      - name: helm lint
+        run: |
+          helm lint deploy/helm/circulusd
+          helm lint deploy/helm/circulusd --set profile=production-diagnostic
+      - name: helm template
+        run: |
+          helm template circ deploy/helm/circulusd > /dev/null
+          helm template circ deploy/helm/circulusd --set profile=production-diagnostic > /dev/null

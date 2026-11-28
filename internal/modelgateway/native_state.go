@@ -22,6 +22,8 @@ type nativeModelState struct {
 	Grants       map[string]NativeAuthorityGrant
 	Reservations map[string]nativeQuotaReservation
 	Projections  map[string]nativeSessionQuotaRecord
+	// FenceWrittenAt is the native time of each fence's latest write.
+	FenceWrittenAt map[string]int64
 }
 
 type nativeQuotaReservation struct {
@@ -89,6 +91,8 @@ func nativeModelOperation[T any](ctx context.Context, factory *NativeFactory, op
 		if err != nil {
 			return ErrStateDependenciesNotDurable
 		}
+		// Retention ends before the operation reads, and frees capacity first.
+		factory.compactState(state)
 		result, err = operation(state)
 		if err != nil {
 			return err

@@ -17,7 +17,6 @@ import (
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/dependency"
 	"github.com/hancomac/circulusd/internal/identity"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -733,7 +732,7 @@ func (gateway *Gateway) validateModelRequest(request ModelRequest) error {
 		default:
 			return ErrInvalidRequest
 		}
-		if message.Content == "" || !utf8.ValidString(message.Content) || norm.NFC.String(message.Content) != message.Content || uint64(len(message.Content)) > gateway.bounds.MaxMessageBytes {
+		if message.Content == "" || !canonical.IsCanonicalText(message.Content) || uint64(len(message.Content)) > gateway.bounds.MaxMessageBytes {
 			return ErrInputLimit
 		}
 		messageBytes := uint64(len(message.Content))
@@ -765,7 +764,7 @@ func ModelRequestDigest(request ModelRequest) (Digest, error) {
 		default:
 			return Digest{}, ErrInvalidRequest
 		}
-		if message.Content == "" || !utf8.ValidString(message.Content) || norm.NFC.String(message.Content) != message.Content || len(message.Content) > hardMaxMessageBytes {
+		if message.Content == "" || !canonical.IsCanonicalText(message.Content) || len(message.Content) > hardMaxMessageBytes {
 			return Digest{}, ErrInvalidRequest
 		}
 		messageBytes := uint64(len(message.Content))

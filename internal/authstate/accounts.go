@@ -30,6 +30,7 @@ type AccountStore struct {
 	source             Source
 	binding            dependency.Verified[Source]
 	tenantID, objectID string
+	unknownObjectID    string
 	now                func() time.Time
 	limits             limits
 	policy             auth.LoginPolicy
@@ -57,7 +58,8 @@ func NewAccountStore(config AccountConfig) (*AccountStore, error) {
 		return nil, err
 	}
 	return &AccountStore{source: source, binding: config.Source, tenantID: config.TenantID, objectID: "auth-accounts:" + config.TenantID,
-		now: config.Now, limits: bound, policy: config.LoginPolicy, passwordParameters: config.PasswordParameters}, nil
+		now: config.Now, limits: bound, policy: config.LoginPolicy, passwordParameters: config.PasswordParameters,
+		unknownObjectID: "auth-unknown-logins:" + config.TenantID}, nil
 }
 
 func (store *AccountStore) ProbeProduction(ctx context.Context, challenge dependency.ProbeChallenge) (dependency.ProbeResponse, error) {
@@ -80,7 +82,7 @@ func (store *AccountStore) CreateAccount(ctx context.Context, account auth.Accou
 		!account.LockedUntil.IsZero() || !account.LastAuthenticatedAt.IsZero() {
 		return auth.ErrInvalidCredential
 	}
-	return store.transact(ctx, func(state *accountState, now time.Time) (bool, error) {
+	return store.transact(ctx, true, func(state *accountState, now time.Time) (bool, error) {
 		if !validNow(now) {
 			return false, auth.ErrAuthenticationClock
 		}
@@ -94,7 +96,7 @@ func (store *AccountStore) CreateAccount(ctx context.Context, account auth.Accou
 		}
 		state.accounts = append(state.accounts, account)
 		event := auth.LoginAuditEvent{At: now, Username: account.Username, TenantID: account.TenantID, UserID: account.UserID}
-		if err := state.appendAudit("created", event, &account, now, store.limits); err != nil {
+		if err := state.appendAudit("created", event, account, now); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -109,7 +111,7 @@ func (store *AccountStore) LoadAccount(ctx context.Context, username string) (au
 		return auth.Account{}, auth.ErrInvalidCredential
 	}
 	var result auth.Account
-	err := store.transact(ctx, func(state *accountState, _ time.Time) (bool, error) {
+	err := store.transact(ctx, false, func(state *accountState, _ time.Time) (bool, error) {
 		result = auth.Account{}
 		for _, account := range state.accounts {
 			if account.Username == username {
@@ -141,7 +143,13 @@ func (store *AccountStore) CommitLoginAttempt(ctx context.Context, username stri
 			return auth.ErrInvalidCredential
 		}
 	}
-	return store.transact(ctx, func(state *accountState, now time.Time) (bool, error) {
+	if expectedVersion == nil {
+		if event.Status != auth.LoginInvalidCredentials || event.TenantID != "" || event.UserID != "" {
+			return auth.ErrInvalidCredential
+		}
+		return store.recordUnknownLogin(ctx, event)
+	}
+	return store.transact(ctx, false, func(state *accountState, now time.Time) (bool, error) {
 		if !validNow(now) || now.Before(event.At) {
 			return false, auth.ErrAuthenticationClock
 		}
@@ -153,22 +161,13 @@ func (store *AccountStore) CommitLoginAttempt(ctx context.Context, username stri
 			}
 		}
 		if index == -1 {
-			if expectedVersion != nil {
-				return false, auth.ErrAccountVersionConflict
-			}
-			if event.Status != auth.LoginInvalidCredentials || event.TenantID != "" || event.UserID != "" {
-				return false, auth.ErrInvalidCredential
-			}
-			if err := state.appendAudit("login", event, nil, now, store.limits); err != nil {
-				return false, err
-			}
-			return true, nil
+			return false, auth.ErrAccountVersionConflict
 		}
 		current := state.accounts[index]
 		if event.At.Before(state.creationTimes[username]) {
 			return false, auth.ErrAuthenticationClock
 		}
-		if expectedVersion == nil || current.Version != version {
+		if current.Version != version {
 			return false, auth.ErrAccountVersionConflict
 		}
 		if event.TenantID != current.TenantID || event.UserID != current.UserID ||
@@ -184,7 +183,7 @@ func (store *AccountStore) CommitLoginAttempt(ctx context.Context, username stri
 			return false, auth.ErrInvalidCredential
 		}
 		state.accounts[index] = owned
-		if err := state.appendAudit("login", event, &owned, now, store.limits); err != nil {
+		if err := state.appendAudit("login", event, owned, now); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -204,12 +203,14 @@ type AccountAuditEntry struct {
 func (AccountAuditEntry) String() string   { return "authstate-account-audit-entry<redacted>" }
 func (AccountAuditEntry) GoString() string { return "authstate-account-audit-entry<redacted>" }
 
+// AccountAuditPage is one bounded read of the account chain; like AuditPage it
+// never spans a sealed segment boundary.
 type AccountAuditPage struct {
 	TenantID, ObjectID string
-	StateDigest        [32]byte
 	Entries            []AccountAuditEntry
 	HeadSequence       uint64
 	HeadDigest         string
+	Retained           AuditAnchor
 }
 
 func (store *AccountStore) ReadAudit(ctx context.Context, afterSequence uint64, limit uint32) (AccountAuditPage, error) {
@@ -220,13 +221,36 @@ func (store *AccountStore) ReadAudit(ctx context.Context, afterSequence uint64, 
 		return AccountAuditPage{}, ErrInvalidRequest
 	}
 	var page AccountAuditPage
-	err := store.transact(ctx, func(state *accountState, _ time.Time) (bool, error) {
-		if afterSequence > uint64(len(state.audit)) {
+	err := store.transactWith(ctx, false, func(tx celld.Transaction, state *accountState, _ time.Time) (bool, error) {
+		chain := state.chain
+		if afterSequence > chain.headSequence {
 			return false, ErrInvalidRequest
 		}
-		end := min(uint64(len(state.audit)), afterSequence+uint64(limit))
-		page = AccountAuditPage{TenantID: store.tenantID, ObjectID: store.objectID, StateDigest: state.rawDigest,
-			Entries: append([]AccountAuditEntry(nil), state.audit[afterSequence:end]...), HeadSequence: uint64(len(state.audit)), HeadDigest: state.headDigest()}
+		if afterSequence < chain.retainedSequence {
+			return false, ErrAuditTruncated
+		}
+		page = AccountAuditPage{TenantID: store.tenantID, ObjectID: store.objectID, HeadSequence: chain.headSequence, HeadDigest: chain.headDigest,
+			Retained: AuditAnchor{Sequence: chain.retainedSequence, Digest: chain.retainedDigest}}
+		if afterSequence >= chain.sealedSequence {
+			start := afterSequence - chain.sealedSequence
+			end := min(uint64(len(state.audit)), start+uint64(limit))
+			page.Entries = append([]AccountAuditEntry(nil), state.audit[start:end]...)
+			return false, nil
+		}
+		index := afterSequence / chain.segmentEntries
+		segment, err := chain.readSegment(tx, store.objectID, store.tenantID, accountAuditDomain, index)
+		if err != nil {
+			return false, err
+		}
+		start := afterSequence - index*chain.segmentEntries
+		end := min(chain.segmentEntries, start+uint64(limit))
+		for _, raw := range segment.entries[start:end] {
+			entry, err := parseAccountAudit(raw)
+			if err != nil {
+				return false, err
+			}
+			page.Entries = append(page.Entries, entry)
+		}
 		return false, nil
 	})
 	if err != nil {
@@ -251,16 +275,17 @@ func (store *AccountStore) ready(ctx context.Context) error {
 	return nil
 }
 
-func (store *AccountStore) transact(ctx context.Context, apply func(*accountState, time.Time) (bool, error)) error {
-	started, completed := 0, 0
-	token, err := store.source.Transaction(ctx, store.objectID, func(tx celld.Transaction) error {
-		started++
-		if nilInterface(tx) {
-			return ErrUnavailable
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+func (store *AccountStore) transact(ctx context.Context, growth bool, apply func(*accountState, time.Time) (bool, error)) error {
+	return store.transactWith(ctx, growth, func(_ celld.Transaction, state *accountState, now time.Time) (bool, error) {
+		return apply(state, now)
+	})
+}
+
+// transactWith mirrors PATStore.transactWith: a changed state seals a full
+// tail in the same transaction, and only account creation must leave the
+// growth reserve free.
+func (store *AccountStore) transactWith(ctx context.Context, growth bool, apply func(celld.Transaction, *accountState, time.Time) (bool, error)) error {
+	return store.objectTransaction(ctx, store.objectID, func(tx celld.Transaction) error {
 		bytes, err := tx.ReadState()
 		if err != nil {
 			return store.safeError(ctx, err)
@@ -269,7 +294,7 @@ func (store *AccountStore) transact(ctx context.Context, apply func(*accountStat
 		if err != nil {
 			return err
 		}
-		changed, err := apply(state, store.now().UTC())
+		changed, err := apply(tx, state, store.now().UTC())
 		if err != nil {
 			return err
 		}
@@ -277,13 +302,38 @@ func (store *AccountStore) transact(ctx context.Context, apply func(*accountStat
 			return err
 		}
 		if changed {
+			if err := state.sealIfFull(tx, store.objectID); err != nil {
+				return store.safeError(ctx, err)
+			}
 			bytes, err := store.encodeState(state)
 			if err != nil {
 				return err
 			}
+			if growth && len(bytes)+growthReserve(store.limits, len(state.accounts)) > store.limits.stateBytes {
+				return ErrCapacity
+			}
 			if err := tx.WriteState(bytes); err != nil {
 				return store.safeError(ctx, err)
 			}
+		}
+		return nil
+	})
+}
+
+// objectTransaction runs one callback on objectID and confirms the exact
+// commit token's durability before returning.
+func (store *AccountStore) objectTransaction(ctx context.Context, objectID string, callback func(celld.Transaction) error) error {
+	started, completed := 0, 0
+	token, err := store.source.Transaction(ctx, objectID, func(tx celld.Transaction) error {
+		started++
+		if nilInterface(tx) {
+			return ErrUnavailable
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := callback(tx); err != nil {
+			return err
 		}
 		completed++
 		return nil
@@ -291,7 +341,7 @@ func (store *AccountStore) transact(ctx context.Context, apply func(*accountStat
 	if err != nil {
 		return store.safeError(ctx, err)
 	}
-	if started == 0 || started != completed || token.ObjectID != store.objectID || token.Revision == 0 {
+	if started == 0 || started != completed || token.ObjectID != objectID || token.Revision == 0 {
 		return ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {
@@ -308,7 +358,7 @@ func (store *AccountStore) safeError(ctx context.Context, err error) error {
 		return ctxErr
 	}
 	for _, safe := range []error{auth.ErrInvalidCredential, auth.ErrAccountNotFound, auth.ErrAccountVersionConflict, auth.ErrAuthenticationClock,
-		ErrCorruptState, ErrCapacity, ErrInvalidRequest} {
+		ErrCorruptState, ErrCapacity, ErrInvalidRequest, ErrAuditTruncated, ErrUnsupportedSchema} {
 		if errors.Is(err, safe) {
 			return safe
 		}
