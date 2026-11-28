@@ -487,6 +487,34 @@ func TestParseWorkerdCgroupCPUStatRejectsMalformedCounters(t *testing.T) {
 	}
 }
 
+func TestParseWorkerdCgroupCPUStatAcceptsKernelDottedCounterNames(t *testing.T) {
+	// Linux 6.0+ with CONFIG_SCHED_CORE=y appends core_sched.force_idle_usec to cgroup v2 cpu.stat.
+	kernel := "usage_usec 9876543\nuser_usec 6543210\nsystem_usec 3333333\nnr_periods 1200\nnr_throttled 17\nthrottled_usec 45678\nnr_bursts 0\nburst_usec 0\ncore_sched.force_idle_usec 0\n"
+	parsed, err := parseWorkerdCgroupCPUStat(kernel)
+	if err != nil {
+		t.Fatalf("parseWorkerdCgroupCPUStat(kernel) error = %v", err)
+	}
+	if parsed != (workerdCgroupCPUStat{UsageMicros: 9876543, UserMicros: 6543210, SystemMicros: 3333333, Periods: 1200, ThrottledPeriods: 17, ThrottledMicros: 45678}) {
+		t.Fatalf("cpu stat = %+v", parsed)
+	}
+	for name, counter := range map[string]string{
+		"leading dot":      ".force_idle_usec 0",
+		"trailing dot":     "core_sched. 0",
+		"consecutive dots": "core_sched..force_idle_usec 0",
+		"only dot":         ". 0",
+		"uppercase":        "core_sched.Force_idle_usec 0",
+		"hyphen":           "core-sched.force_idle_usec 0",
+		"dotted duplicate": "core_sched.force_idle_usec 1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			value := kernel + counter + "\n"
+			if got, parseErr := parseWorkerdCgroupCPUStat(value); got != (workerdCgroupCPUStat{}) || !errors.Is(parseErr, errWorkerdCgroupContract) {
+				t.Fatalf("parseWorkerdCgroupCPUStat(%q) = %+v, %v, want zero, contract error", value, got, parseErr)
+			}
+		})
+	}
+}
+
 func TestParseWorkerdCgroupCPUMaxRequiresExactFiniteTwoTokens(t *testing.T) {
 	for name, value := range map[string]string{
 		"minimum":   "1000 1000\n",
