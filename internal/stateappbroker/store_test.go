@@ -200,20 +200,28 @@ func TestPublicErrorRetainsFullOriginalAndRejectsUnknownProtoFields(t *testing.T
 	if got.Metadata["provider"] != "qualified-provider" {
 		t.Fatal("receipt aliases caller metadata")
 	}
-	for _, field := range []string{"message", "reason", "metadata-key", "metadata-value"} {
-		invalid := proto.Clone(error).(*v1.PublicError)
-		switch field {
-		case "message":
-			invalid.Message = "e\u0301"
-		case "reason":
-			invalid.Reason = "e\u0301"
-		case "metadata-key":
-			invalid.Metadata["e\u0301"] = "x"
-		case "metadata-value":
-			invalid.Metadata["provider"] = "e\u0301"
+	// The last two are rejected by canonical encoding; the NFC one would be
+	// rewritten with U+034F by x/text NFC.
+	for _, text := range []string{"e\u0301", "a" + strings.Repeat("\u0301", 31), "\u00e1" + strings.Repeat("\u0301", 30)} {
+		for _, field := range []string{"message", "reason", "metadata-key", "metadata-value"} {
+			invalid := proto.Clone(error).(*v1.PublicError)
+			switch field {
+			case "message":
+				invalid.Message = text
+			case "reason":
+				invalid.Reason = text
+			case "metadata-key":
+				invalid.Metadata[text] = "x"
+			case "metadata-value":
+				invalid.Metadata["provider"] = text
+			}
+			if _, err := errorValue(invalid); err == nil {
+				t.Fatalf("non-canonical %s %+q silently changed original PublicError", field, text)
+			}
 		}
-		if _, err := errorValue(invalid); err == nil {
-			t.Fatalf("non-NFC %s silently changed original PublicError", field)
+		d := decoder{}
+		if d.text(text); d.err == nil {
+			t.Fatalf("decoder.text(%+q) accepted text that canonical encoding rejects", text)
 		}
 	}
 	error.ProtoReflect().SetUnknown([]byte{0x40, 0x01})

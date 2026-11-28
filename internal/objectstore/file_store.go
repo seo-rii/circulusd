@@ -15,9 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
-	"golang.org/x/text/unicode/norm"
+	"github.com/hancomac/circulusd/internal/canonical"
 )
 
 const (
@@ -227,7 +226,7 @@ func (store *FileStore) objectRelPath(bucket Bucket, key string) (string, error)
 	default:
 		return "", ErrInvalidBucket
 	}
-	if key == "" || !utf8.ValidString(key) || norm.NFC.String(key) != key || len([]byte(key)) > maximumKeyBytes || strings.ContainsRune(key, '\\') || path.IsAbs(key) || path.Clean(key) != key {
+	if key == "" || !canonical.IsCanonicalText(key) || len([]byte(key)) > maximumKeyBytes || strings.ContainsRune(key, '\\') || path.IsAbs(key) || path.Clean(key) != key {
 		return "", ErrInvalidKey
 	}
 	for _, component := range strings.Split(key, "/") {

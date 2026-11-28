@@ -270,6 +270,8 @@ func TestAuthoritativeTurnRejectsInvalidInputAndRedactsStoreFailures(t *testing.
 	for _, body := range []string{
 		`{"messages":[]}`, `{"messages":[{"role":"assistant","content":"no"}]}`,
 		`{"messages":[{"role":"user","content":"e\u0301"}]}`,
+		`{"messages":[{"role":"user","content":"a` + strings.Repeat(`\u0301`, 31) + `"}]}`,
+		`{"messages":[{"role":"user","content":"\u00e1` + strings.Repeat(`\u0301`, 30) + `"}]}`,
 		`{"messages":[{"role":"user","content":"` + strings.Repeat("x", 4097) + `"}]}`,
 	} {
 		if response := postAdmission(handler, body); response.Code != http.StatusBadRequest || len(candidate.admissions) != 0 {

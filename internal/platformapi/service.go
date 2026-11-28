@@ -4,13 +4,11 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/idempotency"
 	"github.com/hancomac/circulusd/internal/identity"
 	"github.com/hancomac/circulusd/internal/publicsession"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -87,8 +85,7 @@ func (service *Service) CreateTurn(ctx context.Context, request CreateTurnReques
 	messages := make(canonical.Array, 0, len(request.Messages))
 	totalBytes := 0
 	for _, message := range request.Messages {
-		if message.Role != "user" || message.Content == "" || !utf8.ValidString(message.Content) ||
-			!norm.NFC.IsNormalString(message.Content) {
+		if message.Role != "user" || message.Content == "" || !canonical.IsCanonicalText(message.Content) {
 			return CreateTurnResult{}, ErrInvalidRequest
 		}
 		totalBytes += len(message.Content)
@@ -383,8 +380,7 @@ func validateStoredTurn(turn Turn, principal Principal, sessionID string, reques
 }
 
 func validateEventPayload(payload []byte, maximumBytes int) error {
-	if len(payload) == 0 || len(payload) > maximumBytes || !utf8.Valid(payload) ||
-		!norm.NFC.IsNormal(payload) {
+	if len(payload) == 0 || len(payload) > maximumBytes || !canonical.IsCanonicalText(string(payload)) {
 		return ErrInvalidRequest
 	}
 	return nil

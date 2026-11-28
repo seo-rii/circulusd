@@ -17,6 +17,7 @@ var (
 	ErrStoreConflict              = errors.New("secret: durable store conflict")
 	ErrStoreNotDurable            = errors.New("secret: store lacks required durability capabilities")
 	ErrStoreInUse                 = errors.New("secret: record has an active use lease")
+	ErrStoreUnavailable           = errors.New("secret: durable store unavailable")
 	ErrUseLeaseInvalid            = errors.New("secret: use lease is invalid")
 	ErrUseReleaseUnconfirmed      = errors.New("secret: use lease release is unconfirmed")
 	ErrRecoveryDenied             = errors.New("secret: recovery authority denied")
@@ -26,6 +27,7 @@ var (
 	ErrAuditNotDurable            = errors.New("secret: audit event is not durable")
 	ErrGatewayUnavailable         = errors.New("secret: gateway unavailable")
 	ErrGatewayFailed              = errors.New("secret: gateway dispatch failed")
+	ErrGatewayNotDispatched       = errors.New("secret: gateway request was definitely not dispatched")
 	ErrGatewayRecoveryUnconfirmed = errors.New("secret: gateway recovery is unconfirmed")
 	ErrSandboxUnavailable         = errors.New("secret: sandbox injector unavailable")
 	ErrSandboxFailed              = errors.New("secret: sandbox injection failed")
@@ -98,6 +100,13 @@ func (Record) MarshalJSON() ([]byte, error) {
 // AcquireReservedUse must revalidate and return material at most once. Get,
 // BeginUse, and AcquireReservedUse return caller-owned Value buffers even when
 // they also return an error; Service clears every returned buffer.
+//
+// Use leases are readers and rotation is the writer: any number of leases of
+// one secret version may be active at once, while replacing the record must
+// fail with ErrStoreInUse until every active lease has ended or completed
+// recovery, and every recovery hold has reached its HoldUntil. Sandbox leases
+// stay exclusive per (secret, InvocationID). HoldUseForRecovery keeps one
+// uncertain use pending for reconciliation without fencing other uses.
 type Store interface {
 	Capabilities() StoreCapabilities
 	Get(context.Context, string, string) (Record, error)
@@ -105,6 +114,7 @@ type Store interface {
 	ReserveUse(context.Context, ReserveUseRequest) (UseLease, error)
 	AcquireReservedUse(context.Context, AcquireReservedUseRequest) (Record, error)
 	EndUse(context.Context, UseLease) error
+	HoldUseForRecovery(context.Context, UseRecoveryHold) error
 	ValidateUseRecovery(context.Context, UseRecoveryBinding) error
 	CompleteUseRecovery(context.Context, UseRecoveryBinding) error
 	ListPendingUseRecoveries(context.Context, PendingUseRecoveryQuery) (PendingUseRecoveryPage, error)
@@ -158,6 +168,18 @@ type AcquireReservedUseRequest struct {
 	Lease           UseLease
 	Admission       UseAdmissionPermit
 }
+
+// UseRecoveryHold converts an active lease whose external outcome is
+// uncertain into a pending recovery that fences rotation only until HoldUntil.
+// HoldUntil is canonical UTC and never after Recovery.AuthorityExpiresAt.
+type UseRecoveryHold struct {
+	Lease     UseLease
+	Recovery  UseRecoveryBinding
+	HoldUntil time.Time
+}
+
+func (UseRecoveryHold) String() string   { return "use-recovery-hold<redacted>" }
+func (UseRecoveryHold) GoString() string { return "use-recovery-hold<redacted>" }
 
 type UseLease struct {
 	LeaseID  string
@@ -423,6 +445,10 @@ type GatewayDispatcher interface {
 	// credential retention. Recover must idempotently reconcile that exact
 	// binding; SafeToRelease is valid only after credential use is no longer
 	// uncertain. Implementations must not retain CredentialMaterial after return.
+	// A Dispatch error that wraps ErrGatewayNotDispatched asserts that no byte
+	// of the request or credential left the process, so the use is released at
+	// once; every other error leaves only that use pending recovery. Error text
+	// is never surfaced because it may echo credential material.
 	Capabilities() GatewayCapabilities
 	Dispatch(context.Context, GatewayDispatch, CredentialMaterial) (GatewayResponse, error)
 	Recover(context.Context, GatewayRecoveryDispatch) (GatewayRecoveryReceipt, error)
@@ -550,5 +576,8 @@ type Config struct {
 	MaximumTokenTTL      time.Duration
 	HandleTTL            time.Duration
 	RecoveryTimeout      time.Duration
-	ServiceBinding       string
+	// RecoveryHold bounds how long an uncertain gateway use fences rotation of
+	// its secret version; the hold also ends at the use's authority deadline.
+	RecoveryHold   time.Duration
+	ServiceBinding string
 }

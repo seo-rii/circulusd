@@ -22,11 +22,9 @@ import (
 	"sync"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/identity"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -576,7 +574,7 @@ func (client *Client) ClaimDispatchStart(
 		return ClaimDispatchStartResult{}, ErrInvalidRequest
 	}
 	for _, value := range []string{request.CommandID, claims.Operation} {
-		if value == "" || len(value) > 256 || !utf8.ValidString(value) || !norm.NFC.IsNormalString(value) {
+		if value == "" || len(value) > 256 || !canonical.IsCanonicalText(value) {
 			return ClaimDispatchStartResult{}, ErrInvalidRequest
 		}
 		for _, character := range value {
