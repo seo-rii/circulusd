@@ -30,6 +30,13 @@ type shard struct {
 	rssBytes                uint64
 	lastObservationSequence uint64
 	draining                bool
+	// drainDeadline is when Sweep force-recycles a draining shard that still
+	// has resident sessions. It is zero until a Sweep first sees it draining.
+	drainDeadline time.Time
+	// exited is the process's exit notification; retired is closed once the
+	// shard leaves the live map so its exit watcher can return.
+	exited  <-chan struct{}
+	retired chan struct{}
 }
 
 type launchPending struct {
@@ -48,6 +55,7 @@ type launchPending struct {
 
 type launchResult struct {
 	process ShardProcess
+	exited  <-chan struct{}
 	err     error
 }
 
@@ -99,6 +107,7 @@ type Manager struct {
 	releasedGenerations map[identity.ID]uint64
 	requestIdentities   map[identity.ID]requestIdentity
 	releaseCleanups     map[identity.ID]releaseCleanup
+	lostGenerations     map[identity.ID]uint64
 	pendingSessions     map[identity.ID]*launchPending
 	pendingScopes       map[string]*launchPending
 	pendingStops        map[shardProcessKey]*stopPending
@@ -109,7 +118,7 @@ type Manager struct {
 }
 
 func NewManager(launcher Launcher, limits Limits) (*Manager, error) {
-	if launcher == nil || limits.MaximumSessions <= 0 || limits.MemoryLimitBytes == 0 || limits.AdmissionMemoryWatermarkBytes == 0 || limits.AdmissionMemoryWatermarkBytes > limits.MemoryLimitBytes || limits.MaximumLifetime <= 0 {
+	if launcher == nil || limits.MaximumSessions <= 0 || limits.MemoryLimitBytes == 0 || limits.AdmissionMemoryWatermarkBytes == 0 || limits.AdmissionMemoryWatermarkBytes > limits.MemoryLimitBytes || limits.MaximumLifetime <= 0 || limits.DrainGracePeriod <= 0 {
 		return nil, ErrInvalidConfig
 	}
 	agentInstanceID, err := identity.New(identity.Process)
@@ -129,6 +138,7 @@ func NewManager(launcher Launcher, limits Limits) (*Manager, error) {
 		releasedGenerations: make(map[identity.ID]uint64),
 		requestIdentities:   make(map[identity.ID]requestIdentity),
 		releaseCleanups:     make(map[identity.ID]releaseCleanup),
+		lostGenerations:     make(map[identity.ID]uint64),
 		pendingSessions:     make(map[identity.ID]*launchPending),
 		pendingScopes:       make(map[string]*launchPending),
 		pendingStops:        make(map[shardProcessKey]*stopPending),
@@ -284,6 +294,10 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 				manager.mu.Unlock()
 				return Placement{}, ErrPlacementConflict
 			}
+			if manager.lostGenerations[request.SessionID] == request.PlacementGeneration {
+				manager.mu.Unlock()
+				return Placement{}, ErrShardLost
+			}
 			if existing, found := manager.placements[request.SessionID]; found {
 				existing.Replayed = true
 				manager.mu.Unlock()
@@ -292,6 +306,7 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 		}
 		if request.PlacementGeneration > latest {
 			oldIdentity := manager.requestIdentities[request.SessionID]
+			delete(manager.lostGenerations, request.SessionID)
 			manager.latestGenerations[request.SessionID] = request.PlacementGeneration
 			manager.requestIdentities[request.SessionID] = fingerprint
 			if existing, found := manager.placements[request.SessionID]; found {
@@ -307,7 +322,7 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 						oldShard.draining = true
 					}
 					if oldShard.draining && len(oldShard.sessions) == 0 {
-						delete(manager.shards, oldShard.spec.ShardID)
+						manager.removeShardLocked(oldShard)
 						pendingStop := manager.trackStopLocked(oldShard.spec, oldShard.process)
 						stopBeforePlacement = &trackedStop{
 							key: shardProcessKeyFor(oldShard.spec), pending: pendingStop,
@@ -349,11 +364,15 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 
 		candidates := make([]*shard, 0)
 		expiredStops := make([]trackedStop, 0)
-		for shardID, candidate := range manager.shards {
+		for _, candidate := range manager.shards {
+			if channelClosed(candidate.exited) {
+				expiredStops = append(expiredStops, manager.failShardLocked(candidate, "stop exited workerd shard"))
+				continue
+			}
 			if !request.Now.Before(candidate.spec.CreatedAt.Add(manager.limits.MaximumLifetime)) {
 				candidate.draining = true
 				if len(candidate.sessions) == 0 {
-					delete(manager.shards, shardID)
+					manager.removeShardLocked(candidate)
 					expiredStops = append(expiredStops, trackedStop{
 						key:     shardProcessKeyFor(candidate.spec),
 						pending: manager.trackStopLocked(candidate.spec, candidate.process),
@@ -375,15 +394,13 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 			candidates = append(candidates, candidate)
 		}
 		if len(expiredStops) > 0 {
+			// Stops are only started here. A stop in this request's scope is
+			// joined by the prior-generation barrier on the next pass, so its
+			// failure still fails this Acquire; a stop in an unrelated scope
+			// never does, and is retried by its own scope or by Sweep.
 			manager.mu.Unlock()
-			var stopErr error
 			for _, stop := range expiredStops {
-				if err := manager.executeTrackedStop(ctx, stop); err != nil {
-					stopErr = errors.Join(stopErr, err)
-				}
-			}
-			if stopErr != nil {
-				return Placement{}, stopErr
+				manager.startTrackedStop(stop)
 			}
 			continue
 		}
@@ -577,6 +594,8 @@ func (manager *Manager) waitForLaunch(ctx context.Context, pending *launchPendin
 		claimErr = ErrPlacementConflict
 	} else if pending.spec.ScopeKey == "" || manager.shards[pending.spec.ShardID] != nil || manager.placements[claim.request.SessionID] != (Placement{}) {
 		claimErr = ErrInvalidConfig
+	} else if channelClosed(pending.result.exited) {
+		claimErr = fmt.Errorf("launch workerd shard: %w: process exited before placement", ErrShardLost)
 	}
 	if claimErr != nil {
 		if pending.waiters == 0 {
@@ -598,11 +617,14 @@ func (manager *Manager) waitForLaunch(ctx context.Context, pending *launchPendin
 		ShardID:             pending.spec.ShardID, WorkerID: claim.workerID,
 		Profile: claim.request.Profile, AdmittedAt: claim.request.Now,
 	}
-	manager.shards[pending.spec.ShardID] = &shard{
+	adopted := &shard{
 		spec: pending.spec, process: pending.result.process,
 		sessions:               map[identity.ID]Placement{claim.request.SessionID: placement},
 		estimatedResidentBytes: claim.request.EstimatedMemoryBytes,
+		exited:                 pending.result.exited,
+		retired:                make(chan struct{}),
 	}
+	manager.shards[pending.spec.ShardID] = adopted
 	manager.placements[claim.request.SessionID] = placement
 	pending.adopted = true
 	if manager.retryShardIDs[pending.spec.ScopeKey] == pending.spec.ShardID {
@@ -612,6 +634,7 @@ func (manager *Manager) waitForLaunch(ctx context.Context, pending *launchPendin
 	claim.placement = placement
 	claim.adopted = true
 	manager.mu.Unlock()
+	go manager.watchShardExit(adopted)
 	return nil
 }
 
@@ -651,6 +674,7 @@ func (manager *Manager) runLaunch(pending *launchPending) {
 		}
 	}
 	outcomeErr := launchErr
+	var exited <-chan struct{}
 	if processIsNil {
 		if outcomeErr == nil {
 			outcomeErr = ErrInvalidConfig
@@ -659,9 +683,11 @@ func (manager *Manager) runLaunch(pending *launchPending) {
 		processID := process.ID()
 		processAgentInstanceID := process.AgentInstanceID()
 		processShardGeneration := process.ShardGeneration()
+		exited = process.Exited()
 		if processID != pending.spec.ShardID ||
 			processAgentInstanceID != pending.spec.AgentInstanceID ||
-			processShardGeneration != pending.spec.ShardGeneration {
+			processShardGeneration != pending.spec.ShardGeneration ||
+			exited == nil {
 			if outcomeErr == nil {
 				outcomeErr = ErrInvalidConfig
 			} else if !errors.Is(outcomeErr, ErrInvalidConfig) {
@@ -679,7 +705,7 @@ func (manager *Manager) runLaunch(pending *launchPending) {
 			outcomeErr = context.Canceled
 			rejectedProcess = process
 		} else {
-			pending.result = launchResult{process: process}
+			pending.result = launchResult{process: process, exited: exited}
 			pending.finished = true
 			close(pending.done)
 			manager.mu.Unlock()
@@ -743,6 +769,9 @@ func (manager *Manager) Release(ctx context.Context, request ReleaseRequest) err
 	placement, found := manager.placements[request.SessionID]
 	if !found {
 		manager.releasedGenerations[request.SessionID] = request.PlacementGeneration
+		if manager.lostGenerations[request.SessionID] == request.PlacementGeneration {
+			delete(manager.lostGenerations, request.SessionID)
+		}
 		cleanup, cleanupFound := manager.releaseCleanups[request.SessionID]
 		if cleanupFound && cleanup.placementGeneration == request.PlacementGeneration {
 			if pending := manager.pendingStops[cleanup.key]; pending != nil {
@@ -769,7 +798,7 @@ func (manager *Manager) Release(ctx context.Context, request ReleaseRequest) err
 			currentShard.draining = true
 		}
 		if currentShard.draining && len(currentShard.sessions) == 0 {
-			delete(manager.shards, currentShard.spec.ShardID)
+			manager.removeShardLocked(currentShard)
 			stop = &trackedStop{
 				key:     shardProcessKeyFor(currentShard.spec),
 				pending: manager.trackStopLocked(currentShard.spec, currentShard.process),
@@ -825,7 +854,7 @@ func (manager *Manager) Observe(observation ShardObservation) error {
 	}
 	var stop *trackedStop
 	if current.draining && len(current.sessions) == 0 {
-		delete(manager.shards, observation.ShardID)
+		manager.removeShardLocked(current)
 		stop = &trackedStop{
 			key:     shardProcessKeyFor(current.spec),
 			pending: manager.trackStopLocked(current.spec, current.process),
@@ -893,7 +922,7 @@ func (manager *Manager) Shutdown(ctx context.Context) error {
 	newStops := make(map[shardProcessKey]struct{}, len(shardIDs))
 	for _, shardID := range shardIDs {
 		current := manager.shards[shardID]
-		delete(manager.shards, shardID)
+		manager.removeShardLocked(current)
 		for sessionID := range current.sessions {
 			delete(manager.placements, sessionID)
 		}
@@ -1024,6 +1053,204 @@ func (manager *Manager) executeTrackedStop(ctx context.Context, stop trackedStop
 			return fmt.Errorf("%s: %w", stop.reason, err)
 		}
 		return nil
+	}
+}
+
+// removeShardLocked takes one shard out of the live routing map and releases
+// its exit watcher. Process ownership must move into pendingStops by the
+// caller. manager.mu must be held by the caller.
+func (manager *Manager) removeShardLocked(current *shard) {
+	if manager.shards[current.spec.ShardID] == current {
+		delete(manager.shards, current.spec.ShardID)
+	}
+	if current.retired != nil && !channelClosed(current.retired) {
+		close(current.retired)
+	}
+}
+
+// failShardLocked removes a shard that can no longer serve its resident
+// sessions: its process exited, or its drain deadline passed. Every resident
+// placement generation is fenced as lost, so a replayed Acquire fails closed
+// instead of resolving to a dead or recycled process, and a Release of that
+// generation joins the shard's cleanup. manager.mu must be held by the caller.
+func (manager *Manager) failShardLocked(current *shard, reason string) trackedStop {
+	manager.removeShardLocked(current)
+	key := shardProcessKeyFor(current.spec)
+	for sessionID, placement := range current.sessions {
+		if manager.placements[sessionID] == placement {
+			delete(manager.placements, sessionID)
+		}
+		manager.lostGenerations[sessionID] = placement.PlacementGeneration
+		manager.releaseCleanups[sessionID] = releaseCleanup{
+			placementGeneration: placement.PlacementGeneration,
+			key:                 key,
+		}
+	}
+	current.sessions = map[identity.ID]Placement{}
+	current.estimatedResidentBytes = 0
+	return trackedStop{
+		key:     key,
+		pending: manager.trackStopLocked(current.spec, current.process),
+		reason:  reason,
+	}
+}
+
+// watchShardExit fails one adopted shard as soon as its process reports an
+// exit, unless the shard already left the live map for another reason.
+func (manager *Manager) watchShardExit(current *shard) {
+	select {
+	case <-current.retired:
+		return
+	case <-current.exited:
+	}
+	manager.mu.Lock()
+	if manager.closed || manager.shards[current.spec.ShardID] != current {
+		manager.mu.Unlock()
+		return
+	}
+	stop := manager.failShardLocked(current, "stop exited workerd shard")
+	manager.mu.Unlock()
+	manager.startTrackedStop(stop)
+}
+
+// Sweep applies lifetime and drain policy without waiting for an Acquire. It
+// marks shards past MaximumLifetime as draining, stops draining shards with no
+// resident sessions, force-recycles draining shards whose DrainGracePeriod
+// has elapsed (their resident placements fail with ErrShardLost), fails shards
+// whose process exited, and retries retryable cleanup failures. now is the
+// caller's clock and must not be zero. Sweep waits for the stops it started.
+func (manager *Manager) Sweep(ctx context.Context, now time.Time) error {
+	if manager == nil || ctx == nil || now.IsZero() {
+		return ErrInvalidRequest
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	manager.mu.Lock()
+	if manager.closed {
+		manager.mu.Unlock()
+		return ErrManagerClosed
+	}
+	shardIDs := make([]string, 0, len(manager.shards))
+	for shardID := range manager.shards {
+		shardIDs = append(shardIDs, shardID)
+	}
+	sort.Strings(shardIDs)
+	stops := make([]trackedStop, 0)
+	for _, shardID := range shardIDs {
+		current := manager.shards[shardID]
+		if channelClosed(current.exited) {
+			stops = append(stops, manager.failShardLocked(current, "stop exited workerd shard"))
+			continue
+		}
+		expiry := current.spec.CreatedAt.Add(manager.limits.MaximumLifetime)
+		if !now.Before(expiry) {
+			current.draining = true
+			if forced := expiry.Add(manager.limits.DrainGracePeriod); current.drainDeadline.IsZero() || forced.Before(current.drainDeadline) {
+				current.drainDeadline = forced
+			}
+		}
+		if !current.draining {
+			continue
+		}
+		if current.drainDeadline.IsZero() {
+			current.drainDeadline = now.Add(manager.limits.DrainGracePeriod)
+		}
+		if len(current.sessions) == 0 {
+			manager.removeShardLocked(current)
+			stops = append(stops, trackedStop{
+				key:     shardProcessKeyFor(current.spec),
+				pending: manager.trackStopLocked(current.spec, current.process),
+				reason:  "stop drained workerd shard",
+			})
+			continue
+		}
+		if !now.Before(current.drainDeadline) {
+			stops = append(stops, manager.failShardLocked(current, "force-recycle draining workerd shard"))
+		}
+	}
+	scheduled := make(map[shardProcessKey]struct{}, len(stops))
+	for _, stop := range stops {
+		scheduled[stop.key] = struct{}{}
+	}
+	retryKeys := make([]shardProcessKey, 0)
+	for key, pending := range manager.pendingStops {
+		if _, found := scheduled[key]; found || !channelClosed(pending.done) || pending.err == nil || pending.terminal {
+			continue
+		}
+		retryKeys = append(retryKeys, key)
+	}
+	sort.Slice(retryKeys, func(left, right int) bool {
+		if retryKeys[left].shardID != retryKeys[right].shardID {
+			return retryKeys[left].shardID < retryKeys[right].shardID
+		}
+		return retryKeys[left].shardGeneration < retryKeys[right].shardGeneration
+	})
+	for _, key := range retryKeys {
+		previous := manager.pendingStops[key]
+		pending, fresh := manager.selectStopEpochLocked(previous.spec, previous.process, false)
+		if pending == nil || !fresh {
+			continue
+		}
+		stops = append(stops, trackedStop{key: key, pending: pending, reason: "retry failed workerd shard stop"})
+	}
+	manager.mu.Unlock()
+
+	for _, stop := range stops {
+		manager.startTrackedStop(stop)
+	}
+	var stopErr error
+	for _, stop := range stops {
+		if err := manager.executeTrackedStop(ctx, stop); err != nil {
+			stopErr = errors.Join(stopErr, err)
+			if ctx.Err() != nil {
+				break
+			}
+		}
+	}
+	return stopErr
+}
+
+// RunSweeper calls Sweep once per tick, using each tick's value as the clock,
+// until ctx is done, ticks is closed, or the Manager shuts down. A production
+// caller passes time.Ticker.C; tests inject their own ticks. Sweep errors
+// other than shutdown are passed to report, which may be nil, and the loop
+// keeps running so one failed cleanup never stops later sweeps.
+func (manager *Manager) RunSweeper(ctx context.Context, ticks <-chan time.Time, report func(error)) error {
+	if manager == nil || ctx == nil || ticks == nil {
+		return ErrInvalidRequest
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case now, ok := <-ticks:
+			if !ok {
+				return nil
+			}
+			err := manager.Sweep(ctx, now)
+			if errors.Is(err, ErrManagerClosed) {
+				return err
+			}
+			if err != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil && report != nil {
+				report(err)
+			}
+		}
+	}
+}
+
+func channelClosed(channel <-chan struct{}) bool {
+	if channel == nil {
+		return false
+	}
+	select {
+	case <-channel:
+		return true
+	default:
+		return false
 	}
 }
 

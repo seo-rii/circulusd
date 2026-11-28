@@ -104,6 +104,8 @@ func (process *controlledStopProcess) ShardGeneration() ShardGeneration {
 	return process.shardGeneration
 }
 
+func (*controlledStopProcess) Exited() <-chan struct{} { return neverExitedShard }
+
 func (process *controlledStopProcess) Stop(ctx context.Context) error {
 	process.mu.Lock()
 	process.calls++
@@ -218,6 +220,8 @@ func (process *parallelStopProcess) AgentInstanceID() identity.ID { return proce
 
 func (process *parallelStopProcess) ShardGeneration() ShardGeneration { return process.shardGeneration }
 
+func (*parallelStopProcess) Exited() <-chan struct{} { return neverExitedShard }
+
 func (process *parallelStopProcess) Stop(ctx context.Context) error {
 	process.launcher.entered <- process.id
 	select {
@@ -264,7 +268,7 @@ func TestManagerShutdownFencesAndDrainsAnInflightLaunch(t *testing.T) {
 	launcher := &fakeLauncher{startGate: make(chan struct{})}
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 4, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := baseRequest(t, "shutdown-tenant", "shutdown-session", 1, time.Unix(2_000_001_000, 0).UTC())
 
@@ -306,7 +310,7 @@ func TestManagerCanceledLastClaimAfterCompletedLaunchTransfersOneStopEpoch(t *te
 	launcher := &controlledStopLauncher{process: process}
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 4, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := baseRequest(t, "completed-cancel-tenant", "completed-cancel-session", 1, time.Unix(2_000_001_025, 0).UTC())
 	pending := registerUnadoptedLaunch(t, manager, request)
@@ -347,7 +351,7 @@ func TestManagerShutdownClaimsFinishedUnadoptedLaunch(t *testing.T) {
 	launcher := &controlledStopLauncher{process: process}
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 4, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := baseRequest(t, "shutdown-pending-tenant", "shutdown-pending-session", 1, time.Unix(2_000_001_050, 0).UTC())
 	pending := registerUnadoptedLaunch(t, manager, request)
@@ -375,7 +379,7 @@ func TestManagerLateLaunchClaimJoinsShutdownStopEpoch(t *testing.T) {
 	launcher := &controlledStopLauncher{process: process}
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 4, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := baseRequest(t, "late-claim-tenant", "late-claim-session", 1, time.Unix(2_000_001_075, 0).UTC())
 	pending := registerUnadoptedLaunch(t, manager, request)
@@ -398,7 +402,7 @@ func TestManagerConcurrentShutdownStopsEveryShardExactlyOnce(t *testing.T) {
 	launcher := &fakeLauncher{}
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	now := time.Unix(2_000_001_100, 0).UTC()
 	for index, seed := range []string{"a", "b", "c"} {
@@ -439,7 +443,7 @@ func TestManagerShutdownCanResumeAfterWaitingContextExpires(t *testing.T) {
 	launcher := &fakeLauncher{startGate: make(chan struct{})}
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 4, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := baseRequest(t, "retry-tenant", "retry-session", 1, time.Unix(2_000_001_200, 0).UTC())
 	acquireResult := make(chan error, 1)
@@ -472,7 +476,7 @@ func TestManagerShutdownWaitsForAConcurrentReleaseStop(t *testing.T) {
 	process := &controlledStopProcess{stopEntered: make(chan struct{}), stopGate: stopGate}
 	manager := mustManager(t, &controlledStopLauncher{process: process}, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := dedicatedRequest(t, "release-race", time.Unix(2_000_001_300, 0).UTC())
 	mustAcquire(t, manager, request)
@@ -506,7 +510,7 @@ func TestManagerShutdownRetriesAnUncertainEarlierStop(t *testing.T) {
 	process := &controlledStopProcess{failures: 1}
 	manager := mustManager(t, &controlledStopLauncher{process: process}, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := dedicatedRequest(t, "stop-retry", time.Unix(2_000_001_400, 0).UTC())
 	mustAcquire(t, manager, request)
@@ -527,7 +531,7 @@ func TestManagerReleaseRetriesACompletedRetryableCleanupInANewEpoch(t *testing.T
 	process := &controlledStopProcess{failures: 1}
 	manager := mustManager(t, &controlledStopLauncher{process: process}, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := dedicatedRequest(t, "release-epoch-retry", time.Unix(2_000_001_410, 0).UTC())
 	mustAcquire(t, manager, request)
@@ -568,7 +572,7 @@ func TestManagerReleaseCancellationOnlyCancelsWaitAndShutdownJoinsStop(t *testin
 	process := &controlledStopProcess{stopEntered: make(chan struct{}), stopGate: stopGate}
 	manager := mustManager(t, &controlledStopLauncher{process: process}, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := dedicatedRequest(t, "release-cancel", time.Unix(2_000_001_450, 0).UTC())
 	mustAcquire(t, manager, request)
@@ -610,7 +614,7 @@ func TestManagerRepeatedReleaseJoinsTheSameCleanupEpoch(t *testing.T) {
 	process := &controlledStopProcess{stopEntered: make(chan struct{}), stopGate: stopGate}
 	manager := mustManager(t, &controlledStopLauncher{process: process}, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := dedicatedRequest(t, "repeat-release", time.Unix(2_000_001_452, 0).UTC())
 	mustAcquire(t, manager, request)
@@ -648,7 +652,7 @@ func TestManagerCanceledReleaseWaiterDoesNotSplitAnInflightEpoch(t *testing.T) {
 	}
 	manager := mustManager(t, &controlledStopLauncher{process: process}, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := dedicatedRequest(t, "cancel-inflight-epoch", time.Unix(2_000_001_453, 0).UTC())
 	mustAcquire(t, manager, request)
@@ -690,7 +694,7 @@ func TestManagerConcurrentLateReleaseCallersShareOneFreshRetryEpoch(t *testing.T
 	}
 	manager := mustManager(t, &controlledStopLauncher{process: process}, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := dedicatedRequest(t, "concurrent-late-retry", time.Unix(2_000_001_453, 0).UTC())
 	mustAcquire(t, manager, request)
@@ -752,7 +756,7 @@ func TestManagerTerminalCleanupIsReplayedWithoutAnotherStopEpoch(t *testing.T) {
 	launcher := &controlledStopLauncher{process: process}
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := dedicatedRequest(t, "terminal-cleanup", time.Unix(2_000_001_454, 0).UTC())
 	mustAcquire(t, manager, request)
@@ -802,7 +806,7 @@ func TestManagerClassifiesTerminalCleanupOutsideItsMutex(t *testing.T) {
 	process := &controlledStopProcess{failures: 10}
 	manager := mustManager(t, &controlledStopLauncher{process: process}, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	terminalErr := &mutexObservingTerminalError{manager: manager, result: make(chan bool, 1)}
 	process.failureErr = terminalErr
@@ -832,7 +836,7 @@ func TestManagerShutdownCancellationOnlyCancelsWaitForSameStopEpoch(t *testing.T
 	process := &controlledStopProcess{stopEntered: make(chan struct{}), stopGate: stopGate}
 	manager := mustManager(t, &controlledStopLauncher{process: process}, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	mustAcquire(t, manager, dedicatedRequest(t, "shutdown-cancel", time.Unix(2_000_001_455, 0).UTC()))
 
@@ -866,7 +870,7 @@ func TestManagerShutdownStartsIndependentShardStopsBeforeWaiting(t *testing.T) {
 	defer launcher.releaseStops()
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	now := time.Unix(2_000_001_460, 0).UTC()
 	for index, seed := range []string{"parallel-a", "parallel-b", "parallel-c"} {
@@ -913,7 +917,7 @@ func TestManagerShutdownRetriesOnlyRetryableEpochsBeforeDeterministicJoin(t *tes
 	launcher := &controlledStopSequenceLauncher{processes: []*controlledStopProcess{terminal, firstRetryable, secondRetryable}}
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	now := time.Unix(2_000_001_462, 0).UTC()
 	terminalRequest := dedicatedRequest(t, "mixed-terminal", now)
@@ -972,7 +976,7 @@ func TestManagerShutdownJoinsParallelStopErrorsInShardGenerationOrder(t *testing
 	defer launcher.releaseStops()
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	now := time.Unix(2_000_001_465, 0).UTC()
 	shardIDs := make([]string, 0, 3)
@@ -1012,7 +1016,7 @@ func TestManagerReplacementRetriesPriorUncertainShardGenerationCleanup(t *testin
 	launcher := &controlledStopLauncher{process: process}
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := dedicatedRequest(t, "generation-fence", time.Unix(2_000_001_470, 0).UTC())
 	first := mustAcquire(t, manager, request)
@@ -1058,7 +1062,7 @@ func TestManagerShutdownRetriesAbandonedLaunchCleanupFailure(t *testing.T) {
 	defer launcher.releaseStart()
 	manager := mustManager(t, launcher, Limits{
 		MaximumSessions: 1, MemoryLimitBytes: 1_000,
-		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour,
+		AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Hour, DrainGracePeriod: time.Minute,
 	})
 	request := dedicatedRequest(t, "abandoned-cleanup", time.Unix(2_000_001_480, 0).UTC())
 	acquireCtx, cancelAcquire := context.WithCancel(context.Background())

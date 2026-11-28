@@ -3188,3 +3188,35 @@ func TestWorkerdLauncherHoldsNoLockAcrossIdentityCaptureAndClose(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerdShardHandleExitedClosesOnNaturalProcessExit(t *testing.T) {
+	t.Parallel()
+	if exited := (*WorkerdShardHandle)(nil).Exited(); exited != nil {
+		t.Fatal("nil handle reported an exit channel")
+	}
+	process := newFakeWorkerdProcess(431, true)
+	starter := &recordingWorkerdStarter{processes: []*fakeWorkerdProcess{process}}
+	_, launcher := newWorkerdLauncherFixture(t, starter, WorkerdReadinessProbeFunc(func(context.Context, WorkerdProcessInfo) error { return nil }))
+	closeWorkerdLauncherForTest(t, launcher)
+	handle, err := launcher.Ensure(context.Background(), WorkerdEnsureRequest{
+		AgentInstanceID: workerdTestAgentInstanceID(0), ShardID: "exit-notification", ShardGeneration: 1,
+	})
+	if err != nil {
+		t.Fatalf("Ensure() error = %v", err)
+	}
+	exited := handle.Exited()
+	if exited == nil {
+		t.Fatal("Exited() = nil for a published generation")
+	}
+	select {
+	case <-exited:
+		t.Fatal("Exited() closed while the process was running")
+	default:
+	}
+	process.finishGroup(errors.New("test: process was OOM-killed"))
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Exited() did not close after the process exited")
+	}
+}

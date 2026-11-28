@@ -59,6 +59,7 @@ func TestWorkerdManagerLauncherSnapshotsAndForwardsOnlyFixedArguments(t *testing
 		AgentInstanceID: processID,
 		ShardID:         "manager-adapter-shard",
 		ShardGeneration: 17,
+		Profile:         managerAdapterHostProfile,
 	}
 	handle := newManagerAdapterHandle(spec.AgentInstanceID, spec.ShardID, spec.ShardGeneration)
 	lowLevel := &managerAdapterRecordingEnsurer{handle: handle}
@@ -111,6 +112,7 @@ func TestWorkerdManagerLauncherReturnsMismatchedHandleForManagerCleanup(t *testi
 		AgentInstanceID: newManagerAdapterIdentity(t, identity.Process),
 		ShardID:         "adapter-mismatch",
 		ShardGeneration: 23,
+		Profile:         managerAdapterHostProfile,
 	}
 	for name, handle := range map[string]*WorkerdShardHandle{
 		"agent instance": newManagerAdapterHandle(newManagerAdapterIdentity(t, identity.Process), spec.ShardID, spec.ShardGeneration),
@@ -163,6 +165,29 @@ func TestWorkerdManagerLauncherRejectsInvalidManagerOwnedIdentityBeforeEnsure(t 
 	}
 }
 
+func TestWorkerdManagerLauncherRefusesUnsupportedOuterIsolationBeforeEnsure(t *testing.T) {
+	processID := newManagerAdapterIdentity(t, identity.Process)
+	for _, isolation := range []OuterIsolation{"", IsolationNSJail, IsolationDocker, IsolationFirecracker} {
+		t.Run(string(isolation), func(t *testing.T) {
+			lowLevel := &managerAdapterRecordingEnsurer{handle: newManagerAdapterHandle(processID, "isolated", 1)}
+			launcher, err := newWorkerdManagerLauncher(lowLevel, []string{"serve"})
+			if err != nil {
+				t.Fatalf("newWorkerdManagerLauncher() error = %v", err)
+			}
+			process, err := launcher.Start(context.Background(), ShardSpec{
+				AgentInstanceID: processID, ShardID: "isolated", ShardGeneration: 1,
+				Profile: PlacementProfile{ProcessScope: ScopeSession, OuterIsolation: isolation},
+			})
+			if process != nil || !errors.Is(err, ErrUnsupportedOuterIsolation) {
+				t.Fatalf("Start(%q) = %#v, %v, want nil/ErrUnsupportedOuterIsolation", isolation, process, err)
+			}
+			if requests := lowLevel.recordedRequests(); len(requests) != 0 {
+				t.Fatalf("unsupported isolation reached Ensure: %#v", requests)
+			}
+		})
+	}
+}
+
 func TestWorkerdManagerLauncherRejectsNilAndTypedNilLowLevelLauncher(t *testing.T) {
 	var concrete *WorkerdProcessLauncher
 	if launcher, err := NewWorkerdManagerLauncher(concrete, []string{"serve"}); launcher != nil || !errors.Is(err, ErrInvalidConfig) {
@@ -184,6 +209,7 @@ func TestWorkerdManagerLauncherPropagatesEnsureResult(t *testing.T) {
 		AgentInstanceID: newManagerAdapterIdentity(t, identity.Process),
 		ShardID:         "ensure-error",
 		ShardGeneration: 3,
+		Profile:         managerAdapterHostProfile,
 	}
 	if process, err := launcher.Start(context.Background(), spec); process != nil || !errors.Is(err, errManagerAdapterEnsure) {
 		t.Fatalf("Start() = %#v, %v, want exact Ensure error", process, err)
@@ -202,6 +228,7 @@ func TestWorkerdManagerLauncherCanceledContextDoesNotReachEnsure(t *testing.T) {
 		AgentInstanceID: newManagerAdapterIdentity(t, identity.Process),
 		ShardID:         "canceled-before-ensure",
 		ShardGeneration: 5,
+		Profile:         managerAdapterHostProfile,
 	}
 	if process, err := launcher.Start(ctx, spec); process != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("Start(canceled) = %#v, %v, want nil/context.Canceled", process, err)
@@ -231,6 +258,7 @@ func TestWorkerdManagerLauncherConcurrentStartsUseUnaliasedArgumentsAndDoNotSeri
 				AgentInstanceID: processID,
 				ShardID:         "concurrent-shard-" + string(rune('a'+index)),
 				ShardGeneration: ShardGeneration(index + 1),
+				Profile:         managerAdapterHostProfile,
 			})
 			results <- startErr
 		}()
@@ -269,6 +297,8 @@ func TestWorkerdManagerLauncherConcurrentStartsUseUnaliasedArgumentsAndDoNotSeri
 }
 
 type managerAdapterContextKey struct{}
+
+var managerAdapterHostProfile = PlacementProfile{ProcessScope: ScopeShared, OuterIsolation: IsolationNone}
 
 func newManagerAdapterIdentity(t *testing.T, kind identity.Kind) identity.ID {
 	t.Helper()

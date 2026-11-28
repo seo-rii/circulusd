@@ -65,7 +65,9 @@ const (
 // cgroup boundary because every observation carries a complete cgroup sample.
 // HistoryCapacity bounds the shards with a pending launch, a tracked process
 // group, or an unreleased cgroup allocation, and separately the retired
-// generations remembered for idle shards.
+// generations remembered for idle shards. StopGracePeriod is how long a
+// requested stop waits after SIGTERM before forcing termination: SIGKILL to the
+// process group, or cgroup.kill when the cgroup boundary is configured.
 type WorkerdLauncherConfig struct {
 	ExecutablePath string
 	// Executable optionally supplies an already-opened verified executable
@@ -1214,6 +1216,9 @@ func (launcher *WorkerdProcessLauncher) beginWorkerdStop(instance *workerdInstan
 		// the observer exit. Launcher close performs the final join.
 		instance.cancelObserver()
 		if instance.cgroup != nil {
+			if !forceKill {
+				launcher.awaitGracefulWorkerdExit(instance)
+			}
 			cleanupErr := instance.cgroup.destroy(context.Background())
 			destroyed := instance.cgroup.destroyedState()
 			if cleanupErr != nil && destroyed {
@@ -1325,6 +1330,31 @@ func (launcher *WorkerdProcessLauncher) beginWorkerdStop(instance *workerdInstan
 		close(stop.done)
 	}()
 	return stop
+}
+
+// awaitGracefulWorkerdExit gives a cgroup-bound generation StopGracePeriod to
+// exit after SIGTERM before cgroup.kill. The signal goes through the owned
+// pidfd, so it never reaches a recycled PID. Any failure only skips the grace
+// window: cgroup.kill stays the authoritative termination.
+func (launcher *WorkerdProcessLauncher) awaitGracefulWorkerdExit(instance *workerdInstance) {
+	identityOwner := instance.processIdentity
+	if identityOwner == nil || launcher.stopGracePeriod <= 0 {
+		return
+	}
+	select {
+	case <-instance.exitDone:
+		return
+	default:
+	}
+	if err := identityOwner.kill(syscall.SIGTERM); err != nil {
+		return
+	}
+	timer := time.NewTimer(launcher.stopGracePeriod)
+	defer timer.Stop()
+	select {
+	case <-instance.exitDone:
+	case <-timer.C:
+	}
 }
 
 func (launcher *WorkerdProcessLauncher) waitWorkerdStop(ctx context.Context, stop *workerdStopOperation) error {
@@ -1595,6 +1625,15 @@ func (handle *WorkerdShardHandle) ShardGeneration() ShardGeneration {
 		return 0
 	}
 	return handle.instance.key.generation
+}
+
+// Exited implements ShardProcess. The channel closes once this generation's
+// process leader has exited, whether it was stopped, crashed, or OOM-killed.
+func (handle *WorkerdShardHandle) Exited() <-chan struct{} {
+	if handle == nil || handle.instance == nil {
+		return nil
+	}
+	return handle.instance.exitDone
 }
 
 // PID returns the process leader PID captured at start.

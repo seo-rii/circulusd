@@ -23,6 +23,10 @@ var (
 	ErrStaleObservation         = errors.New("agent: stale shard observation identity")
 	ErrStaleObservationSequence = errors.New("agent: stale shard observation sequence")
 	ErrManagerClosed            = errors.New("agent: manager is shut down")
+	// ErrShardLost reports that a placement generation's shard exited or was
+	// force-recycled while the session was resident. The generation is never
+	// re-admitted; the caller must acquire a newer placement generation.
+	ErrShardLost = errors.New("agent: placement shard exited or was recycled")
 )
 
 // ErrTerminalShardCleanup marks a cleanup result whose process ownership has
@@ -73,6 +77,10 @@ type Limits struct {
 	MemoryLimitBytes              uint64
 	AdmissionMemoryWatermarkBytes uint64
 	MaximumLifetime               time.Duration
+	// DrainGracePeriod bounds how long a draining shard (expired, OOM-observed,
+	// or under memory pressure) keeps resident sessions. Once it elapses,
+	// Sweep force-recycles the shard and its resident placements are lost.
+	DrainGracePeriod time.Duration
 }
 
 type PlacementRequest struct {
@@ -125,6 +133,10 @@ type ShardProcess interface {
 	// ErrTerminalShardCleanup marks an error for released or quarantined
 	// ownership that must be replayed without another cleanup side effect.
 	Stop(context.Context) error
+	// Exited returns a non-nil channel that is closed once the process can no
+	// longer serve requests for any reason, including a crash or an OOM kill.
+	// The Manager reads it once per launch, outside its mutex.
+	Exited() <-chan struct{}
 }
 
 type Launcher interface {
