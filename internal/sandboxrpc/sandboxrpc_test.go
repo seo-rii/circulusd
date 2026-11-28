@@ -1239,6 +1239,58 @@ func TestSandboxWireRejectsWrongVersionMissingAndExpiredDeadline(t *testing.T) {
 	}
 }
 
+func TestPrepareRequestHonoursCallerDeadlineWithinProtocolBound(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		caller time.Duration
+		want   time.Duration
+	}{
+		{name: "no caller deadline", want: defaultRequestTimeout},
+		{name: "short caller deadline", caller: 5 * time.Second, want: 5 * time.Second},
+		{name: "caller deadline beyond default", caller: 2 * time.Minute, want: 2 * time.Minute},
+		{name: "caller deadline beyond protocol bound", caller: 10 * time.Minute, want: maximumRPCDeadline},
+	}
+	for index, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			if test.caller > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, test.caller)
+				defer cancel()
+			}
+			before := time.Now()
+			prepared, _, err := prepareRequest(ctx, validSpawnRequest("caller-deadline-"+string(rune('a'+index)), "deadline-invocat"))
+			after := time.Now()
+			if err != nil {
+				t.Fatalf("prepareRequest() error = %v", err)
+			}
+			wire := time.UnixMilli(int64(prepared.(*v1.SpawnProcessRequest).GetMeta().GetDeadlineUnixMs()))
+			if lower := before.Add(test.want).Add(-time.Second); wire.Before(lower) {
+				t.Fatalf("wire deadline = %v, want at least %v", wire.Sub(before), test.want-time.Second)
+			}
+			if upper := after.Add(test.want); wire.After(upper) {
+				t.Fatalf("wire deadline = %v after preparation, want at most %v", wire.Sub(after), test.want)
+			}
+		})
+	}
+}
+
+func TestSandboxServerAcceptsCallerDeadlineBeyondProtocolBound(t *testing.T) {
+	t.Parallel()
+
+	server, client, runner := startTestTransport(t)
+	defer server.Close()
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	if _, err := client.Spawn(ctx, validSpawnRequest("long-caller-dl01", "long-deadline-iv")); err != nil {
+		t.Fatalf("Spawn() with a caller deadline beyond the protocol bound error = %v", err)
+	}
+	nextFakeProcess(t, runner).Complete(sandboxd.RunResult{ExitCode: 0})
+}
+
 func TestSandboxWireRejectsOversizedRequest(t *testing.T) {
 	t.Parallel()
 
