@@ -10,11 +10,16 @@ import {
 import { workspaceError } from "./errors.ts";
 import {
   WORKSPACE_COMMAND_SCHEMA_VERSION,
+  WORKSPACE_HOT_RETENTION,
   WORKSPACE_STATE_SCHEMA_VERSION,
   type AcquireWriteLeaseCommand,
   type ApplyWorkspaceCommandResult,
   type CreateWorkspaceStateInput,
   type WorkspaceAggregateState,
+  type WorkspaceApplyContext,
+  type WorkspaceArchiveAnchor,
+  type WorkspaceArchivedInvocation,
+  type WorkspaceArchivePort,
   type WorkspaceAuthoritySnapshot,
   type WorkspaceBackend,
   type WorkspaceCommand,
@@ -685,6 +690,415 @@ function dropWriteTicketsForLease(state: WorkspaceAggregateState, leaseId: strin
   );
 }
 
+// ---------------------------------------------------------------------------
+// Hot-state retention (review 2026-11-27 B-8). Records leave hot state only by
+// moving into the authenticated archive; see WORKSPACE_HOT_RETENTION.
+// ---------------------------------------------------------------------------
+
+const archiveKey = {
+  invocation: (invocationId: string) => `invocation\u0000${invocationId}`,
+  leaseId: (leaseId: string) => `lease-id\u0000${leaseId}`,
+  ticketId: (ticketId: string) => `ticket-id\u0000${ticketId}`,
+  commitId: (workspaceCommitId: string) => `commit-id\u0000${workspaceCommitId}`,
+} as const;
+
+/** One command's archive access and remaining insertion budget. */
+interface ArchiveSession {
+  readonly port: WorkspaceArchivePort | undefined;
+  remaining: number;
+}
+
+function emptyArchiveAnchor(): WorkspaceArchiveAnchor {
+  return { version: 1, root: null, nextNodeId: 1, size: 0 };
+}
+
+function validatedArchiveAnchor(value: unknown): WorkspaceArchiveAnchor {
+  const record = validatedExactKeys(value, ["version", "root", "nextNodeId", "size"], "state.archive");
+  if (record.version !== 1) {
+    workspaceError("FAILED_PRECONDITION", "unsupported workspace archive anchor version");
+  }
+  const nextNodeId = validatedInteger(record.nextNodeId, "state.archive.nextNodeId", 1);
+  const size = validatedInteger(record.size, "state.archive.size", 0);
+  if (record.root === null) {
+    if (size !== 0 || nextNodeId !== 1) {
+      workspaceError("FAILED_PRECONDITION", "empty workspace archive anchor is inconsistent");
+    }
+  } else {
+    const root = validatedExactKeys(record.root, ["nodeId", "digest"], "state.archive.root");
+    const nodeId = validatedInteger(root.nodeId, "state.archive.root.nodeId", 1);
+    parseDigest(root.digest, "state.archive.root.digest");
+    if (size === 0 || nodeId >= nextNodeId) {
+      workspaceError("FAILED_PRECONDITION", "workspace archive anchor is inconsistent");
+    }
+  }
+  return record as unknown as WorkspaceArchiveAnchor;
+}
+
+function archiveAnchorsEqual(
+  left: WorkspaceArchiveAnchor,
+  right: WorkspaceArchiveAnchor,
+): boolean {
+  return (
+    left.version === right.version &&
+    left.nextNodeId === right.nextNodeId &&
+    left.size === right.size &&
+    (left.root === null
+      ? right.root === null
+      : right.root !== null &&
+        left.root.nodeId === right.root.nodeId &&
+        left.root.digest === right.root.digest)
+  );
+}
+
+function hotRevision(
+  state: WorkspaceAggregateState,
+  revision: number,
+): WorkspaceRevision | undefined {
+  const first = state.revisions[0]?.revision;
+  if (first === undefined || revision < first) {
+    return undefined;
+  }
+  return state.revisions[revision - first];
+}
+
+function availableArchive(
+  state: WorkspaceAggregateState,
+  port: WorkspaceArchivePort | undefined,
+): WorkspaceArchivePort | null {
+  if (port !== undefined) {
+    return port;
+  }
+  if (state.archive.size > 0) {
+    // Absence from hot state proves nothing once records were archived.
+    workspaceError(
+      "FAILED_PRECONDITION",
+      "archived Workspace records cannot be checked without the cell archive",
+    );
+  }
+  return null;
+}
+
+async function archivedReservation(
+  state: WorkspaceAggregateState,
+  port: WorkspaceArchivePort | undefined,
+  key: string,
+): Promise<boolean> {
+  const archive = availableArchive(state, port);
+  if (archive === null) {
+    return false;
+  }
+  const entry = await archive.get(key);
+  if (entry === null) {
+    return false;
+  }
+  if (entry.kind !== "marker") {
+    workspaceError("FAILED_PRECONDITION", "archived ID reservation is malformed");
+  }
+  return true;
+}
+
+function invocationIsHot(state: WorkspaceAggregateState, invocationId: string): boolean {
+  return (
+    state.leaseHistory.some((record) => record.invocationId === invocationId) ||
+    state.leaseConflicts.some((record) => record.invocationId === invocationId) ||
+    state.invocationLedger.some((record) => record.invocationId === invocationId)
+  );
+}
+
+function validatedArchivedInvocation(
+  value: unknown,
+  state: WorkspaceAggregateState,
+  invocationId: string,
+): WorkspaceArchivedInvocation {
+  const record = validatedExactKeys(
+    value,
+    ["invocationId", "history", "conflicts", "ledger", "committedAt"],
+    "archived invocation",
+  );
+  const fail = (message: string): never => workspaceError("FAILED_PRECONDITION", message);
+  if (record.invocationId !== invocationId) {
+    fail("archived invocation is filed under another invocation ID");
+  }
+  const history = record.history as WorkspaceLeaseHistoryRecord | null;
+  if (history !== null) {
+    validateLeaseHistoryRecord(history);
+    if (
+      history.invocationId !== invocationId ||
+      history.status === "active" ||
+      history.status === "queued"
+    ) {
+      fail("archived lease history is inconsistent");
+    }
+  }
+  if (!Array.isArray(record.conflicts)) {
+    fail("archived lease conflicts must be an array");
+  }
+  const conflicts = record.conflicts as WorkspaceLeaseConflictRecord[];
+  const attempts = new Set<number>();
+  for (const conflict of conflicts) {
+    const validated = validateLeaseConflictRecord(conflict, state);
+    if (
+      validated.invocationId !== invocationId ||
+      attempts.has(validated.dispatchAttempt) ||
+      validated.requestDigest !== (history?.requestDigest ?? conflicts[0]?.requestDigest)
+    ) {
+      fail("archived lease conflict receipt is inconsistent");
+    }
+    attempts.add(validated.dispatchAttempt);
+  }
+  const ledger = record.ledger as WorkspaceInvocationRecord | null;
+  if (ledger === null) {
+    if (record.committedAt !== null || history?.status === "committed") {
+      fail("archived invocation lacks its committed ledger record");
+    }
+    if (history === null && conflicts.length === 0) {
+      fail("archived invocation is empty");
+    }
+  } else {
+    const { resultRevision } = validateInvocationLedgerRecord(ledger, state);
+    validatedInteger(record.committedAt, "archived invocation committedAt", 0);
+    if (
+      ledger.invocationId !== invocationId ||
+      history === null ||
+      history.status !== "committed" ||
+      history.requestDigest !== ledger.requestDigest ||
+      resultRevision >= (state.revisions[0]?.revision ?? 0)
+    ) {
+      fail("archived invocation ledger record is inconsistent");
+    }
+  }
+  return record as unknown as WorkspaceArchivedInvocation;
+}
+
+/** The archived facts about an invocation that is not hot, or null. */
+async function archivedInvocation(
+  state: WorkspaceAggregateState,
+  port: WorkspaceArchivePort | undefined,
+  invocationId: string,
+): Promise<WorkspaceArchivedInvocation | null> {
+  if (invocationIsHot(state, invocationId)) {
+    return null;
+  }
+  const archive = availableArchive(state, port);
+  if (archive === null) {
+    return null;
+  }
+  const entry = await archive.get(archiveKey.invocation(invocationId));
+  if (entry === null) {
+    return null;
+  }
+  if (entry.kind !== "row") {
+    workspaceError("FAILED_PRECONDITION", "a released archived invocation is missing from hot state");
+  }
+  return validatedArchivedInvocation(entry.value, state, invocationId);
+}
+
+/**
+ * Reads the archived facts about an invocation that is no longer hot. Pass the
+ * result to `lookupWorkspaceInvocation` or `projectWorkspaceInvocationForRecovery`.
+ */
+export async function readArchivedWorkspaceInvocation(
+  state: WorkspaceAggregateState,
+  archive: WorkspaceArchivePort,
+  invocationIdInput: string,
+): Promise<WorkspaceArchivedInvocation | null> {
+  assertWorkspaceInvariants(state);
+  if (!archiveAnchorsEqual(archive.anchor(), state.archive)) {
+    workspaceError("FAILED_PRECONDITION", "the Workspace archive does not match the state anchor");
+  }
+  const invocationId = validatedIdentifier(invocationIdInput, "invocationId");
+  return archivedInvocation(state, archive, invocationId);
+}
+
+/**
+ * Resolves a caller-supplied archived lookup result for an invocation absent
+ * from hot state. `undefined` means the caller did not consult the archive, which
+ * proves nothing once the cell has archived records.
+ */
+export function resolvedArchivedInvocation(
+  state: WorkspaceAggregateState,
+  invocationId: string,
+  archived: WorkspaceArchivedInvocation | null | undefined,
+): WorkspaceArchivedInvocation | null {
+  if (invocationIsHot(state, invocationId)) {
+    return null;
+  }
+  if (archived === undefined) {
+    availableArchive(state, undefined);
+    return null;
+  }
+  return archived === null ? null : validatedArchivedInvocation(archived, state, invocationId);
+}
+
+/** Moves a non-committed archived invocation back into hot state for a new attempt. */
+async function rehydrateInvocation(
+  state: WorkspaceAggregateState,
+  session: ArchiveSession,
+  archived: WorkspaceArchivedInvocation,
+): Promise<void> {
+  if (session.port === undefined || archived.ledger !== null) {
+    workspaceError("FAILED_PRECONDITION", "only an uncommitted archived invocation can resume");
+  }
+  if (archived.history !== null) {
+    state.leaseHistory.push(structuredClone(archived.history));
+  }
+  state.leaseConflicts.push(...structuredClone(archived.conflicts));
+  await session.port.release(archiveKey.invocation(archived.invocationId));
+  session.remaining = Math.max(0, session.remaining - 1);
+}
+
+function takeInvocation(
+  state: WorkspaceAggregateState,
+  invocationId: string,
+  committedAt: number | null,
+): WorkspaceArchivedInvocation {
+  const history = state.leaseHistory.find((record) => record.invocationId === invocationId);
+  const ledger = state.invocationLedger.find((record) => record.invocationId === invocationId);
+  const archived: WorkspaceArchivedInvocation = {
+    invocationId,
+    history: history ?? null,
+    conflicts: state.leaseConflicts.filter((record) => record.invocationId === invocationId),
+    ledger: ledger ?? null,
+    committedAt: ledger === undefined ? null : committedAt,
+  };
+  state.leaseHistory = state.leaseHistory.filter((record) => record.invocationId !== invocationId);
+  state.leaseConflicts = state.leaseConflicts.filter(
+    (record) => record.invocationId !== invocationId,
+  );
+  state.invocationLedger = state.invocationLedger.filter(
+    (record) => record.invocationId !== invocationId,
+  );
+  return archived;
+}
+
+async function archiveReservedIds(
+  ids: readonly string[],
+  referenced: ReadonlySet<string>,
+  window: number,
+  key: (id: string) => string,
+  session: ArchiveSession,
+  port: WorkspaceArchivePort,
+): Promise<string[]> {
+  let unreferenced = ids.filter((id) => !referenced.has(id)).length;
+  const kept: string[] = [];
+  for (const id of ids) {
+    if (unreferenced > window && session.remaining > 0 && !referenced.has(id)) {
+      await port.putMarker(key(id));
+      session.remaining -= 1;
+      unreferenced -= 1;
+    } else {
+      kept.push(id);
+    }
+  }
+  return kept;
+}
+
+/** Drops read-only tickets whose lifetime ended at trusted time `now`. */
+function pruneExpiredReadOnlyTickets(state: WorkspaceAggregateState, now: number): boolean {
+  const live = state.materializationTickets.filter(
+    (ticket) => ticket.accessMode !== "read_only" || now < ticket.expiresAt,
+  );
+  const changed = live.length !== state.materializationTickets.length;
+  state.materializationTickets = live;
+  return changed;
+}
+
+/**
+ * Moves the oldest records beyond WORKSPACE_HOT_RETENTION into the archive,
+ * within the session's insertion budget. Anything the active lease, the queue or
+ * a live ticket can still reference stays hot.
+ */
+async function compactHotState(
+  state: WorkspaceAggregateState,
+  session: ArchiveSession,
+): Promise<void> {
+  const port = session.port;
+  if (port === undefined) {
+    return;
+  }
+  const pinnedRevisions = new Set(state.materializationTickets.map((ticket) => ticket.revision));
+  while (state.revisions.length > WORKSPACE_HOT_RETENTION.revisions) {
+    const oldest = state.revisions[0];
+    if (oldest === undefined || pinnedRevisions.has(oldest.revision)) {
+      break;
+    }
+    if (oldest.revision === 0) {
+      state.revisions.shift();
+      continue;
+    }
+    if (session.remaining < 2) {
+      break;
+    }
+    const ledger = state.invocationLedger.find(
+      (record) => record.result.revision === oldest.revision,
+    );
+    if (ledger === undefined || oldest.committedAt === null || oldest.workspaceCommitId === null) {
+      workspaceError("FAILED_PRECONDITION", "revision is missing its invocation ledger record");
+    }
+    await port.putRow(
+      archiveKey.invocation(ledger.invocationId),
+      takeInvocation(state, ledger.invocationId, oldest.committedAt),
+    );
+    await port.putMarker(archiveKey.commitId(oldest.workspaceCommitId));
+    state.revisions.shift();
+    session.remaining -= 2;
+  }
+
+  const live = new Set<string>(state.writeQueue.map((entry) => entry.authority.invocationId));
+  if (state.activeWriteLease !== null) {
+    live.add(state.activeWriteLease.invocationId);
+  }
+  for (const record of state.leaseHistory) {
+    if (record.status === "active" || record.status === "queued") {
+      live.add(record.invocationId);
+    }
+  }
+  const committed = new Set(state.invocationLedger.map((record) => record.invocationId));
+  const terminal: string[] = [];
+  const seen = new Set<string>();
+  for (const invocationId of [
+    ...state.leaseHistory.map((record) => record.invocationId),
+    ...state.leaseConflicts.map((record) => record.invocationId),
+  ]) {
+    if (!seen.has(invocationId) && !live.has(invocationId) && !committed.has(invocationId)) {
+      terminal.push(invocationId);
+    }
+    seen.add(invocationId);
+  }
+  for (const invocationId of terminal.slice(
+    0,
+    Math.max(0, terminal.length - WORKSPACE_HOT_RETENTION.terminalInvocations),
+  )) {
+    if (session.remaining < 1) {
+      break;
+    }
+    await port.putRow(archiveKey.invocation(invocationId), takeInvocation(state, invocationId, null));
+    session.remaining -= 1;
+  }
+
+  const referencedLeaseIds = new Set(state.writeQueue.map((entry) => entry.requestedLeaseId));
+  if (state.activeWriteLease !== null) {
+    referencedLeaseIds.add(state.activeWriteLease.leaseId);
+  }
+  state.knownLeaseIds = await archiveReservedIds(
+    state.knownLeaseIds,
+    referencedLeaseIds,
+    WORKSPACE_HOT_RETENTION.knownLeaseIds,
+    archiveKey.leaseId,
+    session,
+    port,
+  );
+  state.knownMaterializationTicketIds = await archiveReservedIds(
+    state.knownMaterializationTicketIds,
+    new Set(state.materializationTickets.map((ticket) => ticket.ticketId)),
+    WORKSPACE_HOT_RETENTION.knownMaterializationTicketIds,
+    archiveKey.ticketId,
+    session,
+    port,
+  );
+  state.archive = port.anchor();
+}
+
 function grantQueueHead(
   state: WorkspaceAggregateState,
   queued: WorkspaceLeaseQueueEntry,
@@ -853,8 +1267,8 @@ function committedResult(
   outcome: WorkspaceCommandOutcome,
   commandDigest: Digest,
 ): ApplyWorkspaceCommandResult {
+  // applyWorkspaceCommand prunes, compacts and validates the mutated state.
   next.eventSequence = state.eventSequence + 1;
-  assertWorkspaceInvariants(next);
   return { state: next, outcome: structuredClone(outcome), commandDigest, replayed: false };
 }
 
@@ -1094,9 +1508,235 @@ export function createWorkspaceState(
     knownLeaseIds: [],
     knownMaterializationTicketIds: [],
     invocationLedger: [],
+    archive: emptyArchiveAnchor(),
   };
   assertWorkspaceInvariants(state);
   return state;
+}
+
+/**
+ * Upgrades a stored schema-3 Workspace state, which kept every record hot, to
+ * schema 4. The records stay hot with an empty archive; later commands move
+ * them into the archive within their per-command budget.
+ */
+export function migrateWorkspaceState(value: unknown): {
+  readonly state: WorkspaceAggregateState;
+  readonly migrated: boolean;
+} {
+  const record = validatedDataRecord(value, "stored workspace state");
+  if (record.schemaVersion === WORKSPACE_STATE_SCHEMA_VERSION) {
+    const state = value as WorkspaceAggregateState;
+    assertWorkspaceInvariants(state);
+    return { state, migrated: false };
+  }
+  if (record.schemaVersion !== 3 || Object.prototype.hasOwnProperty.call(record, "archive")) {
+    workspaceError("FAILED_PRECONDITION", "unsupported workspace state schemaVersion");
+  }
+  const state = {
+    ...structuredClone(record),
+    schemaVersion: WORKSPACE_STATE_SCHEMA_VERSION,
+    archive: emptyArchiveAnchor(),
+  } as unknown as WorkspaceAggregateState;
+  assertWorkspaceInvariants(state);
+  return { state, migrated: true };
+}
+
+function validateLeaseHistoryRecord(history: WorkspaceLeaseHistoryRecord): void {
+  validatedExactKeys(
+    history,
+    [
+      "invocationId",
+      "requestDigest",
+      "effectService",
+      "effectOperation",
+      "effectId",
+      "latestProjectionGeneration",
+      "latestDispatchAttempt",
+      "latestLeaseGeneration",
+      "latestEnqueueSequence",
+      "status",
+    ],
+    "lease history",
+  );
+  validatedIdentifier(history.invocationId, "lease history invocationId");
+  parseDigest(history.requestDigest, "lease history requestDigest");
+  validatedEffectService(history.effectService, "lease history effectService");
+  validatedIdentifier(history.effectOperation, "lease history effectOperation");
+  validatedIdentifier(history.effectId, "lease history effectId");
+  validatedInteger(
+    history.latestProjectionGeneration,
+    "lease history projection generation",
+    0,
+  );
+  validatedInteger(history.latestDispatchAttempt, "lease history dispatch attempt", 1);
+  validatedInteger(history.latestEnqueueSequence, "lease history enqueue sequence", 0);
+  if (history.latestLeaseGeneration !== null) {
+    validatedInteger(history.latestLeaseGeneration, "lease history generation", 1);
+  }
+  if (
+    history.status !== "queued" &&
+    history.status !== "active" &&
+    history.status !== "canceled" &&
+    history.status !== "timed_out" &&
+    history.status !== "admission_expired" &&
+    history.status !== "expired" &&
+    history.status !== "released" &&
+    history.status !== "committed"
+  ) {
+    workspaceError("FAILED_PRECONDITION", "lease history status is invalid");
+  }
+}
+
+function validateLeaseConflictRecord(
+  conflict: WorkspaceLeaseConflictRecord,
+  state: WorkspaceAggregateState,
+): {
+  readonly invocationId: string;
+  readonly requestDigest: Digest;
+  readonly dispatchAttempt: number;
+  readonly authority: WorkspaceAuthoritySnapshot;
+} {
+  validatedExactKeys(
+    conflict,
+    [
+      "invocationId",
+      "requestDigest",
+      "dispatchAttempt",
+      "authority",
+      "requestedLeaseId",
+      "sandboxId",
+      "backend",
+      "projectionGeneration",
+      "requestedLeaseTtlMs",
+      "requestedMaximumHoldMs",
+      "acquireDeadline",
+      "waitPolicy",
+      "recordedAt",
+      "outcome",
+    ],
+    "lease conflict",
+  );
+  const invocationId = validatedIdentifier(conflict.invocationId, "lease conflict invocationId");
+  const requestDigest = parseDigest(conflict.requestDigest, "lease conflict requestDigest");
+  const dispatchAttempt = validatedInteger(
+    conflict.dispatchAttempt,
+    "lease conflict dispatchAttempt",
+    1,
+  );
+  const recordedAt = validatedInteger(conflict.recordedAt, "lease conflict recordedAt", 0);
+  const authority = validatedAuthority(
+    conflict.authority,
+    state,
+    "lease conflict authority",
+    recordedAt,
+    "workspace.write",
+    "admission",
+  );
+  validatedIdentifier(conflict.requestedLeaseId, "lease conflict requestedLeaseId");
+  validatedIdentifier(conflict.sandboxId, "lease conflict sandboxId");
+  validatedBackend(conflict.backend, "lease conflict backend");
+  validatedInteger(conflict.projectionGeneration, "lease conflict projectionGeneration", 0);
+  const requestedLeaseTtlMs = validatedInteger(
+    conflict.requestedLeaseTtlMs,
+    "lease conflict requestedLeaseTtlMs",
+    1,
+  );
+  const requestedMaximumHoldMs = validatedInteger(
+    conflict.requestedMaximumHoldMs,
+    "lease conflict requestedMaximumHoldMs",
+    1,
+  );
+  const acquireDeadline = validatedInteger(
+    conflict.acquireDeadline,
+    "lease conflict acquireDeadline",
+    1,
+  );
+  validatedExactKeys(
+    conflict.outcome,
+    ["kind", "holderSessionId", "leaseGeneration", "expiresAt"],
+    "lease conflict outcome",
+  );
+  if (
+    conflict.waitPolicy !== "fail" ||
+    conflict.outcome.kind !== "write_lease_conflict" ||
+    authority.invocationId !== invocationId ||
+    authority.requestDigest !== requestDigest ||
+    authority.dispatchAttempt !== dispatchAttempt ||
+    authority.sandboxId !== conflict.sandboxId ||
+    authority.backend !== conflict.backend ||
+    requestedMaximumHoldMs < requestedLeaseTtlMs ||
+    acquireDeadline <= recordedAt
+  ) {
+    workspaceError("FAILED_PRECONDITION", "lease conflict receipt is inconsistent");
+  }
+  validatedIdentifier(conflict.outcome.holderSessionId, "lease conflict holderSessionId");
+  validatedInteger(conflict.outcome.leaseGeneration, "lease conflict leaseGeneration", 0);
+  if (validatedInteger(conflict.outcome.expiresAt, "lease conflict expiresAt", 1) <= recordedAt) {
+    workspaceError("FAILED_PRECONDITION", "lease conflict blocker was already expired");
+  }
+  return { invocationId, requestDigest, dispatchAttempt, authority };
+}
+
+function validateInvocationLedgerRecord(
+  record: WorkspaceInvocationRecord,
+  state: WorkspaceAggregateState,
+): { readonly resultRevision: number; readonly commitAuthority: WorkspaceAuthoritySnapshot; readonly recordPermitIds: readonly string[] } {
+  validatedExactKeys(
+    record,
+    [
+      "invocationId",
+      "requestDigest",
+      "baseRevision",
+      "status",
+      "result",
+      "referencedObjectDigests",
+      "pendingProtectionPermitIds",
+      "protectionProofs",
+      "materializationTicketId",
+      "leaseFence",
+      "commitAuthority",
+    ],
+    "invocation ledger record",
+  );
+  validatedExactKeys(
+    record.result,
+    ["workspaceCommitId", "revision", "rootDigest"],
+    "invocation ledger result",
+  );
+  parseDigest(record.requestDigest, "invocation ledger requestDigest");
+  validatedIdentifier(record.invocationId, "invocation ledger invocationId");
+  validatedIdentifier(record.result.workspaceCommitId, "invocation ledger workspaceCommitId");
+  const resultRevision = validatedInteger(
+    record.result.revision,
+    "invocation ledger revision",
+    1,
+  );
+  parseDigest(record.result.rootDigest, "invocation ledger rootDigest");
+  validatedInteger(record.baseRevision, "invocation ledger baseRevision", 0);
+  validatedIdentifier(
+    record.materializationTicketId,
+    "invocation ledger materializationTicketId",
+  );
+  validatedFence(record.leaseFence, "invocation ledger leaseFence");
+  const recordPermitIds = assertSortedProtectionPermitIds(
+    record.pendingProtectionPermitIds,
+  );
+  const commitAuthority = validatedAuthority(
+    record.commitAuthority,
+    state,
+    "invocation ledger commitAuthority",
+    null,
+    null,
+    "settlement",
+  );
+  if (
+    !authorityCanSettleFence(commitAuthority, record.leaseFence) ||
+    commitAuthority.invocationId !== record.invocationId ||
+    commitAuthority.requestDigest !== record.requestDigest
+  ) {
+    workspaceError("FAILED_PRECONDITION", "invocation ledger authority is inconsistent");
+  }
+  return { resultRevision, commitAuthority, recordPermitIds };
 }
 
 export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void {
@@ -1128,6 +1768,7 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
       "knownLeaseIds",
       "knownMaterializationTicketIds",
       "invocationLedger",
+      "archive",
     ],
     "state",
   );
@@ -1160,10 +1801,20 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     }
   }
 
-  if (state.revisions.length !== state.revision + 1) {
+  validatedArchiveAnchor(state.archive);
+  // Hot revisions are a contiguous window ending at the current revision; older
+  // revisions and their ledger records live in the archive.
+  const firstHotRevision = state.revisions[0]?.revision;
+  if (
+    firstHotRevision === undefined ||
+    !Number.isSafeInteger(firstHotRevision) ||
+    firstHotRevision < 0 ||
+    state.revisions.length !== state.revision - firstHotRevision + 1
+  ) {
     workspaceError("FAILED_PRECONDITION", "revision history is not contiguous");
   }
-  for (const [index, revision] of state.revisions.entries()) {
+  for (const [offset, revision] of state.revisions.entries()) {
+    const index = firstHotRevision + offset;
     validatedExactKeys(
       revision,
       [
@@ -1208,7 +1859,7 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
       validatedInteger(revision.committedAt, "revision.committedAt", 0);
     }
   }
-  if (state.revisions[state.revision]?.rootDigest !== state.rootDigest) {
+  if (state.revisions.at(-1)?.rootDigest !== state.rootDigest) {
     workspaceError("FAILED_PRECONDITION", "current root does not match the current revision");
   }
 
@@ -1429,60 +2080,20 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
   const historyInvocations = new Set<string>();
   const leaseHistoryByInvocation = new Map<string, WorkspaceLeaseHistoryRecord>();
   for (const history of state.leaseHistory) {
-    validatedExactKeys(
-      history,
-      [
-        "invocationId",
-        "requestDigest",
-        "effectService",
-        "effectOperation",
-        "effectId",
-        "latestProjectionGeneration",
-        "latestDispatchAttempt",
-        "latestLeaseGeneration",
-        "latestEnqueueSequence",
-        "status",
-      ],
-      "lease history",
-    );
+    validateLeaseHistoryRecord(history);
     if (historyInvocations.has(history.invocationId)) {
       workspaceError("FAILED_PRECONDITION", "lease history contains a duplicate invocation");
     }
     historyInvocations.add(history.invocationId);
-    validatedIdentifier(history.invocationId, "lease history invocationId");
-    parseDigest(history.requestDigest, "lease history requestDigest");
-    validatedEffectService(history.effectService, "lease history effectService");
-    validatedIdentifier(history.effectOperation, "lease history effectOperation");
-    validatedIdentifier(history.effectId, "lease history effectId");
-    validatedInteger(
-      history.latestProjectionGeneration,
-      "lease history projection generation",
-      0,
-    );
-    validatedInteger(history.latestDispatchAttempt, "lease history dispatch attempt", 1);
-    validatedInteger(history.latestEnqueueSequence, "lease history enqueue sequence", 0);
     maximumEnqueueSequence = Math.max(
       maximumEnqueueSequence,
       history.latestEnqueueSequence,
     );
     if (history.latestLeaseGeneration !== null) {
-      validatedInteger(history.latestLeaseGeneration, "lease history generation", 1);
       maximumLeaseGeneration = Math.max(
         maximumLeaseGeneration,
         history.latestLeaseGeneration,
       );
-    }
-    if (
-      history.status !== "queued" &&
-      history.status !== "active" &&
-      history.status !== "canceled" &&
-      history.status !== "timed_out" &&
-      history.status !== "admission_expired" &&
-      history.status !== "expired" &&
-      history.status !== "released" &&
-      history.status !== "committed"
-    ) {
-      workspaceError("FAILED_PRECONDITION", "lease history status is invalid");
     }
     leaseHistoryByInvocation.set(history.invocationId, history);
   }
@@ -1540,36 +2151,8 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     }
   >();
   for (const conflict of state.leaseConflicts) {
-    validatedExactKeys(
-      conflict,
-      [
-        "invocationId",
-        "requestDigest",
-        "dispatchAttempt",
-        "authority",
-        "requestedLeaseId",
-        "sandboxId",
-        "backend",
-        "projectionGeneration",
-        "requestedLeaseTtlMs",
-        "requestedMaximumHoldMs",
-        "acquireDeadline",
-        "waitPolicy",
-        "recordedAt",
-        "outcome",
-      ],
-      "lease conflict",
-    );
-    const invocationId = validatedIdentifier(
-      conflict.invocationId,
-      "lease conflict invocationId",
-    );
-    const requestDigest = parseDigest(conflict.requestDigest, "lease conflict requestDigest");
-    const dispatchAttempt = validatedInteger(
-      conflict.dispatchAttempt,
-      "lease conflict dispatchAttempt",
-      1,
-    );
+    const { invocationId, requestDigest, dispatchAttempt, authority } =
+      validateLeaseConflictRecord(conflict, state);
     const conflictKey = `${invocationId}\u0000${dispatchAttempt}`;
     if (conflictAttempts.has(conflictKey)) {
       workspaceError("FAILED_PRECONDITION", "lease conflict receipt was duplicated");
@@ -1584,15 +2167,6 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     if (history !== undefined && history.requestDigest !== requestDigest) {
       workspaceError("FAILED_PRECONDITION", "lease conflict disagrees with lease history");
     }
-    const recordedAt = validatedInteger(conflict.recordedAt, "lease conflict recordedAt", 0);
-    const authority = validatedAuthority(
-      conflict.authority,
-      state,
-      "lease conflict authority",
-      recordedAt,
-      "workspace.write",
-      "admission",
-    );
     const priorEffectIdentity = conflictEffectIdentities.get(invocationId);
     if (
       priorEffectIdentity !== undefined &&
@@ -1614,50 +2188,6 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
         history.effectId !== authority.effectId)
     ) {
       workspaceError("FAILED_PRECONDITION", "lease conflict disagrees with lease history");
-    }
-    validatedIdentifier(conflict.requestedLeaseId, "lease conflict requestedLeaseId");
-    validatedIdentifier(conflict.sandboxId, "lease conflict sandboxId");
-    validatedBackend(conflict.backend, "lease conflict backend");
-    validatedInteger(conflict.projectionGeneration, "lease conflict projectionGeneration", 0);
-    const requestedLeaseTtlMs = validatedInteger(
-      conflict.requestedLeaseTtlMs,
-      "lease conflict requestedLeaseTtlMs",
-      1,
-    );
-    const requestedMaximumHoldMs = validatedInteger(
-      conflict.requestedMaximumHoldMs,
-      "lease conflict requestedMaximumHoldMs",
-      1,
-    );
-    const acquireDeadline = validatedInteger(
-      conflict.acquireDeadline,
-      "lease conflict acquireDeadline",
-      1,
-    );
-    validatedExactKeys(
-      conflict.outcome,
-      ["kind", "holderSessionId", "leaseGeneration", "expiresAt"],
-      "lease conflict outcome",
-    );
-    if (
-      conflict.waitPolicy !== "fail" ||
-      conflict.outcome.kind !== "write_lease_conflict" ||
-      authority.invocationId !== invocationId ||
-      authority.requestDigest !== requestDigest ||
-      authority.dispatchAttempt !== dispatchAttempt ||
-      authority.sandboxId !== conflict.sandboxId ||
-      authority.backend !== conflict.backend ||
-      requestedMaximumHoldMs < requestedLeaseTtlMs ||
-      acquireDeadline <= recordedAt
-    ) {
-      workspaceError("FAILED_PRECONDITION", "lease conflict receipt is inconsistent");
-    }
-    validatedIdentifier(conflict.outcome.holderSessionId, "lease conflict holderSessionId");
-    validatedInteger(conflict.outcome.leaseGeneration, "lease conflict leaseGeneration", 0);
-    if (
-      validatedInteger(conflict.outcome.expiresAt, "lease conflict expiresAt", 1) <= recordedAt
-    ) {
-      workspaceError("FAILED_PRECONDITION", "lease conflict blocker was already expired");
     }
   }
 
@@ -1751,7 +2281,7 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     if (ticket.workspaceId !== state.workspaceId || ticket.tenantId !== state.tenantId) {
       workspaceError("FAILED_PRECONDITION", "materialization ticket scope is invalid");
     }
-    const revision = state.revisions[ticket.revision];
+    const revision = hotRevision(state, ticket.revision);
     if (revision === undefined || revision.rootDigest !== ticket.rootDigest) {
       workspaceError("FAILED_PRECONDITION", "materialization ticket snapshot is not fixed");
     }
@@ -1793,28 +2323,8 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
   const commitIds = new Set<string>();
   const invocationLedgerByRevision = new Map<number, WorkspaceInvocationRecord>();
   for (const record of state.invocationLedger) {
-    validatedExactKeys(
-      record,
-      [
-        "invocationId",
-        "requestDigest",
-        "baseRevision",
-        "status",
-        "result",
-        "referencedObjectDigests",
-        "pendingProtectionPermitIds",
-        "protectionProofs",
-        "materializationTicketId",
-        "leaseFence",
-        "commitAuthority",
-      ],
-      "invocation ledger record",
-    );
-    validatedExactKeys(
-      record.result,
-      ["workspaceCommitId", "revision", "rootDigest"],
-      "invocation ledger result",
-    );
+    const { resultRevision, commitAuthority, recordPermitIds } =
+      validateInvocationLedgerRecord(record, state);
     if (invocationIds.has(record.invocationId) || commitIds.has(record.result.workspaceCommitId)) {
       workspaceError("FAILED_PRECONDITION", "workspace invocation ledger identity was reused");
     }
@@ -1826,40 +2336,7 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     ) {
       workspaceError("FAILED_PRECONDITION", "a committed invocation still has writer authority");
     }
-    parseDigest(record.requestDigest, "invocation ledger requestDigest");
-    validatedIdentifier(record.invocationId, "invocation ledger invocationId");
-    validatedIdentifier(record.result.workspaceCommitId, "invocation ledger workspaceCommitId");
-    const resultRevision = validatedInteger(
-      record.result.revision,
-      "invocation ledger revision",
-      1,
-    );
-    parseDigest(record.result.rootDigest, "invocation ledger rootDigest");
-    validatedInteger(record.baseRevision, "invocation ledger baseRevision", 0);
-    validatedIdentifier(
-      record.materializationTicketId,
-      "invocation ledger materializationTicketId",
-    );
-    validatedFence(record.leaseFence, "invocation ledger leaseFence");
-    const recordPermitIds = assertSortedProtectionPermitIds(
-      record.pendingProtectionPermitIds,
-    );
-    const commitAuthority = validatedAuthority(
-      record.commitAuthority,
-      state,
-      "invocation ledger commitAuthority",
-      null,
-      null,
-      "settlement",
-    );
-    if (
-      !authorityCanSettleFence(commitAuthority, record.leaseFence) ||
-      commitAuthority.invocationId !== record.invocationId ||
-      commitAuthority.requestDigest !== record.requestDigest
-    ) {
-      workspaceError("FAILED_PRECONDITION", "invocation ledger authority is inconsistent");
-    }
-    const revision = state.revisions[resultRevision];
+    const revision = hotRevision(state, resultRevision);
     if (
       record.status !== "committed" ||
       revision === undefined ||
@@ -1923,7 +2400,8 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     }
     invocationLedgerByRevision.set(resultRevision, record);
   }
-  for (const revision of state.revisions.slice(1)) {
+  for (const revision of state.revisions) {
+    if (revision.revision === 0) continue;
     const record = invocationLedgerByRevision.get(revision.revision);
     if (
       record === undefined ||
@@ -1955,6 +2433,9 @@ export function lookupWorkspaceInvocation(
   requestDigestInput: Digest,
   authorityInput: WorkspaceAuthoritySnapshot,
   now: number,
+  // The archived facts for an invocation that is no longer hot, read with
+  // readArchivedWorkspaceInvocation. Required once the cell archived anything.
+  archived: WorkspaceArchivedInvocation | null | undefined = undefined,
 ): WorkspaceInvocationRecord | null {
   assertWorkspaceInvariants(state);
   validatedInteger(now, "now", 0);
@@ -1977,7 +2458,9 @@ export function lookupWorkspaceInvocation(
   if (authority.invocationId !== invocationId || authority.requestDigest !== requestDigest) {
     workspaceError("PERMISSION_DENIED", "settlement authority does not match the lookup target");
   }
-  const record = invocationRecord(state, invocationId);
+  const record = invocationRecord(state, invocationId) ??
+    resolvedArchivedInvocation(state, invocationId, archived)?.ledger ??
+    undefined;
   if (record === undefined) {
     return null;
   }
@@ -1996,9 +2479,42 @@ export function lookupWorkspaceInvocation(
 export async function applyWorkspaceCommand(
   state: WorkspaceAggregateState,
   command: WorkspaceCommand,
-  context?: { readonly transactionTime: number },
+  context?: WorkspaceApplyContext,
 ): Promise<ApplyWorkspaceCommandResult> {
   assertWorkspaceInvariants(state);
+  const port = context?.archive;
+  if (port !== undefined && !archiveAnchorsEqual(port.anchor(), state.archive)) {
+    workspaceError("FAILED_PRECONDITION", "the Workspace archive does not match the state anchor");
+  }
+  const session: ArchiveSession = {
+    port,
+    remaining: validatedInteger(
+      context?.archiveMoveBudget ?? WORKSPACE_HOT_RETENTION.archiveMovesPerCommand,
+      "archiveMoveBudget",
+      0,
+    ),
+  };
+  const result = await applyCommandToHotState(state, command, context?.transactionTime, session);
+  if (result.state === state) {
+    if (port !== undefined && !archiveAnchorsEqual(port.anchor(), state.archive)) {
+      workspaceError("FAILED_PRECONDITION", "a non-mutating Workspace command changed the archive");
+    }
+    return result;
+  }
+  // Every mutation also drops read-only tickets that expired at trusted time and
+  // moves records beyond the retention windows into the archive.
+  pruneExpiredReadOnlyTickets(result.state, context?.transactionTime ?? command.now);
+  await compactHotState(result.state, session);
+  assertWorkspaceInvariants(result.state);
+  return result;
+}
+
+async function applyCommandToHotState(
+  state: WorkspaceAggregateState,
+  command: WorkspaceCommand,
+  transactionTime: number | undefined,
+  session: ArchiveSession,
+): Promise<ApplyWorkspaceCommandResult> {
   const commandRecord = validatedDataRecord(command, "command");
   let commandFields: readonly string[];
   switch (commandRecord.kind) {
@@ -2088,7 +2604,7 @@ export async function applyWorkspaceCommand(
   // Exact original settlement snapshots replay at the recorded commit time.
   // Fresh commits and renewed recovery snapshots require live authority at the
   // trusted transaction time.
-  const now = context?.transactionTime ?? command.now;
+  const now = transactionTime ?? command.now;
 
   let commandDigest;
   try {
@@ -2106,7 +2622,15 @@ export async function applyWorkspaceCommand(
 
   if (command.kind === "commit_workspace") {
     validatedFence(command.leaseFence);
-    const prior = invocationRecord(state, command.leaseFence.invocationId);
+    const hotPrior = invocationRecord(state, command.leaseFence.invocationId);
+    // A committed invocation beyond the hot window still replays exactly.
+    const archivedPrior = hotPrior === undefined
+      ? await archivedInvocation(state, session.port, command.leaseFence.invocationId)
+      : null;
+    const prior = hotPrior ?? archivedPrior?.ledger ?? undefined;
+    const priorCommittedAt = hotPrior === undefined
+      ? archivedPrior?.committedAt
+      : hotRevision(state, hotPrior.result.revision)?.committedAt;
     const snapshot = validatedAuthority(
       command.authority,
       state,
@@ -2124,7 +2648,7 @@ export async function applyWorkspaceCommand(
         : snapshot[field] === prior.commitAuthority[field],
     );
     const authorityTime = exactOriginalSnapshot ? validatedInteger(
-      state.revisions[prior.result.revision]?.committedAt,
+      priorCommittedAt,
       "committed workspace revision time",
       0,
     ) : now;
@@ -2201,16 +2725,17 @@ export async function applyWorkspaceCommand(
 
   if (command.kind === "acquire_write_lease") {
     const authority = validatedAcquireInputs(command, state, now);
-    const history = state.leaseHistory.find(
+    const archived = await archivedInvocation(state, session.port, authority.invocationId);
+    const history = archived?.history ?? state.leaseHistory.find(
       (record) => record.invocationId === authority.invocationId,
     );
-    if (history !== undefined && history.requestDigest !== authority.requestDigest) {
+    if (history !== undefined && history !== null && history.requestDigest !== authority.requestDigest) {
       workspaceError(
         "IDEMPOTENCY_CONFLICT",
         `invocationId ${authority.invocationId} was reused with a different request digest`,
       );
     }
-    const conflicts = state.leaseConflicts.filter(
+    const conflicts = archived?.conflicts ?? state.leaseConflicts.filter(
       (record) => record.invocationId === authority.invocationId,
     );
     if (conflicts.some((record) => record.requestDigest !== authority.requestDigest)) {
@@ -2424,8 +2949,14 @@ export async function applyWorkspaceCommand(
         true,
       );
     }
-    if (state.knownMaterializationTicketIds.includes(command.ticketId)) {
-      workspaceError("ALREADY_EXISTS", `materialization ticket ${command.ticketId} was consumed`);
+    if (
+      state.knownMaterializationTicketIds.includes(ticketId) ||
+      await archivedReservation(state, session.port, archiveKey.ticketId(ticketId))
+    ) {
+      workspaceError(
+        "ALREADY_EXISTS",
+        `materialization ticket ${ticketId} is no longer live (consumed or expired)`,
+      );
     }
   }
 
@@ -2441,15 +2972,21 @@ export async function applyWorkspaceCommand(
   switch (command.kind) {
     case "acquire_write_lease": {
       const authority = validatedAcquireInputs(command, next, now);
+      // An uncommitted archived invocation resumes hot; a committed one is only
+      // consulted, since it can never be admitted again.
+      const archived = await archivedInvocation(next, session.port, authority.invocationId);
+      if (archived !== null && archived.ledger === null) {
+        await rehydrateInvocation(next, session, archived);
+      }
       const advanced = advanceLeaseQueue(next, now, {
         contendingInvocationId: authority.invocationId,
       });
       const history = next.leaseHistory.find(
         (record) => record.invocationId === authority.invocationId,
-      );
+      ) ?? archived?.history ?? undefined;
       const priorConflict = next.leaseConflicts.find(
         (record) => record.invocationId === authority.invocationId,
-      );
+      ) ?? archived?.conflicts[0];
       if (
         (history !== undefined && history.requestDigest !== authority.requestDigest) ||
         (priorConflict !== undefined &&
@@ -2564,7 +3101,10 @@ export async function applyWorkspaceCommand(
           "lease reacquisition requires a newly materialized projection generation",
         );
       }
-      if (next.knownLeaseIds.includes(command.requestedLeaseId)) {
+      if (
+        next.knownLeaseIds.includes(command.requestedLeaseId) ||
+        await archivedReservation(next, session.port, archiveKey.leaseId(command.requestedLeaseId))
+      ) {
         workspaceError("ALREADY_EXISTS", `lease ID ${command.requestedLeaseId} was already used`);
       }
       if (command.acquireDeadline <= now) {
@@ -2876,7 +3416,12 @@ export async function applyWorkspaceCommand(
         kind: "write_queue_reconciled",
         promotedInvocationId: advanced.promotedInvocationId,
       };
-      return advanced.changed
+      // Reconciliation is also the housekeeping entry point for expired
+      // read-only tickets, which applyWorkspaceCommand prunes on mutation.
+      const expiredTickets = next.materializationTickets.some(
+        (ticket) => ticket.accessMode === "read_only" && now >= ticket.expiresAt,
+      );
+      return advanced.changed || expiredTickets
         ? committedResult(state, next, outcome, commandDigest)
         : noMutationResult(state, outcome, commandDigest, false);
     }
@@ -2910,8 +3455,16 @@ export async function applyWorkspaceCommand(
         0,
       );
       const ticketTtlMs = validatedInteger(command.ticketTtlMs, "ticketTtlMs", 1);
-      const revision = next.revisions[requestedRevision];
+      const revision = hotRevision(next, requestedRevision);
       if (revision === undefined) {
+        if (requestedRevision <= next.revision) {
+          // An archived revision is no longer a retained snapshot (GC mark root),
+          // so its objects may already be collected.
+          workspaceError(
+            "FAILED_PRECONDITION",
+            `workspace revision ${requestedRevision} is outside the retained snapshot window`,
+          );
+        }
         workspaceError("NOT_FOUND", `workspace revision ${requestedRevision} was not found`);
       }
       let lease: WorkspaceWriteLease | null = null;
@@ -3051,7 +3604,8 @@ export async function applyWorkspaceCommand(
         "workspaceCommitId",
       );
       if (
-        next.revisions.some((revision) => revision.workspaceCommitId === workspaceCommitId)
+        next.revisions.some((revision) => revision.workspaceCommitId === workspaceCommitId) ||
+        await archivedReservation(next, session.port, archiveKey.commitId(workspaceCommitId))
       ) {
         workspaceError("ALREADY_EXISTS", `workspaceCommitId ${workspaceCommitId} was reused`);
       }
