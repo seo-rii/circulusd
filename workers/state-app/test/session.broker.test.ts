@@ -5,7 +5,7 @@ import { HOST_RPC_CONTRACTS, type HostRpcOperation, type HostRpcResponse } from 
 import { SESSION_HISTORY_ROW_PREFIX } from "../src/host/session-history-store.ts";
 import type { TransactionalStoragePort, TransactionPort } from "../src/host/contracts.ts";
 import {
-  effectRequestDigest, migrateSessionState, sessionReferencedBlobDigests, turnInputDigest, type SessionBrokerAcquire,
+  effectRequestDigest, migrateSessionState, sessionReferencedBlobDigests, turnInputDigest, SESSION_DISPATCH_START_GRACE_MS, type SessionBrokerAcquire,
   type SessionBrokerCommit, type SessionBrokerDispatchPermit, type SessionBrokerDispatchStartClaim,
   type SessionBrokerEngineGrant, type SessionBrokerOperationReceipt, type SessionBrokerPreparationPermit,
   type SessionBrokerPublicError, type SessionBrokerRequest, type SessionBrokerSettlementReceipt,
@@ -83,7 +83,7 @@ async function fixture() {
     const body: SessionBrokerCommit = { snapshot: snapshot(await read()), operationKey, requestDigest: d("6"), permitOpaque: grant.opaque, nowUnixMs: now, step };
     return { body, receipt: await call<SessionBrokerStepReceipt>({ operation: "commit-step", body }) };
   }
-  async function prepare(replayPolicy: "safe" | "confirm" | "never" = "safe") {
+  async function prepare(replayPolicy: "safe" | "idempotency-key" | "confirm" | "never" = "safe") {
     const { grant } = await acquire();
     const request = { service: "workspace" as const, operation: "workspace.commit", replayPolicy, payload: { content: "durable" } };
     const step: EngineStepResult = { kind: "effect_request", checkpoint: await checkpoint(await read()),
@@ -98,7 +98,7 @@ async function fixture() {
     return { body, permit: await call<SessionBrokerDispatchPermit>({ operation: "dispatch", body }) };
   }
   return { storage, call, read, state, blob, snapshot, checkpoint, acquireBody, acquire, commit, prepare, dispatch, executeRaw,
-    restart: (configured = true) => { cell = create(configured); }, advance: (elapsed: number) => { now += elapsed; } };
+    restart: (configured = true) => { cell = create(configured); }, advance: (elapsed: number) => { now += elapsed; }, now: () => now };
 }
 
 describe("Session broker authoritative transaction", () => {
@@ -506,4 +506,174 @@ describe("Session broker authoritative transaction", () => {
     f.restart();
     await expect(f.call({ operation: "acquire-step", body: first.body })).rejects.toMatchObject({ code: "CORRUPT_STATE" });
   }, 30_000);
+});
+
+describe("Session broker recovery of a claimed dispatch start", () => {
+  const reason: SessionBrokerPublicError = { code: 7, reason: "UNCERTAIN", message: "terminal fact missing", retryable: false,
+    retryAfterMs: 0, metadata: {}, requestId: null };
+  async function claimed(replayPolicy: "safe" | "idempotency-key" | "confirm" | "never") {
+    const f = await fixture();
+    const prepared = await f.prepare(replayPolicy);
+    const dispatched = await f.dispatch(prepared.preparation!);
+    const claim = { snapshot: f.snapshot(await f.read()), key: dispatched.body.key, dispatchOpaque: dispatched.permit.opaque,
+      commandDigest: d("a"), nowUnixMs: f.now() };
+    const started = await f.call<SessionBrokerDispatchStartClaim>({ operation: "claim-start", body: claim });
+    expect(started.fresh).toBe(true);
+    const closeAt = dispatched.permit.deadline + SESSION_DISPATCH_START_GRACE_MS;
+    return { f, key: dispatched.body.key, dispatched, claim, started, closeAt };
+  }
+  async function abort(f: Awaited<ReturnType<typeof fixture>>) {
+    const turn = await f.read();
+    await f.executeRaw({ kind: "request_abort", commandId: "abort", expectedEventSequence: turn.eventSequence,
+      turnId: turn.turnId, fence: turn.fence, transactionTime: f.now(), reason: "cancel" });
+  }
+  const retryBody = async (f: Awaited<ReturnType<typeof fixture>>, key: unknown, operationKey = "retry", userConfirmed = false) => ({
+    snapshot: f.snapshot(await f.read()), key, operationKey, operationDigest: d("9"), nowUnixMs: f.now(),
+    deadlineUnixMs: f.now() + 60_000, userConfirmed });
+
+  // Go reaches exactly one of these transitions for an absent/unknown ledger
+  // (or an in-progress one after abort); the store re-checks the start grace.
+  it.each((["safe", "idempotency-key", "never", "confirm"] as const).flatMap((policy) =>
+    [false, true].flatMap((aborted) => [false, true].map((elapsed) => ({ policy, aborted, elapsed })))))(
+    "closes a claimed $policy attempt only after the start grace (abort=$aborted, elapsed=$elapsed)", async ({ policy, aborted, elapsed }) => {
+      const { f, key, dispatched, closeAt } = await claimed(policy);
+      if (aborted) await abort(f);
+      f.advance(closeAt - f.now() - (elapsed ? 0 : 1));
+      const transition = policy === "confirm" ? "block" : (policy === "never" || aborted) ? "settle-recovery" : "prepare-retry";
+      const request = async () => transition === "block"
+        ? f.call({ operation: "block", body: { snapshot: f.snapshot(await f.read()), key, operationKey: "close", operationDigest: d("b"), reason } })
+        : transition === "settle-recovery"
+          ? f.call<SessionBrokerSettlementReceipt>({ operation: "settle-recovery", body: { snapshot: f.snapshot(await f.read()), key,
+            operationKey: "close", operationDigest: d("b"), kind: "interrupted_unknown", error: reason } })
+          : f.call<SessionBrokerPreparationPermit>({ operation: "prepare-retry", body: await retryBody(f, key) });
+      const before = await f.read();
+      if (!elapsed) {
+        await expect(request()).rejects.toMatchObject({ code: "DISPATCH_ALREADY_STARTED" });
+        if (!aborted) await expect(f.call({ operation: "prepare-retry", body: await retryBody(f, key, "early-retry") })).rejects.toMatchObject({ code: "DISPATCH_ALREADY_STARTED" });
+        const after = await f.read();
+        expect(after.eventSequence).toBe(before.eventSequence);
+        expect(after.activeEffect!.phase).toBe("dispatched");
+        expect(after.start).toEqual(before.start);
+        if (aborted) {
+          await expect(f.executeRaw({ kind: "finalize_abort", commandId: "finalize", expectedEventSequence: after.eventSequence,
+            turnId: after.turnId, fence: after.fence, transactionTime: f.now() })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+        }
+        return;
+      }
+      await request();
+      const after = await f.read();
+      if (transition === "block") {
+        expect(after.activeEffect!.phase).toBe("blocked");
+        expect(after.activeEffect!.dispatchAttempt).toBe(1);
+      } else if (transition === "settle-recovery") {
+        expect(after.activeEffect!.phase).toBe("settled");
+        expect(after.unconsumedSettlement!.settlement.kind).toBe("interrupted_unknown");
+        expect(after.start).toBeNull();
+        if (aborted) {
+          await f.executeRaw({ kind: "finalize_abort", commandId: "finalize", expectedEventSequence: after.eventSequence,
+            turnId: after.turnId, fence: after.fence, transactionTime: f.now() });
+          expect((await f.state()).terminalTurns[0]!.status).toBe("aborted");
+        }
+      } else {
+        const reservation = after.preparation!;
+        expect(reservation.dispatchAttempt).toBe(2);
+        const next = await f.dispatch(reservation, f.snapshot(before), "retry-dispatch");
+        expect(next.permit.dispatchAttempt).toBe(2);
+        expect(next.permit.opaque).not.toEqual(dispatched.permit.opaque);
+        const current = await f.read();
+        expect(current.activeEffect!.dispatchAttempt).toBe(2);
+        expect(current.activeEffect!.lastDispatch!.start).toBeNull();
+        expect(current.start).toBeNull();
+      }
+    });
+
+  it("never restarts the claimed attempt and keeps one start tombstone per attempt across restarts", async () => {
+    const { f, key, dispatched, claim, started, closeAt } = await claimed("safe");
+    f.advance(closeAt - f.now());
+    const before = await f.read();
+    await f.call({ operation: "prepare-retry", body: await retryBody(f, key) });
+    // The closed attempt's claim only replays its original non-fresh receipt;
+    // no other command can claim attempt 1 again.
+    const replayClosedClaim = async () => {
+      const current = { ...claim, snapshot: f.snapshot(await f.read()), nowUnixMs: f.now() };
+      expect(await f.call({ operation: "claim-start", body: current })).toEqual({ ...started, fresh: false });
+      await expect(f.call({ operation: "claim-start", body: { ...current, commandDigest: d("e") } }))
+        .rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+    };
+    await replayClosedClaim();
+    const retried = await f.dispatch((await f.read()).preparation!, f.snapshot(before), "retry-dispatch");
+    await replayClosedClaim();
+    const second = { snapshot: f.snapshot(await f.read()), key, dispatchOpaque: retried.permit.opaque, commandDigest: d("f"), nowUnixMs: f.now() };
+    const secondStart = await f.call<SessionBrokerDispatchStartClaim>({ operation: "claim-start", body: second });
+    expect(secondStart.fresh).toBe(true);
+    expect(secondStart.permit.dispatch.dispatchAttempt).toBe(2);
+    f.restart();
+    expect(await f.call({ operation: "claim-start", body: second })).toEqual({ ...secondStart, fresh: false });
+    const stored = await f.state();
+    expect(stored.commandReceipts.filter(({ outcome }) => outcome.kind === "dispatch_start_claimed")).toHaveLength(2);
+    expect(stored.effects[0]!.lastDispatch!.start!.dispatchAttempt).toBe(2);
+    // Attempt 2 now has its own grace, measured from its own deadline.
+    await expect(f.call({ operation: "prepare-retry", body: await retryBody(f, key, "retry-again") })).rejects.toMatchObject({ code: "DISPATCH_ALREADY_STARTED" });
+    expect(retried.permit.deadline).toBeGreaterThan(dispatched.permit.deadline);
+    // Both tombstones survive archiving of the hot command receipts.
+    for (let index = 0; index < 40; index += 1) {
+      const turn = await f.read();
+      await f.executeRaw({ kind: "rotate_turn_lease", commandId: `rotate-${index}`, expectedEventSequence: turn.eventSequence,
+        turnId: turn.turnId, fence: turn.fence, transactionTime: f.now(),
+        nextTurnLeaseGeneration: turn.fence.turnLeaseGeneration + 1, nextLeaseExpiresAt: 1_000_000 });
+    }
+    f.restart();
+    const archived = await f.state();
+    expect(archived.commandReceipts.some(({ outcome }) => outcome.kind === "dispatch_start_claimed")).toBe(false);
+    expect(archived.history!.dispatchStartReceipts.map(({ outcome }) =>
+      outcome.kind === "dispatch_start_claimed" ? outcome.startPermit.dispatchPermitClaims.dispatchAttempt : 0)).toEqual([1, 2]);
+    expect(await f.call({ operation: "claim-start", body: second })).toEqual({ ...secondStart, fresh: false });
+  });
+
+  it("resolves a confirm block made from a closed claim by confirmed retry or by abort", async () => {
+    for (const aborted of [false, true]) {
+      const { f, key, closeAt } = await claimed("confirm");
+      f.advance(closeAt - f.now());
+      await f.call({ operation: "block", body: { snapshot: f.snapshot(await f.read()), key, operationKey: "block", operationDigest: d("b"), reason } });
+      if (aborted) {
+        await abort(f);
+        await f.call({ operation: "settle-recovery", body: { snapshot: f.snapshot(await f.read()), key,
+          operationKey: "interrupt", operationDigest: d("c"), kind: "interrupted_unknown", error: reason } });
+        const turn = await f.read();
+        await f.executeRaw({ kind: "finalize_abort", commandId: "finalize", expectedEventSequence: turn.eventSequence,
+          turnId: turn.turnId, fence: turn.fence, transactionTime: f.now() });
+        expect((await f.state()).terminalTurns[0]!.status).toBe("aborted");
+      } else {
+        const old = f.snapshot(await f.read());
+        const reservation = await f.call<SessionBrokerPreparationPermit>({ operation: "prepare-retry", body: await retryBody(f, key, "confirmed", true) });
+        expect(reservation.dispatchAttempt).toBe(2);
+        expect((await f.dispatch(reservation, old, "confirmed-dispatch")).permit.dispatchAttempt).toBe(2);
+        expect((await f.read()).activeEffect!.phase).toBe("dispatched");
+      }
+    }
+  });
+
+  it("rejects a commit fact that arrives after the claimed attempt was closed", async () => {
+    for (const policy of ["never", "safe"] as const) {
+      const { f, key, closeAt } = await claimed(policy);
+      f.advance(closeAt - f.now());
+      if (policy === "never") {
+        await f.call({ operation: "settle-recovery", body: { snapshot: f.snapshot(await f.read()), key,
+          operationKey: "interrupt", operationDigest: d("c"), kind: "interrupted_unknown", error: reason } });
+      } else {
+        const before = await f.read();
+        await f.call({ operation: "prepare-retry", body: await retryBody(f, key) });
+        await f.dispatch((await f.read()).preparation!, f.snapshot(before), "retry-dispatch");
+      }
+      const closed = await f.read();
+      const late = f.call({ operation: "confirm", body: { snapshot: f.snapshot(closed), key, operationKey: "late-confirm",
+        operationDigest: d("d"), dispatchAttempt: 1, providerRequestId: "provider-request", providerRouteDigest: d("8"),
+        externalCommitId: "external-commit", resultRef: null } });
+      await expect(late).rejects.toMatchObject({ code: policy === "never" ? "FAILED_PRECONDITION" : "CONFLICT" });
+      const after = await f.read();
+      expect(after.eventSequence).toBe(closed.eventSequence);
+      expect(after.activeEffect).toEqual(closed.activeEffect);
+      expect(after.activeEffect!.externalCommitId).toBeNull();
+    }
+  });
 });

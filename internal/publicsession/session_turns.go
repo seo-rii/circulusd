@@ -3,14 +3,12 @@ package publicsession
 import (
 	"context"
 	"reflect"
-	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/dependency"
 	"github.com/hancomac/circulusd/internal/idempotency"
 	"github.com/hancomac/circulusd/internal/identity"
 	"github.com/hancomac/circulusd/internal/sessionadmission"
-	"golang.org/x/text/unicode/norm"
 )
 
 const maximumSessionTurnInputBytes = 1 << 20
@@ -111,7 +109,7 @@ func (service *SessionTurnService) CreateTurn(ctx context.Context, request Creat
 	inputMessages := make(canonical.Array, 0, len(messages))
 	totalBytes := 0
 	for _, message := range messages {
-		if message.Role != "user" || message.Content == "" || !utf8.ValidString(message.Content) || !norm.NFC.IsNormalString(message.Content) {
+		if message.Role != "user" || message.Content == "" || !canonical.IsCanonicalText(message.Content) {
 			return CreateTurnResult{}, ErrInvalidRequest
 		}
 		totalBytes += len(message.Content)

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/identity"
-	"golang.org/x/text/unicode/norm"
 )
 
 const admissionPlanIngressPath = "/circulusd/state/v1/session-turn:plan"
@@ -83,7 +82,7 @@ func SnapshotAdmissionPlanningRequest(request PlanSessionTurnAdmissionRequest) (
 			return request, ErrInvalidRequest
 		}
 		content, ok := message["content"].(string)
-		if !ok || content == "" || !norm.NFC.IsNormalString(content) {
+		if !ok || content == "" || !canonical.IsCanonicalText(content) {
 			return request, ErrInvalidRequest
 		}
 		semantic[i] = canonical.Array{"user", content}

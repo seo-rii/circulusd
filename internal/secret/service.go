@@ -15,8 +15,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/identity"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -29,6 +29,8 @@ const (
 	maximumHandleTTL           = time.Hour
 	defaultRecoveryTimeout     = 30 * time.Second
 	maximumRecoveryTimeout     = 5 * time.Minute
+	defaultRecoveryHold        = 5 * time.Minute
+	maximumRecoveryHold        = time.Hour
 	maximumSharedGeneration    = uint64(9_007_199_254_740_991)
 	maximumAdmissionProofBytes = 4096
 )
@@ -37,6 +39,17 @@ var (
 	secretIDPattern        = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,255}$`)
 	environmentNamePattern = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,255}$`)
 	digestPattern          = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+)
+
+// Names a sandbox-env secret must never occupy: loader, interpreter, and shell
+// start-up hooks turn the secret value into code or search paths, and
+// CIRCULUSD_ is reserved for the platform's own sandbox configuration.
+var (
+	deniedEnvironmentNames = map[string]struct{}{
+		"PATH": {}, "BASH_ENV": {}, "ENV": {}, "NODE_OPTIONS": {}, "PYTHONPATH": {},
+		"PYTHONSTARTUP": {}, "PERL5OPT": {}, "RUBYOPT": {}, "JAVA_TOOL_OPTIONS": {}, "GCONV_PATH": {},
+	}
+	deniedEnvironmentPrefixes = []string{"LD_", "CIRCULUSD_"}
 )
 
 type Service struct {
@@ -57,6 +70,7 @@ type Service struct {
 	handleTTL            time.Duration
 	serviceBinding       string
 	recoveryTimeout      time.Duration
+	recoveryHold         time.Duration
 }
 
 func NewService(config Config) (*Service, error) {
@@ -119,6 +133,13 @@ func NewService(config Config) (*Service, error) {
 	if recoveryTimeout <= 0 || recoveryTimeout > maximumRecoveryTimeout {
 		return nil, ErrInvalidConfig
 	}
+	recoveryHold := config.RecoveryHold
+	if recoveryHold == 0 {
+		recoveryHold = defaultRecoveryHold
+	}
+	if recoveryHold <= 0 || recoveryHold > maximumRecoveryHold {
+		return nil, ErrInvalidConfig
+	}
 	now := config.Now
 	if now == nil {
 		now = time.Now
@@ -131,7 +152,7 @@ func NewService(config Config) (*Service, error) {
 		maximumResponseBytes: config.MaximumResponseBytes,
 		maximumSecretBytes:   maximumSecretBytes, maximumTokenTTL: maximumTokenTTL,
 		handleTTL: handleTTL, serviceBinding: config.ServiceBinding,
-		recoveryTimeout: recoveryTimeout,
+		recoveryTimeout: recoveryTimeout, recoveryHold: recoveryHold,
 	}, nil
 }
 
@@ -164,10 +185,10 @@ func (service *Service) IssueHandle(ctx context.Context, request IssueRequest) (
 	record, err := service.store.Get(ctx, request.Access.TenantID, request.SecretID)
 	defer clear(record.Value)
 	if err != nil {
-		if err == ErrSecretNotFound {
-			return Handle{}, err
+		if errors.Is(err, ErrSecretNotFound) {
+			return Handle{}, ErrSecretNotFound
 		}
-		return Handle{}, fmt.Errorf("%w: read failed", ErrSecretNotFound)
+		return Handle{}, storeFailure(ctx, err)
 	}
 	if validateRecord(record, service.maximumSecretBytes) != nil {
 		return Handle{}, ErrInvalidRequest
@@ -256,7 +277,7 @@ func (service *Service) UseGateway(
 		return GatewayResponse{}, ErrExposureDenied
 	}
 	if err := service.appendAudit(ctx, record, request.Access, OperationGatewayUse, ""); err != nil {
-		return GatewayResponse{}, err
+		return GatewayResponse{}, withContextCause(ctx, err)
 	}
 	material := CredentialMaterial{
 		Exposure: record.Exposure, InjectionName: record.InjectionName,
@@ -281,7 +302,7 @@ func (service *Service) UseGateway(
 		clear(seed)
 		if mintErr != nil {
 			clear(tokenValue)
-			return GatewayResponse{}, ErrTokenFailed
+			return GatewayResponse{}, withContextCause(ctx, ErrTokenFailed)
 		}
 		if len(tokenValue) == 0 || len(tokenValue) > service.maximumSecretBytes ||
 			!tokenExpiresAt.After(now) || tokenExpiresAt.After(now.Add(service.maximumTokenTTL)) {
@@ -299,8 +320,23 @@ func (service *Service) UseGateway(
 		Authority: request.Access, Endpoint: request.Endpoint, Audience: request.Audience,
 		Payload: append([]byte(nil), request.Payload...), Recovery: recovery,
 	}, material)
+	if dispatchErr != nil && errors.Is(dispatchErr, ErrGatewayNotDispatched) {
+		// The dispatcher proved nothing left the process: release this use now.
+		// The dependency error itself is dropped because it may echo material.
+		releaseLease = true
+		return GatewayResponse{}, withContextCause(ctx, fmt.Errorf("%w: %w", ErrGatewayFailed, ErrGatewayNotDispatched))
+	}
 	if dispatchErr != nil || !response.RecoveryDurable || response.Recovery != recovery {
-		return GatewayResponse{Recovery: recovery}, ErrGatewayFailed
+		// Only this recovery ID stays pending. Other uses proceed, and the hold
+		// stops fencing rotation once it expires; a failed hold write leaves the
+		// stricter active fence in place until RecoverGateway.
+		service.holdUseForRecovery(ctx, lease, recovery)
+		failure := withContextCause(ctx, ErrGatewayFailed)
+		if ctx.Err() == nil && dispatchErr != nil &&
+			(errors.Is(dispatchErr, context.DeadlineExceeded) || errors.Is(dispatchErr, context.Canceled)) {
+			failure = errors.Join(failure, contextCause(dispatchErr))
+		}
+		return GatewayResponse{Recovery: recovery}, failure
 	}
 	releaseLease = true
 	if len(response.Payload) > service.maximumResponseBytes {
@@ -339,7 +375,7 @@ func (service *Service) UseSandbox(
 	if err := service.appendAudit(
 		ctx, recordIdentity, request.Access, OperationSandboxUse, request.InvocationID,
 	); err != nil {
-		return SandboxCleanupReceipt{}, err
+		return SandboxCleanupReceipt{}, withContextCause(ctx, err)
 	}
 	digest := sha256.Sum256([]byte(fmt.Sprintf(
 		"circulusd.sandbox-secret-cache.v3\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%t",
@@ -394,13 +430,7 @@ func (service *Service) UseSandbox(
 		ExpectedVersion: request.Handle.version, Recovery: recovery, Admission: admission,
 	})
 	if err != nil {
-		if err == ErrStoreInUse {
-			return SandboxCleanupReceipt{}, ErrStoreInUse
-		}
-		if err == ErrSecretNotFound {
-			return SandboxCleanupReceipt{}, ErrStaleHandle
-		}
-		return SandboxCleanupReceipt{}, fmt.Errorf("%w: reservation failed", ErrStaleHandle)
+		return SandboxCleanupReceipt{}, classifyUseStoreError(ctx, err)
 	}
 	releaseLease := false
 	defer func() {
@@ -479,13 +509,10 @@ func (service *Service) UseSandbox(
 		if contextErr := ctx.Err(); contextErr != nil {
 			return SandboxCleanupReceipt{}, contextErr
 		}
-		if err == ErrSecretNotFound || err == ErrUseLeaseInvalid {
+		if errors.Is(err, ErrUseLeaseInvalid) {
 			return SandboxCleanupReceipt{}, ErrStaleHandle
 		}
-		if err == ErrStoreInUse {
-			return SandboxCleanupReceipt{}, ErrStoreInUse
-		}
-		return SandboxCleanupReceipt{}, ErrAccessDenied
+		return SandboxCleanupReceipt{}, classifyUseStoreError(ctx, err)
 	}
 	defer clear(record.Value)
 	if validateRecord(record, service.maximumSecretBytes) != nil || !record.Active ||
@@ -579,7 +606,7 @@ func (service *Service) RecoverSandbox(
 		return SandboxQuarantineReceipt{}, err
 	}
 	if err := service.store.ValidateUseRecovery(ctx, recovery); err != nil {
-		return SandboxQuarantineReceipt{}, ErrUseLeaseInvalid
+		return SandboxQuarantineReceipt{}, classifyRecoveryStoreError(ctx, err)
 	}
 	if err := service.appendRecoveryAudit(ctx, RecoveryContainSandbox, request.Authority, recovery); err != nil {
 		return SandboxQuarantineReceipt{}, err
@@ -626,7 +653,7 @@ func (service *Service) RecoverGateway(
 		return GatewayRecoveryReference{}, err
 	}
 	if err := service.store.ValidateUseRecovery(ctx, recovery); err != nil {
-		return GatewayRecoveryReference{}, ErrUseLeaseInvalid
+		return GatewayRecoveryReference{}, classifyRecoveryStoreError(ctx, err)
 	}
 	if err := service.appendRecoveryAudit(ctx, RecoveryReleaseGateway, request.Authority, recovery); err != nil {
 		return recovery, err
@@ -709,13 +736,7 @@ func (service *Service) beginHandleUse(
 	})
 	if err != nil {
 		clear(record.Value)
-		if err == ErrSecretNotFound {
-			return Record{}, UseLease{}, ErrStaleHandle
-		}
-		if err == ErrStoreInUse {
-			return Record{}, UseLease{}, ErrStoreInUse
-		}
-		return Record{}, UseLease{}, fmt.Errorf("%w: read failed", ErrStaleHandle)
+		return Record{}, UseLease{}, classifyUseStoreError(ctx, err)
 	}
 	if validateRecord(record, service.maximumSecretBytes) != nil || !record.Active ||
 		record.TenantID != access.TenantID || record.SecretID != handle.secretID ||
@@ -777,6 +798,72 @@ func (service *Service) releaseUse(ctx context.Context, lease UseLease) error {
 		return ErrUseReleaseUnconfirmed
 	}
 	return nil
+}
+
+func (service *Service) holdUseForRecovery(ctx context.Context, lease UseLease, recovery UseRecoveryBinding) {
+	holdUntil := service.now().Round(0).UTC().Add(service.recoveryHold)
+	if holdUntil.After(recovery.AuthorityExpiresAt) {
+		holdUntil = recovery.AuthorityExpiresAt
+	}
+	holdContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), service.recoveryTimeout)
+	defer cancel()
+	_ = service.store.HoldUseForRecovery(holdContext, UseRecoveryHold{
+		Lease: lease, Recovery: recovery, HoldUntil: holdUntil,
+	})
+}
+
+// classifyUseStoreError maps a Store use-admission failure to a public
+// sentinel. Only an affirmative not-found answer means the handle is stale;
+// anything unrecognized is a store outage, never a stale handle.
+func classifyUseStoreError(ctx context.Context, err error) error {
+	switch {
+	case errors.Is(err, ErrSecretNotFound):
+		return ErrStaleHandle
+	case errors.Is(err, ErrStoreInUse):
+		return ErrStoreInUse
+	case errors.Is(err, ErrAccessDenied):
+		return ErrAccessDenied
+	case errors.Is(err, ErrUseLeaseInvalid):
+		return ErrUseLeaseInvalid
+	default:
+		return storeFailure(ctx, err)
+	}
+}
+
+func classifyRecoveryStoreError(ctx context.Context, err error) error {
+	if errors.Is(err, ErrUseLeaseInvalid) {
+		return ErrUseLeaseInvalid
+	}
+	return storeFailure(ctx, err)
+}
+
+// storeFailure reports a Store error that is not an affirmative answer. The
+// caller's cancellation or deadline stays matchable with errors.Is; the store's
+// own error text is not propagated.
+func storeFailure(ctx context.Context, err error) error {
+	if contextErr := ctx.Err(); contextErr != nil {
+		return contextErr
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return errors.Join(ErrStoreUnavailable, contextCause(err))
+	}
+	return ErrStoreUnavailable
+}
+
+func contextCause(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return context.Canceled
+}
+
+// withContextCause keeps a dependency failure's public sentinel while making
+// the caller's own cancellation or deadline matchable with errors.Is.
+func withContextCause(ctx context.Context, err error) error {
+	if contextErr := ctx.Err(); contextErr != nil {
+		return errors.Join(err, contextErr)
+	}
+	return err
 }
 
 func (service *Service) completeUseRecovery(ctx context.Context, recovery UseRecoveryBinding) error {
@@ -956,7 +1043,7 @@ func validateRecoveryAuthority(authority RecoveryAuthority) error {
 }
 
 func validateSecretID(value string) error {
-	if !secretIDPattern.MatchString(value) || !utf8.ValidString(value) || !norm.NFC.IsNormalString(value) {
+	if !secretIDPattern.MatchString(value) || !canonical.IsCanonicalText(value) {
 		return ErrInvalidRequest
 	}
 	return nil
@@ -979,7 +1066,8 @@ func validateBinding(exposure ExposureClass, injectionName string, endpoint stri
 			return ErrInvalidRequest
 		}
 	case ExposureSandboxEnv:
-		if !environmentNamePattern.MatchString(injectionName) || endpoint != "" || audience != "" {
+		if !environmentNamePattern.MatchString(injectionName) || deniedEnvironmentName(injectionName) ||
+			endpoint != "" || audience != "" {
 			return ErrInvalidRequest
 		}
 	case ExposureSandboxFile:
@@ -992,6 +1080,18 @@ func validateBinding(exposure ExposureClass, injectionName string, endpoint stri
 		return ErrInvalidRequest
 	}
 	return nil
+}
+
+func deniedEnvironmentName(name string) bool {
+	if _, denied := deniedEnvironmentNames[name]; denied {
+		return true
+	}
+	for _, prefix := range deniedEnvironmentPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateEndpoint(value string) error {
@@ -1011,8 +1111,8 @@ func validateBoundedText(value string, allowEmpty bool) error {
 }
 
 func validateTextWithin(value string, allowEmpty bool, maximumBytes int) error {
-	if (!allowEmpty && value == "") || len(value) > maximumBytes || !utf8.ValidString(value) ||
-		!norm.NFC.IsNormalString(value) {
+	if (!allowEmpty && value == "") || len(value) > maximumBytes ||
+		!canonical.IsCanonicalText(value) {
 		return ErrInvalidRequest
 	}
 	for _, character := range value {

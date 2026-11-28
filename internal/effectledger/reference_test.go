@@ -131,6 +131,14 @@ func TestReferenceLedgerRejectsInvalidOccurrenceBindings(t *testing.T) {
 			d.ParentOperation = strings.Repeat("é", 129)
 		}},
 		{"non NFC raw parent", func(d *broker.DispatchPermit) { d.ParentOperationID = identity.ID{}; d.ParentOperation = "e\u0301" }},
+		{"decomposed 31 combining marks raw parent", func(d *broker.DispatchPermit) {
+			d.ParentOperationID = identity.ID{}
+			d.ParentOperation = "a" + strings.Repeat("\u0301", 31)
+		}},
+		{"NFC 31 combining marks raw parent", func(d *broker.DispatchPermit) {
+			d.ParentOperationID = identity.ID{}
+			d.ParentOperation = "\u00e1" + strings.Repeat("\u0301", 30)
+		}},
 		{"control raw parent", func(d *broker.DispatchPermit) {
 			d.ParentOperationID = identity.ID{}
 			d.ParentOperation = "parent\nother"

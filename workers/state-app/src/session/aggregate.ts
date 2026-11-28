@@ -35,6 +35,7 @@ import {
   SESSION_STATE_MAX_ENCODED_ITEMS,
   SESSION_CAPACITY_RESERVE_UNIT_BYTES,
   SESSION_CAPACITY_RESERVE_UNIT_ITEMS,
+  SESSION_DISPATCH_START_GRACE_MS,
   SESSION_TURN_INPUT_DIGEST_DOMAIN,
   SESSION_TURN_INPUT_DIGEST_SCHEMA_VERSION,
   SESSION_VALUE_MAX_ENCODED_BYTES,
@@ -199,6 +200,16 @@ function validatedNormalizedValue(
     }
     throw error;
   }
+}
+
+/**
+ * Whether trusted time has passed a claimed attempt's permit deadline plus the
+ * start grace, after which no provider start can still follow that claim and
+ * recovery may close the attempt as unknown. False for an unclaimed attempt.
+ */
+export function dispatchStartGraceElapsed(effect: SessionEffect, transactionTime: number): boolean {
+  const start = effect.lastDispatch?.start;
+  return start !== null && start !== undefined && transactionTime >= start.deadline + SESSION_DISPATCH_START_GRACE_MS;
 }
 
 // Charge the final durable state plus all outstanding completion/recovery work
@@ -2098,7 +2109,11 @@ export function assertSessionInvariants(state: SessionAggregateState): void {
   }
 
   const commandIds = new Set<string>();
-  const dispatchStartReceiptEffectIds = new Set<string>();
+  // One start claim receipt per (effect, attempt). A receipt for an earlier
+  // attempt stays as that attempt's tombstone after recovery closed it as
+  // unknown past its start grace and moved the effect to a new attempt.
+  const dispatchStartReceiptKeys = new Set<string>();
+  const dispatchStartKey = (effectId: string, attempt: number) => `${effectId}\u0000${attempt}`;
   if (state.commandReceipts.length !== state.eventSequence - commandThrough) {
     sessionError("FAILED_PRECONDITION", "eventSequence does not match command receipt count");
   }
@@ -2128,24 +2143,35 @@ export function assertSessionInvariants(state: SessionAggregateState): void {
     );
     if (receipt.outcome.kind === "dispatch_start_claimed") {
       const effect = effectById(state, receipt.outcome.effectId);
-      const lastDispatch = effect?.lastDispatch;
-      const start = lastDispatch?.start;
       const dispatch = parseDispatchPermitClaims(
         receipt.outcome.startPermit.dispatchPermitClaims,
       );
+      const superseded = effect !== undefined && dispatch.dispatchAttempt < effect.dispatchAttempt;
+      const lastDispatch = superseded ? undefined : effect?.lastDispatch;
+      const start = lastDispatch?.start;
       if (
         effect === undefined ||
-        lastDispatch === null ||
-        lastDispatch === undefined ||
-        start === null ||
-        start === undefined ||
-        dispatchStartReceiptEffectIds.has(effect.effectId) ||
+        (!superseded && (
+          lastDispatch === null ||
+          lastDispatch === undefined ||
+          start === null ||
+          start === undefined ||
+          receipt.outcome.startPermit.claimedEventSequence !==
+            start.claimedEventSequence ||
+          receipt.outcome.startPermit.providerRequestId !== lastDispatch.providerRequestId ||
+          receipt.outcome.startPermit.commandDigest !== start.commandDigest ||
+          dispatch.dispatchAttempt !== effect.dispatchAttempt ||
+          dispatch.dispatchAttempt !== lastDispatch.dispatchAttempt ||
+          dispatch.turnLeaseGeneration !== lastDispatch.turnLeaseGeneration ||
+          dispatch.placementGeneration !== lastDispatch.placementGeneration ||
+          dispatch.sandboxGeneration !== lastDispatch.sandboxGeneration ||
+          dispatch.authorizationGeneration !== lastDispatch.authorizationGeneration ||
+          dispatch.providerRouteDigest !== lastDispatch.providerRouteDigest ||
+          dispatch.deadline !== lastDispatch.deadline
+        )) ||
+        dispatchStartReceiptKeys.has(dispatchStartKey(effect.effectId, dispatch.dispatchAttempt)) ||
         receipt.outcome.startPermit.claimedEventSequence !==
           receipt.committedEventSequence ||
-        receipt.outcome.startPermit.claimedEventSequence !==
-          start.claimedEventSequence ||
-        receipt.outcome.startPermit.providerRequestId !== lastDispatch.providerRequestId ||
-        receipt.outcome.startPermit.commandDigest !== start.commandDigest ||
         dispatch.tenantId !== effect.tenantId ||
         dispatch.userId !== effect.userId ||
         dispatch.sessionId !== effect.sessionId ||
@@ -2157,29 +2183,21 @@ export function assertSessionInvariants(state: SessionAggregateState): void {
         dispatch.operation !== effect.operation ||
         dispatch.replayPolicy !== effect.replayPolicy ||
         dispatch.parentOperationId !== effect.parentOperationId ||
-        dispatch.ordinal !== effect.ordinal ||
-        dispatch.dispatchAttempt !== effect.dispatchAttempt ||
-        dispatch.dispatchAttempt !== lastDispatch.dispatchAttempt ||
-        dispatch.turnLeaseGeneration !== lastDispatch.turnLeaseGeneration ||
-        dispatch.placementGeneration !== lastDispatch.placementGeneration ||
-        dispatch.sandboxGeneration !== lastDispatch.sandboxGeneration ||
-        dispatch.authorizationGeneration !== lastDispatch.authorizationGeneration ||
-        dispatch.providerRouteDigest !== lastDispatch.providerRouteDigest ||
-        dispatch.deadline !== lastDispatch.deadline
+        dispatch.ordinal !== effect.ordinal
       ) {
         sessionError(
           "FAILED_PRECONDITION",
           "dispatch start receipt does not match its durable start tombstone",
         );
       }
-      dispatchStartReceiptEffectIds.add(effect.effectId);
+      dispatchStartReceiptKeys.add(dispatchStartKey(effect.effectId, dispatch.dispatchAttempt));
     }
   }
   for (const effect of state.effects) {
     if (
       effect.lastDispatch !== null &&
       effect.lastDispatch.start !== null &&
-      !dispatchStartReceiptEffectIds.has(effect.effectId)
+      !dispatchStartReceiptKeys.has(dispatchStartKey(effect.effectId, effect.lastDispatch.dispatchAttempt))
     ) {
       sessionError(
         "FAILED_PRECONDITION",
@@ -3901,10 +3919,17 @@ async function applySessionCoreCommand(
       if (effect.phase !== "dispatched") {
         sessionError("FAILED_PRECONDITION", "only an uncertain dispatched effect is recoverable");
       }
-      if (effect.lastDispatch?.start !== null) {
+      const recoveryTime = validatedInteger(
+        context?.transactionTime ?? command.transactionTime,
+        context === undefined ? "transactionTime" : "host transactionTime",
+        0,
+      );
+      // A claimed attempt is never restarted. Only after its start grace may
+      // recovery leave it as unknown and continue with a new attempt.
+      if (effect.lastDispatch?.start !== null && !dispatchStartGraceElapsed(effect, recoveryTime)) {
         sessionError(
           "FAILED_PRECONDITION",
-          "a claimed dispatch start must be resolved through the external ledger",
+          "a claimed dispatch start must be resolved through the external ledger until its start grace has elapsed",
         );
       }
       if (active.abortRequested) {
@@ -4044,8 +4069,9 @@ async function applySessionCoreCommand(
             "confirmed retry requires transactionTime < deadline <= leaseExpiresAt",
           );
         }
-        if (effect.lastDispatch?.start !== null) {
-          sessionError("FAILED_PRECONDITION", "a claimed dispatch attempt cannot be retried");
+        if (effect.lastDispatch?.start !== null &&
+          !dispatchStartGraceElapsed(effect, context?.transactionTime ?? transactionTime)) {
+          sessionError("FAILED_PRECONDITION", "a claimed dispatch attempt cannot be retried before its start grace has elapsed");
         }
         const providerRouteDigest = parseDigest(
           command.providerRouteDigest,
