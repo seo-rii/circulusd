@@ -1,4 +1,4 @@
-import { isDigest, type Digest } from "@circulusd/protocol-types";
+import { isCanonicalText, isDigest, type Digest } from "@circulusd/protocol-types";
 
 import { sessionError } from "./errors.ts";
 import { assertSessionBrokerAuthority, validateSessionBrokerCommandShape } from "./broker-validation.ts";
@@ -19,7 +19,7 @@ const textEncoder = new TextEncoder();
 // key boundary. This is a lookup guard, not another command schema/parser.
 function lookupIdentifier(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.isWellFormed() &&
-    value === value.normalize("NFC") && textEncoder.encode(value).byteLength <= 256 &&
+    isCanonicalText(value) && textEncoder.encode(value).byteLength <= 256 &&
     !/\p{Cc}/u.test(value);
 }
 

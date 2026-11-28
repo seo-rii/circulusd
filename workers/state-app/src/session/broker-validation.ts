@@ -1,4 +1,6 @@
-import { encodeCanonicalCbor, normalizeProtocolValue, parseDigest, parseEngineStepResult } from "@circulusd/protocol-types";
+import {
+  encodeCanonicalCbor, isCanonicalText, normalizeProtocolValue, parseDigest, parseEngineStepResult,
+} from "@circulusd/protocol-types";
 import { sessionError } from "./errors.ts";
 import type { SessionBrokerAuthority, SessionBrokerCommand, SessionBrokerPolicy, SessionBrokerRequest, SessionBrokerSnapshot } from "./broker-types.ts";
 import type { SessionAggregateState } from "./types.ts";
@@ -25,7 +27,7 @@ export function brokerInteger(value: unknown, field: string, minimum = 0): asser
 }
 export function brokerIdentifier(value: unknown, field: string): asserts value is string {
   if (typeof value !== "string" || value.length === 0 || !value.isWellFormed() ||
-    value !== value.normalize("NFC") || encoder.encode(value).byteLength > 256 || /\p{Cc}/u.test(value)) {
+    !isCanonicalText(value) || encoder.encode(value).byteLength > 256 || /\p{Cc}/u.test(value)) {
     sessionError("INVALID_ARGUMENT", `${field} must be a canonical bounded identifier`);
   }
 }

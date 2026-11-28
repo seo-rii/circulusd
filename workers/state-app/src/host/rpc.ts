@@ -70,7 +70,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
   Object.freeze({
     "session.initialize": Object.freeze({
       schemaDigest:
-        "sha256:a85841961d821f384cd76fb7384df76683862077f2e1c53f5dc8cf52f1767da5",
+        "sha256:228569c6e62c3b74e8b1cabcd7180afd76877a9ce4c123d713364504f0e94a02",
       requestMaxEncodedBytes: 2 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -78,7 +78,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "session.execute": Object.freeze({
       schemaDigest:
-        "sha256:f7790ae50047392c6cc7771cea7389289560ab5e634f33a1a6b6c5e415e96b3a",
+        "sha256:235acab9de2101170a47141d8d99d9b5fd129e5e36b723db2fb86e7463993155",
       requestMaxEncodedBytes: 9 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: 9 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -86,7 +86,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "session.read": Object.freeze({
       schemaDigest:
-        "sha256:928854ecca3d0e96cf350aff35f5b348b75d1077d511513a502b824efc0295eb",
+        "sha256:442ace106ddaa0617ac2e1c5b57d125197cc1b0b4735cc373db23eb8c5fd96b0",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: 4 * MEBIBYTE,
@@ -97,7 +97,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     // envelope.
     "session.read-blob": Object.freeze({
       schemaDigest:
-        "sha256:ca23e8f6a9cde9c891960e6e08c2512719ce1ae865e3fbef957078ee9302a1a7",
+        "sha256:113147a7febdec30fd572275d8f670c4365ee627b69f0be7d6e9892cdbafb0b8",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: 4 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -105,7 +105,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "session.read-events": Object.freeze({
       schemaDigest:
-        "sha256:b6273b2e347a9386bbff123bab8f55a486f60ca6b5e410829ff95ef78121e083",
+        "sha256:25658bb032fee21e02a187f299df3ace4e99b0a374b3823fa58fd3dfe823c5d6",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -113,7 +113,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "workspace.initialize": Object.freeze({
       schemaDigest:
-        "sha256:bc0bb0ced6759b479ff2a1d831047fc3454987e97a05639a1a7164b440ec023d",
+        "sha256:e6e77514c0f88b83dd94f22e86e74a9dc6d21e6f615d2bba718458fd884c1b45",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -121,7 +121,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "workspace.execute": Object.freeze({
       schemaDigest:
-        "sha256:4a378473a27316aa72f131cd249a7203c98979fac7825ff90b7c41831acbf916",
+        "sha256:e3a97b9b30b066bc559e01f68c54b904029031d563490fd76507e4490b5efe24",
       requestMaxEncodedBytes: 9 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: 9 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -129,7 +129,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "workspace.lookup-invocation": Object.freeze({
       schemaDigest:
-        "sha256:282660773c67a809c7bb1756f1197ff948aa9ae925c3891b0d91e742d10b1181",
+        "sha256:f93a56763cd22366e7ec94eff7327df6d49dc9d65b180084d92d8bdea9069bb1",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: 9 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -137,7 +137,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "user.initialize": Object.freeze({
       schemaDigest:
-        "sha256:85772459d1fee4e2841a1984064952590d98306ea4f57d4eefcc05fe07d8f164",
+        "sha256:6e0c2fda1020afe2ca47d29382c1a940fe78f151f85b0c004327b594084e4da3",
       requestMaxEncodedBytes: 3 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -145,7 +145,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "user.execute": Object.freeze({
       schemaDigest:
-        "sha256:2bf1f807546a7109409bd45fcb442a4e3e00cc58765b76bdacbf539149550a9e",
+        "sha256:2b5813aa4830b16c4ca4d46261f54800d9f393c8c86c2ffa9c4d5375a74e1a64",
       requestMaxEncodedBytes: 3 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -153,7 +153,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "user.read": Object.freeze({
       schemaDigest:
-        "sha256:2463648da1bca3878349e656746c3131030557d9ada5bb762a1d308f7378e40e",
+        "sha256:dab7191d51cf39637595dec9a3fc6c96d87b1637371a1f31f14b0ff57d610cc2",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: 2 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -161,7 +161,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "extension-state.initialize": Object.freeze({
       schemaDigest:
-        "sha256:61a720b62437b1b1efbda7392069d01a4167d66d388aad0b35c3327066ab021f",
+        "sha256:d1854f16f63e76a65a11eeb4bd0f1883c17e644171e37c664599e979453305fb",
       requestMaxEncodedBytes: 3 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -169,7 +169,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "extension-state.execute": Object.freeze({
       schemaDigest:
-        "sha256:afb176ae7dd652d320c7a76b11085e0825674c6ea8011fa09e1e6ee76f0d53e1",
+        "sha256:50b2e684033a7cff8c1b4783ffcb6796f22485ea17991744e010ec758140d48e",
       requestMaxEncodedBytes: 3 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -177,7 +177,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "extension-state.read": Object.freeze({
       schemaDigest:
-        "sha256:a89cbd5b22d302d62750fb08240104efb33b733e906aee13371344ea8a21af5e",
+        "sha256:8c01703a774dd5fe8367d4a4a2ee0bd3b2d586e8a00642a564b3a738eaf4c516",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: 2 * MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -185,7 +185,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "capability-generation.initialize": Object.freeze({
       schemaDigest:
-        "sha256:70f2fe6e54b7dd7e90ba6e1794625d34aec3f46f8fd2980fd08a5f7fb51b3044",
+        "sha256:901220231de453c72f77af3bf74b380af5be6ac12847b25d09d58553da545748",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -193,7 +193,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "capability-generation.execute": Object.freeze({
       schemaDigest:
-        "sha256:b1c2defb33fe4825a7e4db69712c1e97e12d34adef931e3abfd041c03d2df42a",
+        "sha256:cf966f009e82d03ab6c9e6437a470069c5ac3c6fa406fc5c1660be440f99079e",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -201,7 +201,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "capability-generation.assert-current": Object.freeze({
       schemaDigest:
-        "sha256:42585a1c95d05b079f359d05cc515d2f5ff7736664d626be95debe5a6f1641d7",
+        "sha256:079b883ab437b4fbe892f10fe4fbd9e064275fdfc165c75a2b2f45173debc0a0",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -209,7 +209,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "audit.initialize": Object.freeze({
       schemaDigest:
-        "sha256:45290b289f0d5b5e19f9b0da745289b78d6259e912cb783375847279a3f32079",
+        "sha256:69c9eb676c8960be7680234304f231f1cbd87a64c3904f32da7c5be0161963ad",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -217,7 +217,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "audit.execute": Object.freeze({
       schemaDigest:
-        "sha256:4338f1816f1f7d593c81a4844525678fdba3c3cbafdb00247e71434bc57a5bab",
+        "sha256:a6d87243253b02bc8d840350fc1edba6fc47b7933f67a3b3134a0593124de8cf",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
@@ -225,7 +225,7 @@ const HOST_RPC_SIZE_CONTRACTS: Readonly<
     }),
     "audit.read": Object.freeze({
       schemaDigest:
-        "sha256:4ec8c55dff4306acc0693abfdc20fd12eb9d85aeef6c14dcc413d44e364db8ca",
+        "sha256:d2704540d176e9dd18f405d4f4bcd4da1ea14ffa02df085fe943de3bc60af86d",
       requestMaxEncodedBytes: MEBIBYTE + ENVELOPE_HEADROOM_BYTES,
       requestMaxDepth: STANDARD_MAX_DEPTH,
       responseMaxEncodedBytes: 4 * MEBIBYTE,

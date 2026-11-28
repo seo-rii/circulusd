@@ -1,5 +1,6 @@
 import {
   decodeCanonicalCbor,
+  normalizeCanonicalText,
   type NormalizedValue,
 } from "@circulusd/protocol-types";
 import { describe, expect, it } from "vitest";
@@ -1289,7 +1290,7 @@ describe("pinned Pi Agent Core bounded adapter", () => {
     expect(checkpointPayload.coreState?.messages?.at(-1)).toMatchObject({
       role: "assistant",
       stopReason: "error",
-      errorMessage: errorMessage.normalize("NFC"),
+      errorMessage: normalizeCanonicalText(errorMessage),
     });
   });
 });
