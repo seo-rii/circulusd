@@ -1,3 +1,8 @@
+// Package identity generates and parses typed opaque identifiers such as
+// session, turn and tenant IDs. An ID has the form <kind>_<suffix>, where
+// kind is one of the declared Kind values and suffix is 16 random bytes in
+// unpadded, uppercase RFC 4648 base32 (26 characters). Parse accepts only a
+// declared kind and the canonical encoding of exactly 16 bytes.
 package identity
 
 import (
@@ -53,6 +58,16 @@ var declaredKinds = []Kind{
 	EnvironmentRevision,
 	PolicyRevision,
 }
+
+// maximumIDBytes is the length of the longest valid identity. Longer input is
+// rejected before any of it is formatted into an error.
+var maximumIDBytes = func() int {
+	longest := 0
+	for _, kind := range declaredKinds {
+		longest = max(longest, len(kind))
+	}
+	return longest + len("_") + idEncoding.EncodedLen(entropyBytes)
+}()
 
 type ID struct {
 	kind  Kind
@@ -128,6 +143,9 @@ func (id *ID) UnmarshalText(text []byte) error {
 }
 
 func parseID(value string) (ID, error) {
+	if len(value) > maximumIDBytes {
+		return ID{}, fmt.Errorf("identity of %d bytes has an invalid shape", len(value))
+	}
 	prefix, encoded, found := strings.Cut(value, "_")
 	if !found || prefix == "" || len(encoded) != 26 {
 		return ID{}, fmt.Errorf("identity %q has an invalid shape", value)

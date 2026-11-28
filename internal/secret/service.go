@@ -935,9 +935,11 @@ func validateAccess(access AccessContext) error {
 			return ErrInvalidRequest
 		}
 	}
+	// Handles and recovery bindings compare AccessContext by value, so the
+	// deadline must already be in its canonical UTC, monotonic-free form.
 	if validateBoundedText(access.Permission, false) != nil ||
 		validateBoundedText(access.ServiceBinding, false) != nil || access.AuthorityExpiresAt.IsZero() ||
-		!access.AuthorityExpiresAt.Equal(access.AuthorityExpiresAt.Round(0).UTC()) {
+		access.AuthorityExpiresAt != access.AuthorityExpiresAt.Round(0).UTC() {
 		return ErrInvalidRequest
 	}
 	return nil
@@ -993,7 +995,7 @@ func validateBinding(exposure ExposureClass, injectionName string, endpoint stri
 }
 
 func validateEndpoint(value string) error {
-	if validateBoundedText(value, false) != nil || len(value) > maximumEndpointBytes {
+	if validateTextWithin(value, false, maximumEndpointBytes) != nil {
 		return ErrInvalidRequest
 	}
 	parsed, err := url.Parse(value)
@@ -1005,7 +1007,11 @@ func validateEndpoint(value string) error {
 }
 
 func validateBoundedText(value string, allowEmpty bool) error {
-	if (!allowEmpty && value == "") || len(value) > maximumTextBytes || !utf8.ValidString(value) ||
+	return validateTextWithin(value, allowEmpty, maximumTextBytes)
+}
+
+func validateTextWithin(value string, allowEmpty bool, maximumBytes int) error {
+	if (!allowEmpty && value == "") || len(value) > maximumBytes || !utf8.ValidString(value) ||
 		!norm.NFC.IsNormalString(value) {
 		return ErrInvalidRequest
 	}

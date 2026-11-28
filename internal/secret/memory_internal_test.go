@@ -416,3 +416,20 @@ func TestMemoryStoreRechecksCancellationAtUseLinearizationBoundary(t *testing.T)
 		t.Fatal("cancelled BeginUse installed a durable recovery lease")
 	}
 }
+
+func TestRecoveryBindingRejectsNonCanonicalAuthorityDeadline(t *testing.T) {
+	recovery := withTestAuthority(UseRecoveryBinding{
+		TenantID: "tenant_AAAAAAAAAAAAAAAAAAAAAAAAAA", SubjectID: "subject_AAAAAAAAAAAAAAAAAAAAAAAAAA",
+		SessionID: "sess_AAAAAAAAAAAAAAAAAAAAAAAAAA", WorkspaceID: "ws_AAAAAAAAAAAAAAAAAAAAAAAAAA",
+		SecretID: "secret_canonical_deadline", SecretVersion: 1, Exposure: ExposureGatewayHeader,
+		RecoveryID: "op_AAAAAAAAAAAAAAAAAAAAAAAAAA", Endpoint: "https://gateway.internal",
+		Audience: "gateway.internal",
+	})
+	if err := validateRecoveryBinding(recovery); err != nil {
+		t.Fatalf("validateRecoveryBinding(canonical) error = %v", err)
+	}
+	recovery.AuthorityExpiresAt = recovery.AuthorityExpiresAt.In(time.FixedZone("UTC+9", 9*60*60))
+	if err := validateRecoveryBinding(recovery); !errors.Is(err, ErrUseLeaseInvalid) {
+		t.Fatalf("validateRecoveryBinding(non-canonical deadline) error = %v, want ErrUseLeaseInvalid", err)
+	}
+}

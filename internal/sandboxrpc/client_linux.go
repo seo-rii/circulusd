@@ -674,8 +674,11 @@ func prepareRequest(ctx context.Context, message proto.Message) (proto.Message, 
 		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("cannot generate request identity"))
 	}
 	now := time.Now()
+	// The caller's deadline wins when it has one; the default applies only to
+	// callers without a deadline. Either way the wire deadline is clamped to the
+	// protocol bound, which the server rejects only when strictly exceeded.
 	deadline := now.Add(defaultRequestTimeout)
-	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
+	if contextDeadline, ok := ctx.Deadline(); ok {
 		deadline = contextDeadline
 	}
 	maximumDeadline := now.Add(maximumRPCDeadline)
