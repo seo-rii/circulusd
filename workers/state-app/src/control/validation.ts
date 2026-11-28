@@ -24,7 +24,17 @@ export const EXTENSION_VALUE_MAX_BYTES = 512 * 1_024;
 export const EXTENSION_STATE_MAX_BYTES = 2 * 1_024 * 1_024;
 export const GENERATION_STATE_MAX_BYTES = 2 * 1_024 * 1_024;
 export const AUDIT_EVENT_MAX_BYTES = 64 * 1_024;
+/** Hard bound of the retained (hot) audit segment, as one aggregate record. */
 export const AUDIT_STATE_MAX_BYTES = 3 * 1_024 * 1_024;
+/**
+ * Headroom above the ordinary append limit kept for checkpoint and prune
+ * entries, so a segment that ordinary events have filled can still be pruned.
+ */
+export const AUDIT_MAINTENANCE_RESERVE_BYTES = 64 * 1_024;
+export const AUDIT_APPEND_MAX_STATE_BYTES =
+  AUDIT_STATE_MAX_BYTES - AUDIT_MAINTENANCE_RESERVE_BYTES;
+/** Entries one prune may remove, bounding the work of its transaction. */
+export const AUDIT_PRUNE_MAX_ENTRIES = 1_000;
 
 const textEncoder = new TextEncoder();
 
@@ -122,6 +132,8 @@ const CONTROL_PERMISSIONS: readonly ControlPermission[] = [
   "generation.rotate",
   "audit.read",
   "audit.append",
+  "audit.checkpoint",
+  "audit.prune",
 ];
 
 const SUBJECT_KINDS: readonly ControlSubjectKind[] = [
