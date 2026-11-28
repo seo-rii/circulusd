@@ -20,7 +20,6 @@ var normImportAllowedPackages = []string{
 	// NormalizeNFC there and then leave this list.
 	"internal/authstate",
 	"internal/modelgateway",
-	"internal/secret",
 }
 
 // TestOnlyCanonicalImportsXTextNorm keeps production code on the pinned NFC

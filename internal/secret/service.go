@@ -15,8 +15,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/identity"
-	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -1043,7 +1043,7 @@ func validateRecoveryAuthority(authority RecoveryAuthority) error {
 }
 
 func validateSecretID(value string) error {
-	if !secretIDPattern.MatchString(value) || !utf8.ValidString(value) || !norm.NFC.IsNormalString(value) {
+	if !secretIDPattern.MatchString(value) || !canonical.IsCanonicalText(value) {
 		return ErrInvalidRequest
 	}
 	return nil
@@ -1111,8 +1111,8 @@ func validateBoundedText(value string, allowEmpty bool) error {
 }
 
 func validateTextWithin(value string, allowEmpty bool, maximumBytes int) error {
-	if (!allowEmpty && value == "") || len(value) > maximumBytes || !utf8.ValidString(value) ||
-		!norm.NFC.IsNormalString(value) {
+	if (!allowEmpty && value == "") || len(value) > maximumBytes ||
+		!canonical.IsCanonicalText(value) {
 		return ErrInvalidRequest
 	}
 	for _, character := range value {
