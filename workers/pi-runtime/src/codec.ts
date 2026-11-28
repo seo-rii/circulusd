@@ -1,6 +1,7 @@
 import {
   ProtocolValidationError,
   encodeCanonicalCbor,
+  isCanonicalText,
   normalizeProtocolValue,
   type NormalizedValue,
 } from "@circulusd/protocol-types";
@@ -68,7 +69,7 @@ class CanonicalCborReader {
       if (major === 2) return value;
       try {
         const text = textDecoder.decode(value);
-        if (text !== text.normalize("NFC")) {
+        if (!isCanonicalText(text)) {
           throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR text is not NFC");
         }
         return text;

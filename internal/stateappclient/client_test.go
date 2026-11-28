@@ -936,6 +936,13 @@ func TestReadSessionEventsValidatesSignedErrorEnvelopeAndStatus(t *testing.T) {
 			}},
 		},
 		{
+			name:   "digest mismatch outside turn admission",
+			status: http.StatusBadRequest,
+			payload: canonical.Map{"ok": false, "error": canonical.Map{
+				"code": "DIGEST_MISMATCH", "message": "A supplied digest does not match its value.",
+			}},
+		},
+		{
 			name:    "success with failure status",
 			status:  http.StatusBadGateway,
 			payload: canonical.Map{"ok": true, "result": canonical.Map{}},
@@ -1737,7 +1744,7 @@ func claimResultMap(
 func claimSuccessEnvelope(requestID string, result canonical.Value) canonical.Map {
 	return canonical.Map{
 		"protocol": "circulus.v1alpha1", "major": int64(1), "minor": int64(0),
-		"schemaDigest": "sha256:741952d1ff30e2051b270c73fd1131e08f0c8ed3df628fa205e6735328862381",
+		"schemaDigest": "sha256:5cdc6f0a7253821d125d437a629cae36db84092c52b405470e4ae7177bb4e058",
 		"requestId":    requestID,
 		"payload":      canonical.Map{"ok": true, "result": result},
 	}
@@ -1791,7 +1798,7 @@ func requestIDFromBody(t *testing.T, body []byte) string {
 func baseEnvelope(requestID string, payload canonical.Map) canonical.Map {
 	return canonical.Map{
 		"protocol": "circulus.v1alpha1", "major": int64(1), "minor": int64(0),
-		"schemaDigest": "sha256:05afa03e8a8617ca76092a0bbb27641b10d078fc30913c7088817372274f0863",
+		"schemaDigest": "sha256:8b79011d31604c03f38b43676f078410056ba7bcf41559f2f9072064941ddd73",
 		"requestId":    requestID, "payload": payload,
 	}
 }

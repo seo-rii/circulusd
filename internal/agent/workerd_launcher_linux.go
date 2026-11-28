@@ -63,6 +63,9 @@ const (
 // ambient agentd environment is never inherited. ObservationSink and
 // ObservationInterval are set together or not at all; a sink requires the
 // cgroup boundary because every observation carries a complete cgroup sample.
+// HistoryCapacity bounds the shards with a pending launch, a tracked process
+// group, or an unreleased cgroup allocation, and separately the retired
+// generations remembered for idle shards.
 type WorkerdLauncherConfig struct {
 	ExecutablePath string
 	// Executable optionally supplies an already-opened verified executable
@@ -104,7 +107,9 @@ type CPUMax struct {
 }
 
 // WorkerdEnsureRequest is the immutable identity of one shard generation in
-// one agent boot. Reusing the same tuple with different arguments is rejected.
+// one agent boot. Reusing the same tuple with different arguments is rejected
+// while that generation is pending or running, and a generation that was ever
+// published is never started again.
 type WorkerdEnsureRequest struct {
 	AgentInstanceID identity.ID
 	ShardID         string
@@ -289,6 +294,7 @@ type WorkerdProcessLauncher struct {
 	readinessProbe       WorkerdReadinessProbe
 	starter              workerdProcessStarter
 	captureIdentity      workerdProcessIdentityCapturer
+	publishedHook        func()
 	observationSink      WorkerdObservationSink
 	observationInterval  time.Duration
 	observationPageSize  uint64
@@ -306,6 +312,12 @@ type WorkerdProcessLauncher struct {
 	closeOperation       *workerdCloseOperation
 	cgroupsClosed        bool
 	terminalCloseErr     error
+
+	// retiredFloor is the highest generation evicted from retiredGenerations.
+	// A shard with no live history and no remembered retired generation must
+	// start above it, because the launcher cannot tell a new shard from one
+	// whose retirement it no longer remembers.
+	retiredFloor ShardGeneration
 }
 
 // WorkerdShardHandle is returned only after the configured readiness probe
@@ -327,6 +339,7 @@ type boundedWorkerdWriter struct {
 // NewWorkerdProcessLauncher constructs the production Linux launcher.
 func NewWorkerdProcessLauncher(config WorkerdLauncherConfig) (*WorkerdProcessLauncher, error) {
 	if config.Cgroup == nil {
+		closeAcceptedWorkerdExecutable(config)
 		return nil, ErrInvalidWorkerdLauncherConfig
 	}
 	cgroups, err := newWorkerdCgroupController(workerdCgroupConfig{
@@ -339,6 +352,7 @@ func NewWorkerdProcessLauncher(config WorkerdLauncherConfig) (*WorkerdProcessLau
 		PIDsMax:        config.Cgroup.PIDsMax,
 	})
 	if err != nil {
+		closeAcceptedWorkerdExecutable(config)
 		return nil, err
 	}
 	return newWorkerdProcessLauncherWithCgroup(config, osWorkerdProcessStarter{}, unix.MemfdCreate, cgroups, captureLinuxWorkerdProcessIdentity)
@@ -354,6 +368,7 @@ func newWorkerdProcessLauncherWithMemfd(config WorkerdLauncherConfig, starter wo
 
 func newWorkerdProcessLauncherWithCgroup(config WorkerdLauncherConfig, starter workerdProcessStarter, createMemfd workerdMemfdCreator, cgroups *workerdCgroupController, captureIdentity workerdProcessIdentityCapturer) (*WorkerdProcessLauncher, error) {
 	if cgroups == nil {
+		closeAcceptedWorkerdExecutable(config)
 		return nil, ErrInvalidWorkerdLauncherConfig
 	}
 	launcher, err := newWorkerdProcessLauncherWithResources(config, starter, createMemfd, cgroups, captureIdentity)
@@ -363,7 +378,17 @@ func newWorkerdProcessLauncherWithCgroup(config WorkerdLauncherConfig, starter w
 	return launcher, nil
 }
 
+// closeAcceptedWorkerdExecutable closes a supplied executable descriptor. The
+// launcher owns it once exactly one executable input is set, so every
+// constructor return after that point, including an error, must close it.
+func closeAcceptedWorkerdExecutable(config WorkerdLauncherConfig) {
+	if config.Executable != nil && config.ExecutablePath == "" {
+		_ = config.Executable.Close()
+	}
+}
+
 func newWorkerdProcessLauncherWithResources(config WorkerdLauncherConfig, starter workerdProcessStarter, createMemfd workerdMemfdCreator, cgroups *workerdCgroupController, captureIdentity workerdProcessIdentityCapturer) (*WorkerdProcessLauncher, error) {
+	defer closeAcceptedWorkerdExecutable(config)
 	if starter == nil || config.ReadinessProbe == nil || config.ReadinessTimeout <= 0 ||
 		config.ReadinessTimeout > maximumWorkerdReadinessTimeout ||
 		config.StopGracePeriod <= 0 || config.StopGracePeriod > maximumWorkerdStopGracePeriod ||
@@ -409,7 +434,6 @@ func newWorkerdProcessLauncherWithResources(config WorkerdLauncherConfig, starte
 	if config.Executable != nil {
 		sourceExecutable = config.Executable
 		if _, err := sourceExecutable.Seek(0, io.SeekStart); err != nil {
-			_ = sourceExecutable.Close()
 			return nil, fmt.Errorf("%w: rewind supplied executable: %v", ErrUnsafeWorkerdExecutable, err)
 		}
 	} else {
@@ -422,7 +446,9 @@ func newWorkerdProcessLauncherWithResources(config WorkerdLauncherConfig, starte
 		for index, component := range components {
 			flags := uint64(unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC)
 			if index == len(components)-1 {
-				flags = uint64(unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW)
+				// O_NONBLOCK keeps a FIFO from blocking the open until a
+				// writer appears; the file-type check below rejects it.
+				flags = uint64(unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC | unix.O_NOFOLLOW)
 			}
 			nextFD, openErr := unix.Openat2(currentFD, component, &unix.OpenHow{
 				Flags:   flags,
@@ -439,8 +465,8 @@ func newWorkerdProcessLauncherWithResources(config WorkerdLauncherConfig, starte
 			_ = unix.Close(currentFD)
 			return nil, fmt.Errorf("%w: wrap opened executable", ErrUnsafeWorkerdExecutable)
 		}
+		defer sourceExecutable.Close()
 	}
-	defer sourceExecutable.Close()
 	var stat unix.Stat_t
 	if err := unix.Fstat(int(sourceExecutable.Fd()), &stat); err != nil {
 		return nil, fmt.Errorf("%w: stat opened executable: %v", ErrUnsafeWorkerdExecutable, err)
@@ -589,12 +615,16 @@ func (launcher *WorkerdProcessLauncher) Ensure(ctx context.Context, request Work
 			launcher.mu.Unlock()
 			return nil, ErrWorkerdAgentInstanceMismatch
 		}
-		if _, known := launcher.latestGenerations[shardKey]; !known && len(launcher.latestGenerations) >= launcher.historyCapacity {
+		_, known := launcher.latestGenerations[shardKey]
+		if !known && len(launcher.latestGenerations) >= launcher.historyCapacity {
 			launcher.mu.Unlock()
 			return nil, ErrWorkerdHistoryCapacity
 		}
-		if retired := launcher.retiredGenerations[shardKey]; retired >= request.ShardGeneration ||
-			launcher.latestGenerations[shardKey] > request.ShardGeneration {
+		retired, remembered := launcher.retiredGenerations[shardKey]
+		if !known && !remembered {
+			retired = launcher.retiredFloor
+		}
+		if retired >= request.ShardGeneration || launcher.latestGenerations[shardKey] > request.ShardGeneration {
 			launcher.mu.Unlock()
 			return nil, ErrStaleWorkerdGeneration
 		}
@@ -760,6 +790,7 @@ func (launcher *WorkerdProcessLauncher) runLaunch(pending *workerdPendingLaunch)
 				}
 			}
 			delete(launcher.pending, pending.key)
+			launcher.forgetIdleWorkerdShardLocked(pending.key.shardKey())
 			pending.handle = resultHandle
 			pending.err = resultErr
 			close(pending.done)
@@ -1053,6 +1084,12 @@ func (launcher *WorkerdProcessLauncher) runLaunch(pending *workerdPendingLaunch)
 	}
 	resultHandle = &WorkerdShardHandle{launcher: launcher, instance: instance}
 	launcher.current[shardKey] = instance
+	// Retire the pending launch in the publishing critical section. A waiter
+	// canceled from here on finds it completed and takes the handle, so a
+	// published generation is never left without an owner.
+	delete(launcher.pending, pending.key)
+	pending.handle = resultHandle
+	close(pending.done)
 	var observer *workerdShardObserver
 	if launcher.observationSink != nil && instance.stop == nil && !instance.handleStopRequested {
 		observerContext, cancelObserver := context.WithCancel(context.Background())
@@ -1064,6 +1101,11 @@ func (launcher *WorkerdProcessLauncher) runLaunch(pending *workerdPendingLaunch)
 	launcher.mu.Unlock()
 	if observer != nil {
 		go launcher.runWorkerdObserver(instance, observer)
+	}
+	// publishedHook is a test seam between publication and this function's
+	// deferred bookkeeping; it is nil outside tests.
+	if launcher.publishedHook != nil {
+		launcher.publishedHook()
 	}
 }
 
@@ -1081,8 +1123,60 @@ func (instance *workerdInstance) closeProcessIdentity() error {
 
 func (launcher *WorkerdProcessLauncher) forgetWorkerdCgroupAllocation(lease *workerdCgroupLease) {
 	launcher.mu.Lock()
+	allocation, found := launcher.allocations[lease]
 	delete(launcher.allocations, lease)
+	if found {
+		launcher.forgetIdleWorkerdShardLocked(allocation.key.shardKey())
+	}
 	launcher.mu.Unlock()
+}
+
+// forgetIdleWorkerdShardLocked drops a shard's live generation and
+// launch-identity history once nothing can still act for it: no pending
+// launch, no tracked process group, and no cgroup allocation. Its retired
+// generation stays remembered. Outside Close, every published generation is
+// retired before its group is marked gone, so stale handles, observers, and
+// fences never meet a restart of a published generation. Remembered
+// retirements are bounded by evicting the lowest idle one into retiredFloor.
+// Callers hold mu.
+func (launcher *WorkerdProcessLauncher) forgetIdleWorkerdShardLocked(shardKey workerdShardKey) {
+	for key := range launcher.pending {
+		if key.shardKey() == shardKey {
+			return
+		}
+	}
+	for instance := range launcher.instances {
+		if instance.key.shardKey() == shardKey {
+			return
+		}
+	}
+	for _, allocation := range launcher.allocations {
+		if allocation.key.shardKey() == shardKey {
+			return
+		}
+	}
+	delete(launcher.latestGenerations, shardKey)
+	for key := range launcher.launchIdentities {
+		if key.shardKey() == shardKey {
+			delete(launcher.launchIdentities, key)
+		}
+	}
+	for len(launcher.retiredGenerations) > launcher.historyCapacity {
+		var evicted workerdShardKey
+		evictedGeneration := ShardGeneration(0)
+		for key, generation := range launcher.retiredGenerations {
+			if _, live := launcher.latestGenerations[key]; !live && (evictedGeneration == 0 || generation < evictedGeneration) {
+				evicted, evictedGeneration = key, generation
+			}
+		}
+		if evictedGeneration == 0 {
+			return
+		}
+		delete(launcher.retiredGenerations, evicted)
+		if evictedGeneration > launcher.retiredFloor {
+			launcher.retiredFloor = evictedGeneration
+		}
+	}
 }
 
 func (launcher *WorkerdProcessLauncher) rememberWorkerdTerminalCloseError(err error) {
@@ -1134,6 +1228,7 @@ func (launcher *WorkerdProcessLauncher) beginWorkerdStop(instance *workerdInstan
 				if launcher.current[shardKey] == instance {
 					delete(launcher.current, shardKey)
 				}
+				launcher.forgetIdleWorkerdShardLocked(shardKey)
 				if cleanupErr != nil {
 					launcher.terminalCloseErr = errors.Join(launcher.terminalCloseErr, cleanupErr)
 				}
@@ -1216,6 +1311,7 @@ func (launcher *WorkerdProcessLauncher) beginWorkerdStop(instance *workerdInstan
 			if launcher.current[shardKey] == instance {
 				delete(launcher.current, shardKey)
 			}
+			launcher.forgetIdleWorkerdShardLocked(shardKey)
 			instance.mu.Unlock()
 			launcher.mu.Unlock()
 			closeErr := instance.closeProcessIdentity()

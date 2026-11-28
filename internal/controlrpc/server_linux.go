@@ -35,6 +35,7 @@ const (
 	sessionRandomBytes         = 16
 	sessionPayloadBytes        = 1 + 4 + 4 + 8 + sessionRandomBytes
 	controlHTTPIOTimeout       = 5 * time.Second
+	controlShutdownTimeout     = 5 * time.Second
 	maximumRequestDeadline     = 5 * time.Minute
 )
 
@@ -61,6 +62,7 @@ type ServerConfig struct {
 
 type Server struct {
 	socketPath string
+	socketID   socketIdentity
 	listener   net.Listener
 	httpServer *http.Server
 	handler    *controlHandler
@@ -70,6 +72,8 @@ type Server struct {
 	close      sync.Once
 	closeError error
 	closed     atomic.Bool
+
+	shutdownTimeout time.Duration
 }
 
 type controlHandler struct {
@@ -193,7 +197,8 @@ func ListenServer(config ServerConfig) (*Server, error) {
 		cleanup()
 		return nil, fmt.Errorf("controlrpc: set socket permissions: %w", err)
 	}
-	if _, err := inspectSocket(config.SocketPath); err != nil {
+	identity, err := inspectSocket(config.SocketPath)
+	if err != nil {
 		cleanup()
 		return nil, err
 	}
@@ -226,9 +231,11 @@ func ListenServer(config ServerConfig) (*Server, error) {
 	listener := &credentialListener{Listener: unixListener, allowedUIDs: allowedUIDs}
 	server := &Server{
 		socketPath: config.SocketPath,
+		socketID:   identity,
 		listener:   listener,
 		handler:    handler,
 	}
+	server.shutdownTimeout = controlShutdownTimeout
 	server.httpServer = &http.Server{
 		Handler:                      routeHandler,
 		ReadTimeout:                  controlHTTPIOTimeout,
@@ -295,13 +302,31 @@ func (server *Server) Close() error {
 	}
 	server.close.Do(func() {
 		server.closed.Store(true)
-		httpError := server.httpServer.Close()
+		// Stop accepting and let in-flight responses finish, then force-close
+		// whatever is still running once the bound expires.
+		shutdownContext, cancel := context.WithTimeout(context.Background(), server.shutdownTimeout)
+		httpError := server.httpServer.Shutdown(shutdownContext)
+		cancel()
+		if errors.Is(httpError, context.DeadlineExceeded) {
+			httpError = server.httpServer.Close()
+		}
 		listenerError := server.listener.Close()
 		if httpError != nil && !errors.Is(httpError, net.ErrClosed) {
 			server.closeError = httpError
 		}
 		if listenerError != nil && !errors.Is(listenerError, net.ErrClosed) {
 			server.closeError = errors.Join(server.closeError, listenerError)
+		}
+		// net.UnixListener ignores unlink errors. A leftover socket would make the
+		// next ListenServer fail, so retry removing this server's own socket and
+		// report the failure instead of exiting as if cleanup succeeded.
+		if info, err := os.Lstat(server.socketPath); err == nil {
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			if ok && uint64(stat.Dev) == server.socketID.device && stat.Ino == server.socketID.inode {
+				if err := os.Remove(server.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					server.closeError = errors.Join(server.closeError, fmt.Errorf("controlrpc: remove Unix socket: %w", err))
+				}
+			}
 		}
 	})
 	return server.closeError

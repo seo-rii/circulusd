@@ -24,6 +24,13 @@ import (
 func nativeHTTPTestServer(t *testing.T, call http.HandlerFunc, observers ...func()) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			if r.Header.Get("MCP-Session-Id") != "private-native-fixture-session" || r.Header.Get("MCP-Protocol-Version") != streamableHTTPProtocol {
+				t.Error("fixture session termination mismatch")
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		for _, observe := range observers {
 			observe()
 		}
@@ -227,6 +234,47 @@ func TestNativeHTTPProviderLostResponseNeverRestartsClaimedInvocation(t *testing
 	}
 }
 
+func TestNativeHTTPProviderRetainsResultReceivedBeforeCallerCancellation(t *testing.T) {
+	var calls atomic.Int32
+	var responded atomic.Bool
+	server := nativeHTTPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		nativeHTTPResult(w, r)
+		responded.Store(true)
+	})
+	fixture := newNativeHTTPFixture(t, server.URL)
+	_, command, _ := prepareNativeHTTPCommand(t, fixture)
+	provider := fixture.factory.providers[fixture.effect.ProviderID]
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The handler's buffered response is sent only after it returns, so the
+	// caller is cancelled after the complete response exists but before the
+	// provider persists it.
+	check := fixture.factory.repository.check
+	fixture.factory.repository.check = func() error {
+		if responded.Load() {
+			cancel()
+		}
+		return check()
+	}
+	result, err := provider.Start(ctx, command)
+	fixture.factory.repository.check = check
+	if ctx.Err() == nil {
+		t.Fatal("fixture did not cancel the caller after the response arrived")
+	}
+	if err != nil || result.ProviderRequestID == "" || result.Call == nil {
+		t.Fatalf("received result was dropped after caller cancellation: %v", err)
+	}
+	event, err := result.Call.Next(ctx)
+	if err != nil || event.Kind != ProviderCompleted || !json.Valid(event.Output) {
+		t.Fatalf("in-hand result was not delivered after caller cancellation: %v", err)
+	}
+	record, err := provider.Lookup(context.Background(), LedgerQuery{Scope: command.Scope, Server: command.Server, ToolName: command.ToolName, InvocationID: command.InvocationID, RequestDigest: command.RequestDigest, Negotiation: command.Negotiation, Start: command.Start})
+	if err != nil || record.Status != LedgerCommitted || record.ProviderRequestID != result.ProviderRequestID || !json.Valid(record.Output) || calls.Load() != 1 {
+		t.Fatalf("received result was not durably retained: %v/%s/%d", err, record.Status, calls.Load())
+	}
+}
+
 func TestNativeHTTPProviderRPCErrorDoesNotProveExternalRollback(t *testing.T) {
 	for _, valid := range []bool{true, false} {
 		t.Run(fmt.Sprint(valid), func(t *testing.T) {
@@ -246,18 +294,58 @@ func TestNativeHTTPProviderRPCErrorDoesNotProveExternalRollback(t *testing.T) {
 			_, command, _ := prepareNativeHTTPCommand(t, fixture)
 			provider := fixture.factory.providers[fixture.effect.ProviderID]
 			for range 2 {
-				if _, err := provider.Start(context.Background(), command); err == nil {
+				result, err := provider.Start(context.Background(), command)
+				if err == nil {
 					t.Fatal("RPC error was promoted to a completed tool result")
+				}
+				if valid != (result.ProviderRequestID != "") {
+					t.Fatal("malformed error supplied acceptance authority")
 				}
 			}
 			record, err := provider.Lookup(context.Background(), LedgerQuery{Scope: command.Scope, Server: command.Server, ToolName: command.ToolName, InvocationID: command.InvocationID, RequestDigest: command.RequestDigest, Negotiation: command.Negotiation, Start: command.Start})
 			if err != nil || record.Status != LedgerUnknown || calls.Load() != 1 {
 				t.Fatal("RPC error manufactured rollback or replay authority")
 			}
-			if valid != (record.ProviderRequestID != "") {
-				t.Fatal("malformed error supplied acceptance authority")
+			// Unknown is identity-free; acceptance is reported only by Start.
+			if record.ProviderRequestID != "" || fixture.factory.validator.validateLedgerRecord(record, true) != nil {
+				t.Fatal("unknown ledger record violates the gateway record contract")
 			}
 		})
+	}
+}
+
+func TestNativeHTTPProviderRPCErrorRecoversWithoutLedgerMismatch(t *testing.T) {
+	var calls atomic.Int32
+	server := nativeHTTPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		message, _ := decodeMCPMessage(body)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"bad params"}}`, message.ID)
+	})
+	fixture := newNativeHTTPFixture(t, server.URL)
+	provisionNativeFixture(t, fixture)
+	gateway, err := NewProductionGateway(fixture.configuration, qualifyNativeFactory(t, fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := fixture.factory.repository.Admit(context.Background(), fixture.effect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := gateway.Execute(context.Background(), fixture.bearer, stored.Effect, discardSink())
+	attempt, _ := current.CurrentAttempt()
+	if err != nil || current.State != StateUncertain || attempt.ProviderRequestID == "" || attempt.Failure != FailureUnknown || calls.Load() != 1 {
+		t.Fatalf("RPC error was not retained as an accepted unknown outcome: %v/%s/%s", err, current.State, attempt.Failure)
+	}
+	// Every retry must reach the same terminal decision; a rejected ledger
+	// record would leave the turn's MCP slot blocked forever.
+	for range 2 {
+		result, err := gateway.Recover(context.Background(), fixture.bearer, current)
+		if err != nil || result.Action != RecoveryInterrupted || result.Effect.State != StateUncertain || calls.Load() != 1 {
+			t.Fatalf("recovery after RPC error: %v/%s/%s", err, result.Action, result.Effect.State)
+		}
+		current = result.Effect
 	}
 }
 
@@ -305,6 +393,10 @@ func TestNativeHTTPProviderCancellationNotificationCannotProvePrevention(t *test
 	record, err := provider.Lookup(context.Background(), LedgerQuery{Scope: command.Scope, Server: command.Server, ToolName: command.ToolName, InvocationID: command.InvocationID, RequestDigest: command.RequestDigest, Negotiation: command.Negotiation, Start: command.Start})
 	if err != nil || record.Status != LedgerUnknown || calls.Load() != 1 {
 		t.Fatal("cancellation lost conservative unknown fact")
+	}
+	recovered, err := gateway.Recover(context.Background(), fixture.bearer, cancelled)
+	if err != nil || recovered.Action != RecoveryInterrupted || recovered.Effect.State != StateUncertain || calls.Load() != 1 {
+		t.Fatalf("late cancelled response blocked recovery: %v/%s/%s", err, recovered.Action, recovered.Effect.State)
 	}
 	repository, err := newNativeRepository(fixture.source, fixture.factory.repository.binding, fixture.factory.repository.check, "native-http-fixture", 128, 1<<20, fixture.factory.repository.now)
 	if err != nil {

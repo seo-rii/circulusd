@@ -251,7 +251,7 @@ func (ledger *ReferenceLedger) Prepare(ctx context.Context, command Command) err
 	if len(command.Payload) > ledger.limits.MaximumPayloadBytes {
 		return ErrLimitExceeded
 	}
-	command.Dispatch = dispatchWithoutOpaque(command.Dispatch)
+	command.Dispatch = referenceDispatch(command.Dispatch)
 	key := keyForDispatch(command.Dispatch)
 	ledger.store.mu.Lock()
 	defer ledger.store.mu.Unlock()
@@ -291,7 +291,7 @@ func (ledger *ReferenceLedger) ClaimStart(ctx context.Context, claim broker.Clai
 	if !found {
 		return ClaimedCommand{}, ErrCommandNotPrepared
 	}
-	if record.command.Dispatch != dispatchWithoutOpaque(start.Dispatch) || record.command.CommandDigest != start.CommandDigest {
+	if record.command.Dispatch != referenceDispatch(start.Dispatch) || record.command.CommandDigest != start.CommandDigest {
 		return ClaimedCommand{}, ErrBindingMismatch
 	}
 	if record.state != StatePrepared {
@@ -652,6 +652,15 @@ func validReplayPolicy(policy broker.ReplayPolicy) bool {
 
 func dispatchWithoutOpaque(dispatch broker.DispatchPermit) broker.DispatchPermit {
 	dispatch.Opaque = ""
+	return dispatch
+}
+
+// referenceDispatch is the dispatch the reference ledger stores and compares.
+// Like nativeCommandSnapshot, it binds the deadline as an instant: a deadline
+// in another Location or with a monotonic clock reading is the same deadline.
+func referenceDispatch(dispatch broker.DispatchPermit) broker.DispatchPermit {
+	dispatch = dispatchWithoutOpaque(dispatch)
+	dispatch.Deadline = dispatch.Deadline.UTC().Round(0)
 	return dispatch
 }
 
