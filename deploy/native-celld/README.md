@@ -118,7 +118,12 @@ output against host RAM and can be reused after its prior process fully exits.
 The source lockfile must already
 include the added proof crate; Cargo runs with `--locked`. Validation rejects
 untracked source files other than the copied proof crate and
-`circulusd-native-source.json`. Cargo does not inherit `CARGO_*`, `RUSTFLAGS`,
+`circulusd-native-source.json`, including files that Git ignores. It also
+rejects tracked files marked assume-unchanged or skip-worktree, and a
+`.cargo/config.toml` in any directory above the checkout or in a reused build
+root, so keep the checkout outside a home directory that has a Cargo
+configuration. Git runs without inherited `GIT_*` settings, replace objects or
+a configured work tree. Cargo does not inherit `CARGO_*`, `RUSTFLAGS`,
 `RUSTC*` or `RUSTDOC*` settings, except network-only `CARGO_NET_*` and
 `CARGO_HTTP_*`. A successful build
 retains a mode `0700` executable and mode `0600` provenance, without claiming
