@@ -29,9 +29,10 @@ type Supervisor struct {
 	generation   uint64
 	fenced       bool
 
-	workspaceRoot string
-	commands      map[string]string
-	runner        Runner
+	workspaceRoot   string
+	commands        map[string]string
+	toolEnvironment []string
+	runner          Runner
 
 	replayLimitBytes  int
 	replayLimitEvents int
@@ -138,6 +139,17 @@ func NewSupervisor(config Config) (*Supervisor, error) {
 		config.SubscriberBuffer <= 0 || config.ReadChunkBytes <= 0 {
 		return nil, fmt.Errorf("%w: stream limits must be positive", ErrInvalidConfig)
 	}
+	toolEnvironment := make([]string, 0, len(config.ToolEnvironment))
+	toolEnvironmentNames := make(map[string]struct{}, len(config.ToolEnvironment))
+	for _, entry := range config.ToolEnvironment {
+		name, _, found := strings.Cut(entry, "=")
+		if _, repeated := toolEnvironmentNames[name]; !found || name == "" || repeated ||
+			!utf8.ValidString(entry) || strings.IndexByte(entry, 0) >= 0 {
+			return nil, fmt.Errorf("%w: tool environment entries must be unique NAME=value strings", ErrInvalidConfig)
+		}
+		toolEnvironmentNames[name] = struct{}{}
+		toolEnvironment = append(toolEnvironment, entry)
+	}
 	if config.MaximumAttachments < 0 {
 		return nil, fmt.Errorf("%w: maximum attachments must not be negative", ErrInvalidConfig)
 	}
@@ -177,6 +189,7 @@ func NewSupervisor(config Config) (*Supervisor, error) {
 		generation:        config.Authority.Generation,
 		workspaceRoot:     config.WorkspaceRoot,
 		commands:          commands,
+		toolEnvironment:   toolEnvironment,
 		runner:            config.Runner,
 		replayLimitBytes:  config.ReplayLimitBytes,
 		replayLimitEvents: config.ReplayLimitEvents,
@@ -368,6 +381,7 @@ func (supervisor *Supervisor) Spawn(
 	supervisor.inflightProc[request.ProcessID] = call
 	workspaceRoot := supervisor.workspaceRoot
 	runner := supervisor.runner
+	environment := append([]string(nil), supervisor.toolEnvironment...)
 	supervisor.mu.Unlock()
 
 	arguments := append([]string(nil), request.Arguments...)
@@ -380,6 +394,7 @@ func (supervisor *Supervisor) Spawn(
 		Arguments:        arguments,
 		WorkingDirectory: workingDirectory,
 		StdinMode:        request.StdinMode,
+		Environment:      environment,
 	})
 	if startErr != nil {
 		supervisor.mu.Lock()

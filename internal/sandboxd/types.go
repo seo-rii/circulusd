@@ -133,6 +133,12 @@ type Config struct {
 	SubscriberBuffer  int
 	ReadChunkBytes    int
 
+	// ToolEnvironment holds trusted launch-time NAME=value entries that
+	// override, by name, the fixed ToolBaseEnvironment of every tool process.
+	// A launcher whose sandbox differs from the base (for example one with no
+	// /scratch mount for HOME) states the difference here.
+	ToolEnvironment []string
+
 	// MaximumAttachments bounds outstanding attachments across all processes,
 	// including completed replay streams until Close. Zero selects 64.
 	MaximumAttachments int
