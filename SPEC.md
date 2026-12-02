@@ -4605,6 +4605,7 @@ v0.3 reference 인증은 오프라인에서 완결되어야 한다.
 - **MFA.** 오프라인 친화적인 TOTP를 MAY 제공한다.
 - 로그인 성공/실패, lockout, PAT 발급/사용은 §48 audit event에 포함한다.
 - PAT의 성공한 사용은 첫 사용과, 마지막으로 기록된 사용 뒤 사용 audit 간격(기본 5분, 최대 24시간)이 지난 사용만 `LastUsedAt`, `UseCount`, `used` audit row로 durable하게 기록한다. 그 밖의 사용은 현재 durable record로 검증만 하고 쓰지 않는다. 따라서 `UseCount`는 기록된 사용 window의 수이고, 기록되지 않은 사용의 scope와 시각은 audit되지 않는다.
+- 벽시계가 PAT의 발급 시각이나 마지막으로 기록된 사용 시각보다 뒤로 가도 그 PAT의 인증을 거부하지 않는다. 사용 시각은 그 두 시각보다 앞서지 않게 올려서 판정하므로 `LastUsedAt`은 뒤로 가지 않고, 만료와 revoke는 그대로 적용된다.
 - PAT revoke는 caller version을 받지 않는다. store transaction 안에서 현재 record에 적용하고 동시 수정이면 재시도한다. record를 새로 만드는 연산은 reserve를 남겨야 하므로, 발급이 capacity로 거부되어도 기존 record의 사용, revoke, login은 계속 기록된다.
 - 계정이 없는 username에 대한 login 실패는 account object와 그 audit chain에 넣지 않고, tenant별 고정 크기 record(`auth-unknown-logins:<tenantId>`)에 기록한다. 이 record는 포화하는 total, 첫·마지막 시도 시각, 최근 64건의 ring만 가지므로 traffic에 따라 커지지 않고 실제 account login과 경합하지 않는다.
 - credential·account audit chain의 보존과 checkpoint는 §48.4를 따른다.
