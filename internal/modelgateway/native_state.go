@@ -124,8 +124,11 @@ func nativeModelOperation[T any](ctx context.Context, factory *NativeFactory, op
 	if err := factory.source.DurabilityBarrier(ctx, commit); err != nil {
 		return zero, nativeModelError(ctx, err)
 	}
-	if err := factory.ready(ctx); err != nil {
-		return zero, err
+	// The commit is durable past the barrier. A context that ended meanwhile
+	// must not report the persisted result as failed; only a storage binding
+	// that lost its qualification still withholds it.
+	if factory.check() != nil {
+		return zero, ErrStateDependenciesNotDurable
 	}
 	return result, nil
 }
