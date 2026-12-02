@@ -106,10 +106,10 @@ export const extensionOrder = {
 export const stableBrokerBinding = {
   async test(_controller, env) {
     // Content-addressed by sha256(pi-worker.mjs); `pnpm generate:workerd-fixture` re-pins it.
-    const left = env.LOADER.get("stable-broker/sha256-a898d7f97fa5080e77de2c227be2b8e97192f1083bb8f344dc017ce71bc856ae/identity-a", () =>
+    const left = env.LOADER.get("stable-broker/sha256-16e64fc2df1dfb18c456defadebba92b996d75009a8ddd37d88f53c9786520ed/identity-a", () =>
       definition("identity-a", { cpuMs: 1000, subRequests: 12 }, { MODEL: env.MODEL, MCP: env.MCP })
     );
-    const right = env.LOADER.get("stable-broker/sha256-a898d7f97fa5080e77de2c227be2b8e97192f1083bb8f344dc017ce71bc856ae/identity-b", () =>
+    const right = env.LOADER.get("stable-broker/sha256-16e64fc2df1dfb18c456defadebba92b996d75009a8ddd37d88f53c9786520ed/identity-b", () =>
       definition("identity-b", { cpuMs: 1000, subRequests: 12 }, { MODEL: env.MODEL, MCP: env.MCP })
     );
     const [leftResult, rightResult] = await Promise.all([
