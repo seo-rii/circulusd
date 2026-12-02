@@ -4,6 +4,7 @@ package controlrpc
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os"
 	"syscall"
@@ -299,6 +300,9 @@ func TestListenServerRefusesSocketGroupItCannotSet(t *testing.T) {
 	if err == nil {
 		_ = server.Close()
 		t.Fatal("ListenServer() succeeded with a socket group the server cannot set")
+	}
+	if !errors.Is(err, ErrSocketGroup) {
+		t.Fatalf("ListenServer() error = %v, want it classified as a socket group failure", err)
 	}
 	if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
 		t.Fatalf("failed ListenServer() left the socket behind: %v", statErr)
