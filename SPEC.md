@@ -1452,6 +1452,39 @@ Session DO 책임:
 - API idempotency record
 - SSE durable event cursor
 
+#### 15.2.1 Session hot state와 history archive
+
+Session DO hot state는 command마다 decode·검증하는 하나의 host record이므로 session의 수명에 따라 자라서는 안 된다. reference state app은 고정 window 밖의 record를 cell별 인증된 history archive로 옮긴다. archive는 anchor가 hot state에 포함된 authenticated index이며 state와 같은 storage transaction으로 기록한다. 어떤 record도 삭제하지 않는다. Workspace DO의 같은 규칙은 §18.3에 있다.
+
+Hot window(reference state app):
+
+<!-- spec:session-hot-windows:begin -->
+| Hot record | Window |
+|---|---|
+| command receipt | 32개 |
+| broker receipt | 32개 |
+| public(durable) event | 32개 |
+| terminal turn | 8개 |
+| effect | 8개 |
+<!-- spec:session-hot-windows:end -->
+
+- 한 command가 archive로 옮기는 record는 최대 16개다. 그보다 큰 backlog는 이후 command가 차례로 비운다.
+- effect는 그 settlement를 engine checkpoint 또는 abort가 소비한 뒤에만 archive한다. hot에 남은 public event나 dispatch start claim receipt가 가리키는 effect는 hot에 남는다.
+- terminal turn은 그 turn을 가리키는 effect와 public event가 모두 hot에서 나간 뒤에 archive하며, admission receipt도 함께 옮긴다. active turn과 queued turn은 archive하지 않는다.
+- archive된 command, broker 연산, turn admission의 재시도는 hot record와 같이 원래 receipt를 replay한다. archive된 turn ID와 종결된 attempt의 start claim(§35.7)은 계속 재사용을 막는다. history가 hot state에서 나간 뒤에는 인증된 lookup 없이 "기록 없음"으로 판정하지 않으며, lookup이 빠진 command는 `FAILED_PRECONDITION`으로 거부한다.
+- archive된 public event는 sequence 순서의 16개 단위 page로 저장한다. event replay는 cursor가 hot window보다 오래되어도 archive page와 hot record를 이어서 빠짐없이 반환한다. 한 번의 read는 최대 256개 event를 반환하고, head보다 앞선 cursor는 `INVALID_ARGUMENT`다.
+- reference state app은 public event를 경과 시간으로 제거하지 않는다. `api.durableEventRetention`(§45)은 parser가 검증하지만 현재 이 값을 읽는 component는 없다.
+
+크기 한도(reference state app):
+
+| 항목 | 한도 |
+|---|---|
+| Session hot state | canonical CBOR 3 MiB, 99,936 item |
+| command 하나 | canonical CBOR 8 MiB |
+| protocol value 하나(turn 입력, checkpoint payload, effect request·result 등) | canonical CBOR 1 MiB. payload body는 hot state 밖의 blob으로 externalize하며 같은 한도를 따른다 |
+
+state app은 아직 끝나지 않은 일을 기록할 용량을 예약한다. pending turn은 abort 요청과 terminal 완료를, 진행 중인 effect는 dispatch·start claim·external commit·settlement를, 발급된 engine-step grant와 재시도 preparation은 그 다음 전이를 위해 단위(16 KiB, 1,024 item)를 예약한다. command를 적용한 state가 모든 미결 예약과 함께 hot state 한도 안에 들어가지 않으면 그 command를 `FAILED_PRECONDITION`으로 거부한다. 따라서 일반 admission이 한도에 닿아도 abort, claim, settlement는 commit할 수 있다.
+
 ### 15.3 Turn State
 
 Turn status와 effect state는 서로 독립된 축이다([ADR-003]). turn status는 turn의 admission과 종결만 나타내고, turn 안의 진행 위치는 committed checkpoint(§9.2.2)와 active effect의 state(§15.4)로 나타낸다. 두 축을 섞은 단일 enum을 두지 않는다.
@@ -4058,7 +4091,7 @@ python script
 
 - **신뢰 시각.** T는 복구 결정을 commit하는 Session DO transaction의 시각이다. caller가 보낸 시각을 이 판정에 쓰지 않는다.
 - **시작 유예.** G는 D 이전에 소비된 start claim의 provider 시작 fact가 ledger에 나타날 수 있는 최대 지연을 덮어야 한다. v0.3은 G를 6분으로 고정한다: dispatch consumer가 claim 뒤 starter를 실행하는 최대 시간 5분에, starter의 fact 기록과 broker·Session DO 사이 시계 차이를 덮는 여유 1분을 더한 값이다. broker와 Session DO는 같은 G를 MUST 사용한다. start claim이 있고 ledger가 `absent` 또는 `unknown`이면 T가 D + G를 지나기 전에는 결정하지 않고 외부 fact를 기다린다. abort 요청도 이 대기를 줄이지 않는다.
-- **attempt별 start claim.** Session DO는 (effect, attempt)마다 start claim 기록을 하나씩 보존한다. 종결된 attempt의 기록은 history archive 뒤에도 남으며, 같은 attempt의 claim 재요청은 원래 receipt의 replay 또는 conflict로만 응답한다.
+- **attempt별 start claim.** Session DO는 (effect, attempt)마다 start claim 기록을 하나씩 보존한다. 종결된 attempt의 기록은 history archive(§15.2.1) 뒤에도 남으며, 같은 attempt의 claim 재요청은 원래 receipt의 replay 또는 conflict로만 응답한다.
 - **turn lease와의 관계.** G는 turn lease 최대 TTL(5분, §34)보다 길다. 따라서 `R`(attempt + 1 예약)은 그동안 lease를 `renew-lease`로 갱신하지 않으면 lease 만료로 실패할 수 있고, 갱신도 turn의 wall-clock deadline을 넘을 수 없다. 이 경우 effect state는 바뀌지 않고, abort를 요청하면 `I`로 종결된다.
 - **같은 attempt 재시작 금지.** `R`은 새 preparation permit, 새 dispatch permit, 새 start claim을 갖는 attempt + 1을 예약한다. 재시도 permit의 deadline은 T보다 뒤이고 turn lease 만료 시각을 넘지 않아야 한다. 예약할 수 없으면(lease 만료 등) 결정은 실패하고 effect state는 바뀌지 않는다.
 - **start claim 유지.** start claim은 복구 결정 뒤에도 같은 attempt의 중복 dispatch를 계속 막는다.
