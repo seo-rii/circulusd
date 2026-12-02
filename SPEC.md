@@ -825,8 +825,8 @@ Pi Worker는 언제든 종료되거나 다른 `agentd`에서 다시 만들어질
 6. hook graph 결정 및 freeze
 7. versioned extension persistent state 연결
 8. Session DO에서 현재 turn/effect state 조회
-9. stale authority가 없는 새 TurnAuthority 생성
-10. 필요한 경우 AgentEngine resume
+9. Session DO가 발급한 현재 turn의 TurnAuthority 수신 (SessionHost는 authority를 만들거나 갱신하지 않는다, §9.4)
+10. 진행 중인 turn이 있으면 engine-step grant를 받아 committed checkpoint에서 다음 step 수행 (§9.2.1)
 ```
 
 cold start는 extension `shutdown()`이 이전 Worker에서 실행되었다고 가정해서는 안 된다.
@@ -1493,6 +1493,8 @@ Turn status 전이:
 | `active`, `needs_confirmation` | `aborted` | abort가 요청됐고 active effect가 없거나 `settled`이며 그 settlement를 abort가 소비 |
 
 terminal status에서 다른 status로 가는 전이는 없다.
+
+reference state app은 turn record에 위 필드 외에 두 값을 둔다: trusted turn lease policy 아래에서 active가 된 turn의 wall-clock deadline(§34)과, 취소된 queued turn의 취소 reason(§34.4). 두 값은 현재 `TurnState` wire message에는 없다.
 
 TurnState 불변식:
 
@@ -3750,7 +3752,7 @@ Artifact는 retention/quota/GC 정책을 가진다. Workspace blob과 artifact o
    ├── request dedup (§36.13)
    ├── turn ID와 enqueue sequence 할당
    ├── active turn이 없으면 active, 있으면 queued (§34.1)
-   ├── turn lease/generation 발급
+   ├── turn lease generation 할당. lease는 turn이 active가 될 때 발급 (queued turn은 promotion 때, §34)
    ├── platform-owned genesis checkpoint commit (§9.2.2)
    ├── turn.accepted durable event commit
    └── opaque TurnAuthority 발급 (§29.2)
@@ -3775,7 +3777,7 @@ Artifact는 retention/quota/GC 정책을 가진다. Workspace blob과 artifact o
 6. boundary = turn_complete 또는 turn_error:
    └── terminal turn status와 turn.completed 또는 turn.failed를 durable commit
 
-7. turn lease release, 다음 FIFO head를 같은 transaction에서 평가 (§34.1)
+7. turn lease release, 다음 FIFO head를 같은 transaction에서 평가하고 active가 되는 head에 lease 발급 (§34, §34.1)
 
 8. client stream에 terminal event 전달
 ```
@@ -3872,7 +3874,7 @@ Reference state app의 abort 진입점은 broker 연산이다. 세 turn 제어 �
 
 - `request-abort`는 active turn이면 abort 요청(1단계)을 기록하고, queued turn이면 `cancel_queued_turn`으로 취소를 기록한다. 취소된 queued turn은 FIFO 위치를 유지하다가 head가 될 때 `aborted`로 건너뛴다. 처음 요청한 reason만 남고, 다른 operation key의 두 번째 요청은 거부한다. 그 Session의 broker authority를 가진 caller는 누구나 abort를 요청할 수 있다.
 - `finalize-abort`는 abort가 요청된 active turn을 active effect가 없거나 안전하게 settle된 뒤 `aborted`로 종결한다(5단계).
-- 현재 구현 상태: Go `stateappbroker.Store`는 세 연산(`RenewTurnLease`, `RequestTurnAbort`, `FinalizeTurnAbort`)을 제공한다. `internal/turncontrol.Runner`는 turn 실행 동안 남은 lease 시간의 약 1/3 시점에 lease를 갱신하고, 갱신이 거부되거나 lease가 만료되거나 wall-clock deadline에 도달하면 turn을 즉시 취소한다(fail closed). `turncontrol.Abort`는 request → 로컬 실행 정지 → finalize 순서로 abort를 중계한다. 다만 production Go turn runner와 public abort route(§36.7)가 아직 없어 두 진입점의 실제 호출처는 없다.
+- 현재 구현 상태: Go `stateappbroker.Store`는 세 연산(`RenewTurnLease`, `RequestTurnAbort`, `FinalizeTurnAbort`)을 제공한다. `internal/turncontrol.Runner`는 turn 실행 동안 lease의 남은 시간이 약 1/3로 줄었을 때(남은 시간의 1/2에서 2/3가 지난 시점) lease를 갱신한다. state app이 갱신을 거부하거나(stale fence, active가 아닌 turn, 만료된 lease, wall-clock deadline) 갱신 receipt가 유효하지 않거나 lease가 만료되면 turn을 즉시 취소한다(fail closed). transport 오류처럼 lease 상태를 알려 주지 않는 실패는 lease가 남아 있는 동안 같은 operation key로 다시 시도한다. `turncontrol.Abort`는 request → 로컬 실행 정지 → finalize 순서로 abort를 중계한다. 다만 production Go turn runner와 public abort route(§36.7)가 아직 없어 두 진입점의 실제 호출처는 없다.
 
 ## 35. Tool Invocation 보장
 
