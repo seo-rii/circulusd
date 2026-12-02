@@ -4682,7 +4682,7 @@ var REPLAY_POLICY_VALUES = [
 // workers/pi-runtime/src/validation.ts
 var textEncoder3 = new TextEncoder();
 function validationFailure(code, message, cause) {
-  if (code === "CORE_OUTPUT_INVALID" || code === "CORE_EXECUTION_FAILED" || code === "EXTENSION_OUTPUT_INVALID" || code === "EXTENSION_HOOK_FAILED" || code === "EVENT_BUDGET_EXCEEDED" || code === "STEP_TIMEOUT" || code === "TURN_ABORTED") {
+  if (code === "CORE_OUTPUT_INVALID" || code === "CORE_EXECUTION_FAILED" || code === "EXTENSION_OUTPUT_INVALID" || code === "EXTENSION_HOOK_FAILED" || code === "EVENT_BUDGET_EXCEEDED" || code === "SETTLEMENT_INVALID" || code === "STEP_TIMEOUT" || code === "TURN_ABORTED") {
     throw new BoundaryFault(code, message, cause === void 0 ? void 0 : { cause });
   }
   throw new PiRuntimeError(code, message, cause === void 0 ? void 0 : { cause });
@@ -5678,6 +5678,20 @@ function parseCoreTransition(value, budgets) {
       throw new BoundaryFault("CORE_OUTPUT_INVALID", "core.output.kind is unsupported");
   }
 }
+function settlementRequestDigest(value) {
+  const record = exactRecord2(
+    value,
+    ["requestDigest", "outcome"],
+    [],
+    "stepContext.settlement",
+    "INVALID_CONTEXT"
+  );
+  return parseDigestForBoundary(
+    record.requestDigest,
+    "stepContext.settlement.requestDigest",
+    "INVALID_CONTEXT"
+  );
+}
 var LowLevelPiAgentEngine = class {
   #identity;
   #budgets;
@@ -5843,29 +5857,54 @@ var LowLevelPiAgentEngine = class {
         throw new PiRuntimeError("ENGINE_TERMINAL", "checkpoint is already terminal");
       }
       const hasSettlement = Object.prototype.hasOwnProperty.call(contextRecord, "settlement");
-      const settlement = hasSettlement ? this.#prepareSettlement(state2, contextRecord.settlement) : null;
-      boundedProtocolValue(
-        { checkpoint, settlement },
-        this.#budgets.maxStepInputBytes,
-        "stepContext",
-        "INVALID_CONTEXT"
-      );
-      if (state2.status === "waiting_effect" && settlement === null) {
+      if (state2.status === "waiting_effect" && !hasSettlement) {
         throw new PiRuntimeError(
           "SETTLEMENT_REQUIRED",
           "the pending external effect must settle before the next engine step"
+        );
+      }
+      let settlement = null;
+      let settlementFault = null;
+      if (hasSettlement && state2.awaiting !== null) {
+        const requestDigest = settlementRequestDigest(contextRecord.settlement);
+        if (requestDigest !== state2.awaiting.request.requestDigest) {
+          throw new PiRuntimeError(
+            "SETTLEMENT_MISMATCH",
+            "settlement requestDigest does not match the checkpointed external effect"
+          );
+        }
+        try {
+          settlement = this.#prepareSettlement(state2, contextRecord.settlement);
+          boundedProtocolValue(
+            { checkpoint, settlement },
+            this.#budgets.maxStepInputBytes,
+            "stepContext",
+            "INVALID_CONTEXT"
+          );
+        } catch (error) {
+          if (!(error instanceof ProtocolValidationError) && !(error instanceof PiRuntimeError && error.code === "INVALID_CONTEXT")) {
+            throw error;
+          }
+          settlement = null;
+          settlementFault = new BoundaryFault(
+            "SETTLEMENT_INVALID",
+            "the settlement of the pending external effect cannot be ingested",
+            { cause: error }
+          );
+        }
+      } else {
+        settlement = hasSettlement ? this.#prepareSettlement(state2, contextRecord.settlement) : null;
+        boundedProtocolValue(
+          { checkpoint, settlement },
+          this.#budgets.maxStepInputBytes,
+          "stepContext",
+          "INVALID_CONTEXT"
         );
       }
       if (state2.status !== "waiting_effect" && settlement !== null) {
         throw new PiRuntimeError(
           "UNEXPECTED_SETTLEMENT",
           "checkpoint has no external effect settlement to consume"
-        );
-      }
-      if (state2.awaiting !== null && settlement !== null && state2.awaiting.request.requestDigest !== settlement.requestDigest) {
-        throw new PiRuntimeError(
-          "SETTLEMENT_MISMATCH",
-          "settlement requestDigest does not match the checkpointed external effect"
         );
       }
       let core;
@@ -5891,6 +5930,7 @@ var LowLevelPiAgentEngine = class {
       this.#activeStep = activeStep;
       const startedAt = this.#clock.now();
       const abortSignal = Promise.withResolvers();
+      void abortSignal.promise.catch(() => void 0);
       const onAbort = () => {
         const reason = controller.signal.reason;
         abortSignal.reject(
@@ -5908,6 +5948,7 @@ var LowLevelPiAgentEngine = class {
         void this.#interruptActiveStep(activeStep);
       }, this.#budgets.maxWallClockMs);
       try {
+        if (settlementFault !== null) throw settlementFault;
         if (this.#pendingAbortTurnIds.delete(checkpoint.turnId)) {
           controller.abort(
             new BoundaryFault("TURN_ABORTED", `turn ${checkpoint.turnId} was aborted`)

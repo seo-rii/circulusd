@@ -30,6 +30,7 @@ function validationFailure(code: ValidationCode, message: string, cause?: unknow
     code === "EXTENSION_OUTPUT_INVALID" ||
     code === "EXTENSION_HOOK_FAILED" ||
     code === "EVENT_BUDGET_EXCEEDED" ||
+    code === "SETTLEMENT_INVALID" ||
     code === "STEP_TIMEOUT" ||
     code === "TURN_ABORTED"
   ) {
