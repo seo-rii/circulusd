@@ -54,12 +54,12 @@ async function fixture(admissionPolicy: unknown = { turnLeaseTTLms: TTL }) {
     checkpointSchemaVersion: 1, placementGeneration: 4, sandboxGeneration: 5, authorizationGeneration: 6 }, (request) => cell.initializeSession(request));
   let admitted = 0;
   // Each admission carries the plan-time lease, now + TTL, exactly as planned.
-  async function admit(turnId: string) {
+  async function admit(turnId: string, leaseExpiresAt = now + TTL) {
     const turn = await read();
     admitted += 1;
     return executeRaw({ kind: "enqueue_turn", commandId: `admit-${turnId}`, expectedEventSequence: turn.eventSequence, transactionTime: now, turnId,
       input: { prompt: turnId }, inputDigest: await turnInputDigest({ prompt: turnId }), genesisCheckpoint: await checkpoint(turnId),
-      turnLeaseGeneration: 10 + admitted, leaseExpiresAt: now + TTL,
+      turnLeaseGeneration: 10 + admitted, leaseExpiresAt,
       publicAdmission: { tenantId: "tenant", actorSubjectId: "user", authorizationGeneration: 6, idempotencyKeyDigest: d(String(admitted)), requestDigest: d("5") } });
   }
   async function acquire(operationKey: string) {
@@ -130,6 +130,22 @@ describe("Session turn lease renewal", () => {
     expect(f.now()).toBeGreaterThan(START + TTL);
     await f.complete("complete");
     expect((await f.state()).terminalTurns.at(-1)).toMatchObject({ turnId: "turn", status: "completed" });
+  });
+
+  it("grants a directly activated turn the trusted policy's lease, whatever lease its admission names", async () => {
+    const f = await fixture({ turnLeaseTTLms: MINUTE });
+    // The admission names 100 minutes; the policy TTL is one minute.
+    await f.admit("turn", START + 100 * MINUTE);
+    expect((await f.read()).leaseExpiresAt).toBe(START + MINUTE);
+    expect((await f.state()).activeTurn).toMatchObject({ leaseExpiresAt: START + MINUTE, wallClockDeadline: START + 2 * 60 * MINUTE });
+    f.advance(40_000);
+    expect((await f.renew("renew")).leaseExpiresAt).toBe(f.now() + MINUTE);
+    f.advance(MINUTE);
+    await expect(f.acquire("after-expiry")).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    // An admission lease shorter than the TTL does not shorten the grant either.
+    const short = await fixture({ turnLeaseTTLms: TTL });
+    await short.admit("turn", START + 1);
+    expect((await short.read()).leaseExpiresAt).toBe(START + TTL);
   });
 
   it("fails every broker operation once the lease expires without a renewal", async () => {
