@@ -4570,8 +4570,13 @@ other 접근은 어떤 경우에도 허용하지 않는다. 파일 권한은 soc
 정하고, admission은 `SO_PEERCRED` UID-role authority가 결정하므로 allowlist에 없는 group
 member는 거부된다. client는 path의 device/inode/owner/group/mode를 dial 전후에 다시 확인하고,
 예상한 group이 설정된 경우에만 `0660`을 받으며, 설정 시 socket owner를 예상 server UID로
-고정한다. kernel `SO_PEERCRED` UID가 socket owner와 같은지도 검증한다. daemon별 UID를 쓰려면
-socket parent를 daemon별 디렉터리(각 daemon 소유, group/other 쓰기 금지)로 둔다. agentd/executord shell의 server
+고정한다. 예상 server UID를 설정하지 않으면 socket owner가 client 자신의 UID이거나 root일 때만
+받는다. 다른 UID로 도는 daemon은 예상 server UID를 명시해야 하며, 그렇지 않으면 그 socket을
+거부한다. kernel `SO_PEERCRED` UID가 socket owner와 같은지도 검증한다. client는 socket parent의
+모든 상위 디렉터리도 확인한다. 각 상위 디렉터리는 root, socket owner, client UID 중 하나의
+소유여야 하고, sticky bit 없이 group/other 쓰기가 가능하면 거부한다. daemon별 UID를 쓰려면
+socket parent를 daemon별 디렉터리(각 daemon 소유, group/other 쓰기 금지)로 두고, 그 디렉터리들을
+담는 상위 디렉터리는 root 소유로 둔다. agentd/executord shell의 server
 authority는 `(UID, ProtocolPeer)` pair로 표현한다. 기존 independent allowlist compatibility
 경로도 남아 있지만 multi-UID/multi-role Cartesian product가 생기는 구성은 거부한다. 두
 shell은 `PLATFORMD`와 `PLATFORMCTL` 권한을 각각 명시적으로 설정하고, 한 UID에 두 role을

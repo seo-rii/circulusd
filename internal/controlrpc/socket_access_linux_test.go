@@ -84,14 +84,26 @@ func TestServerSocketAccessPolicyRequiresExactlyTheConfiguredAccess(t *testing.T
 func TestClientPinsSocketOwnerAndServerPeerCredential(t *testing.T) {
 	serverUID := uint32(2000)
 	identity := socketIdentity{device: 1, inode: 2, uid: serverUID, gid: 3000, perm: 0o660}
-	if err := checkSocketOwner(identity, nil); err != nil {
-		t.Fatalf("checkSocketOwner(no expectation) error = %v", err)
+	otherUID := serverUID + 1
+	// Without an expectation the owner must be this client or root.
+	if err := checkSocketOwner(identity, nil, serverUID); err != nil {
+		t.Fatalf("checkSocketOwner(no expectation, own socket) error = %v", err)
 	}
-	if err := checkSocketOwner(identity, &serverUID); err != nil {
+	rootOwned := identity
+	rootOwned.uid = 0
+	if err := checkSocketOwner(rootOwned, nil, otherUID); err != nil {
+		t.Fatalf("checkSocketOwner(no expectation, root socket) error = %v", err)
+	}
+	if err := checkSocketOwner(identity, nil, otherUID); err == nil {
+		t.Fatal("checkSocketOwner(no expectation) accepted a socket owned by an unnamed UID")
+	}
+	if err := checkSocketOwner(identity, nil, 0); err == nil {
+		t.Fatal("checkSocketOwner(no expectation) let a root client accept a socket owned by an unnamed UID")
+	}
+	if err := checkSocketOwner(identity, &serverUID, otherUID); err != nil {
 		t.Fatalf("checkSocketOwner(expected owner) error = %v", err)
 	}
-	otherUID := serverUID + 1
-	if err := checkSocketOwner(identity, &otherUID); err == nil {
+	if err := checkSocketOwner(identity, &otherUID, serverUID); err == nil {
 		t.Fatal("checkSocketOwner() accepted a socket owned by another UID")
 	}
 
