@@ -144,7 +144,7 @@ if (python === null) {
     `  python: circulusd sandboxd per session (backend label ${ready.backend}, launcher ${ready.launcher}, ${ready.distro} ${ready.kernel}, probe ${ready.probeMs} ms)`,
   );
   console.log(`          agent ${ready.host}:${ready.port}, environment ${ready.environmentDigest}`);
-  console.log(`          up to ${ready.maxSessions} session sandboxes, idle stop after ${ready.sessionIdleMs === 0 ? "never" : `${ready.sessionIdleMs} ms`}, relaunch after ${ready.ledgerBudget} keyed RPCs`);
+  console.log(`          up to ${ready.maxSessions} session sandboxes, idle stop after ${ready.sessionIdleMs === 0 ? "never" : `${ready.sessionIdleMs} ms`}`);
   if (ready.launcher === "docker") {
     console.log(`          image ${String(ready.extra?.image)} (${String(ready.extra?.imageId)}), docker ${String(ready.extra?.docker)}`);
   }
