@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +28,49 @@ const (
 	// that the server may already treat as expired.
 	sessionRefreshMargin = time.Minute
 )
+
+// NewClient marks a socket it refuses with one of these causes, so a command
+// can tell its operator what to fix without printing arbitrary error text.
+// Test with errors.Is.
+var (
+	// ErrClientSocketNotFound: nothing exists at the socket path.
+	ErrClientSocketNotFound = errors.New("controlrpc: control socket does not exist")
+	// ErrClientSocketAccess: the socket's mode or group is not one this
+	// client accepts, for example a group-shared socket without an expected
+	// socket group.
+	ErrClientSocketAccess = errors.New("controlrpc: control socket mode or group is not accepted")
+	// ErrClientServerOwner: the socket is not owned by the expected server UID.
+	ErrClientServerOwner = errors.New("controlrpc: control socket is not owned by the expected server UID")
+	// ErrClientSocketUntrusted: the path, the socket's owner or its directory
+	// failed another of the client's checks.
+	ErrClientSocketUntrusted = errors.New("controlrpc: control socket failed the client's path and ownership checks")
+)
+
+// clientSocketRefusalCause names why inspectClientSocket refused path. It
+// looks at the socket again, so it reports the first failing class in the
+// same order: existence, access, expected owner, everything else.
+func clientSocketRefusalCause(path string, access socketAccessPolicy, serverUID *uint32) error {
+	if validateCanonicalSocketPath(path) != nil {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			return ErrClientSocketNotFound
+		}
+		return ErrClientSocketUntrusted
+	}
+	identity, err := inspectSocket(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrClientSocketNotFound
+		}
+		return ErrClientSocketUntrusted
+	}
+	if access.checkClientSocket(identity) != nil {
+		return ErrClientSocketAccess
+	}
+	if serverUID != nil && identity.uid != *serverUID {
+		return ErrClientServerOwner
+	}
+	return ErrClientSocketUntrusted
+}
 
 type ClientConfig struct {
 	SocketPath         string
@@ -60,10 +104,10 @@ type Client struct {
 }
 
 func NewClient(config ClientConfig) (*Client, error) {
-	if err := validateCanonicalSocketPath(config.SocketPath); err != nil {
-		return nil, err
-	}
 	access := newSocketAccessPolicy(config.SocketGroupGID)
+	if err := validateCanonicalSocketPath(config.SocketPath); err != nil {
+		return nil, fmt.Errorf("%w: %w", clientSocketRefusalCause(config.SocketPath, access, config.ExpectedServerUID), err)
+	}
 	var serverUID *uint32
 	if config.ExpectedServerUID != nil {
 		uid := *config.ExpectedServerUID
@@ -71,7 +115,7 @@ func NewClient(config ClientConfig) (*Client, error) {
 	}
 	identity, err := inspectClientSocket(config.SocketPath, access, serverUID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", clientSocketRefusalCause(config.SocketPath, access, serverUID), err)
 	}
 	peer := config.Peer
 	if peer == v1.ProtocolPeer_PROTOCOL_PEER_UNSPECIFIED {

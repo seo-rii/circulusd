@@ -366,8 +366,11 @@ Any other role value exits `2`.
 
 - `0`: success.
 - `1`: the query failed (stderr shows the Connect code) or the response was
-  invalid.
-- `2`: invalid flags.
+  invalid. When the client refused the socket before dialing, the code is
+  `unknown` and stderr adds the cause: the socket does not exist, its mode or
+  group is not accepted, it is not owned by `--server-uid`, or it failed the
+  path and ownership checks.
+- `2`: invalid flags or an unexpected argument.
 
 ### platformctl doctor
 
