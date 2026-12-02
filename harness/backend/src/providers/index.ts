@@ -1,6 +1,6 @@
 import { MockModelProvider } from "./mock.ts";
 import { PiAiModelProvider } from "./pi-ai.ts";
-import { ModelProviderError, type ModelProvider } from "./types.ts";
+import { ModelProviderError, withoutUrlCredentials, type ModelProvider } from "./types.ts";
 
 export { MOCK_MODEL, MockModelProvider, planToolCall } from "./mock.ts";
 export { PiAiModelProvider } from "./pi-ai.ts";
@@ -130,15 +130,18 @@ export async function describeOllamaModel(
   baseUrl: string,
   fetchImpl: typeof fetch,
 ): Promise<OllamaModelMetadata> {
-  const apiRoot = baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
+  const requestRoot = baseUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
+  // Every message below is printed at startup; none may carry the URL's credentials.
+  const apiRoot = withoutUrlCredentials(requestRoot);
   let response: Response;
   try {
-    response = await fetchImpl(`${apiRoot}/api/tags`, { signal: AbortSignal.timeout(5_000) });
+    response = await fetchImpl(`${requestRoot}/api/tags`, { signal: AbortSignal.timeout(5_000) });
   } catch (error) {
+    // fetch quotes the whole URL when it refuses one (for instance one with credentials).
+    const reason = (error instanceof Error ? error.message : String(error)).replaceAll(requestRoot, apiRoot);
     throw new ModelProviderError(
       "OLLAMA_UNREACHABLE",
-      `Ollama is not reachable at ${apiRoot} (${error instanceof Error ? error.message : String(error)}); is "ollama serve" running?`,
-      { cause: error },
+      `Ollama is not reachable at ${apiRoot} (${reason}); is "ollama serve" running?`,
     );
   }
   if (!response.ok) {

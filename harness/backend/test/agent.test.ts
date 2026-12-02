@@ -159,6 +159,45 @@ test("ollama spec resolves against the Ollama tag listing without a real server"
   assert.equal(mock.describe().kind, "mock");
 });
 
+test("credentials in a provider base URL are not shown in the description or in startup errors", async () => {
+  const baseUrl = "https://harness-user:s3cret@llm.example:8443/v1";
+  const provider = new PiAiModelProvider({
+    kind: "openai-compatible",
+    modelId: "some-model",
+    baseUrl,
+    apiKeyEnv: "OPENAI_API_KEY",
+    apiKeyRequired: false,
+  });
+  assert.equal(provider.describe().baseUrl, "https://llm.example:8443/v1");
+  // The request itself still goes to the configured URL.
+  const requested: string[] = [];
+  const tags = (async (input: string | URL | Request) => {
+    requested.push(String(input));
+    return new Response(JSON.stringify({ models: [{ name: "qwen3:8b", capabilities: ["tools"] }] }), { status: 200 });
+  }) as typeof fetch;
+  const ollama = await resolveModelProvider(`ollama:qwen3:8b@${baseUrl}`, { fetch: tags });
+  assert.deepEqual(requested, ["https://harness-user:s3cret@llm.example:8443/api/tags"]);
+  assert.equal(ollama.describe().baseUrl, "https://llm.example:8443/v1");
+
+  const failures: (typeof fetch)[] = [
+    (async (input: string | URL | Request) => {
+      throw new TypeError(`Request cannot be constructed from a URL that includes credentials: ${String(input)}`);
+    }) as typeof fetch,
+    (async () => new Response("no", { status: 503 })) as typeof fetch,
+    (async () => new Response("<html>", { status: 200 })) as typeof fetch,
+    (async () => new Response(JSON.stringify({ models: [] }), { status: 200 })) as typeof fetch,
+  ];
+  for (const failing of failures) {
+    await assert.rejects(resolveModelProvider(`ollama:qwen3:8b@${baseUrl}`, { fetch: failing }), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      const shown = `${error.message} ${String((error as { cause?: unknown }).cause ?? "")}`;
+      assert.doesNotMatch(shown, /s3cret|harness-user/);
+      assert.match(error.message, /llm\.example:8443/);
+      return true;
+    });
+  }
+});
+
 test("mock provider drives the circulusd engine through model -> tool -> model -> turn_complete", async () => {
   const { runtime, digest } = testRuntime();
   const session = new Session(digest);
