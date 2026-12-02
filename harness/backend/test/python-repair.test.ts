@@ -211,6 +211,24 @@ test("python cancellation stops the sole repaired execution without a retry", py
   }
 });
 
+test("a traceback from repaired one-line code quotes the user's line, not the repair wrapper", pythonAvailable, async () => {
+  const host = new HostPythonExecutor(interpreter!);
+  const call = context();
+  try {
+    // The third line of the wrapper is the base64 payload; the third line of the user's code raises.
+    const result = await executeTool([createPythonTool(host)], "python", {
+      code: String.raw`import os\n# ${"x".repeat(2_000)}\nraise ValueError("boom")\nprint(1)`,
+    }, call);
+    assert.equal(result.isError, true);
+    assert.match(result.text, /File "script\.py", line 3/);
+    assert.match(result.text, /raise ValueError\("boom"\)/);
+    assert.match(result.text, /ValueError: boom/);
+    assert.doesNotMatch(result.text, /b64decode/);
+  } finally {
+    await host.closeSession(call.sessionId);
+  }
+});
+
 interface AgentRequest {
   readonly sessionId: string;
   readonly turnId: string;

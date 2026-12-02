@@ -212,8 +212,12 @@ function preparePythonSource(code: string): string {
   const encoded = Buffer.from(code, "utf8").toString("base64");
   return `def __circulusd_prepare_python():
     import base64
+    import linecache
     source = base64.b64decode("${encoded}").decode("utf-8")
-    filename = globals().get("__file__", "<string>")
+    # Not __file__: that file holds this wrapper, so a traceback would quote
+    # the wrapper's lines (the base64 payload among them) for the user's.
+    filename = "script.py"
+    compiled = source
     try:
         body = compile(source, filename, "exec", dont_inherit=True)
     except SyntaxError as original_error:
@@ -260,7 +264,10 @@ function preparePythonSource(code: string): string {
             body = compile(candidate, filename, "exec", dont_inherit=True)
         except SyntaxError:
             raise original_error from None
+        compiled = candidate
         print('note: the code arrived on a single line with literal "\\\\n" escapes; they were converted to real newlines before running.', flush=True)
+    # Tracebacks read source lines from here; an entry without an mtime is never re-read from disk.
+    linecache.cache[filename] = (len(compiled), None, compiled.splitlines(True), filename)
     # Keep the user's __main__ module and globals, without helper bindings.
     del globals()["__circulusd_prepare_python"]
     return body
