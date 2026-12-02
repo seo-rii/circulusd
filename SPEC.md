@@ -2010,7 +2010,7 @@ upload capability는 해당 workspace/invocation에만 유효해야 하며 arbit
 Quota 정산:
 
 - upload capability 발급 시 예상 크기를 workspace quota에서 reservation하고, commit 시 실제 크기로 정산한다.
-- commit되지 않은 upload는 reservation 만료 시 해제하고 object는 GC grace 이후 수거한다(§49.10).
+- commit되지 않은 upload는 reservation 만료 시 해제하고 object는 GC의 two-epoch 삭제(§16.4.3)로 수거한다(§49.10).
 
 ### 17.7 Experimental FUSE mode
 
@@ -3104,7 +3104,7 @@ Session C → firecracker
 
 ## 25. Sandbox Scope
 
-기본 `sandboxScope`는 고정 `workspace`가 아니라 `auto`다.
+reference 설정의 `sandboxScope`는 고정 `workspace`가 아니라 `auto`다. 설정 parser는 기본값을 채우지 않으므로 값을 명시한다(§45).
 
 ```yaml
 execution:
@@ -3549,7 +3549,7 @@ TurnAuthority의 TTL은 effect 실행 시간의 상한이 아니다.
 
 ## 30. Network Policy
 
-Native sandbox의 기본 network policy는 `none`이다.
+Native sandbox의 기본 network policy는 `none`이다. 설정 schema는 `network.defaultMode`에 `none`만 받으며 생략할 수 없다(§45).
 
 ```yaml
 network:
@@ -4306,7 +4306,7 @@ close는 active turn/effect를 controlled abort/settle한 뒤 Worker admission�
 
 삭제 semantics:
 
-- session/workspace delete는 즉시 ACL revoke와 tombstone 기록을 수행하고, blob/object의 물리 삭제는 GC grace 이후에 일어난다.
+- session/workspace delete는 즉시 ACL revoke와 tombstone 기록을 수행하고, blob/object의 물리 삭제는 GC의 two-epoch 삭제(§16.4.3)를 거쳐 일어난다. grace 경과만으로 삭제하지 않는다.
 - audit event는 사용자 데이터와 별도의 문서화된 retention 정책을 따른다. audit prefix는 그 prefix를 덮는 서명된 checkpoint가 있을 때에만 제거할 수 있으며 기간 경과만으로 삭제하지 않는다(§48.4).
 - 기본 구성(tenant scope dedup)에서 blob 물리 삭제는 tenant 내 참조 mark 결과에만 의존한다.
 
@@ -6212,7 +6212,7 @@ celld의 object ownership/fencing와 object-store durable state를 사용해 복
 - 성공하지 않은 write를 성공으로 응답 금지
 - read-only degraded mode는 explicit admin policy
 - 복구 후 consistency/CAS check
-- workspace blob upload 성공 + metadata commit 실패 object는 GC grace 후 수거
+- workspace blob upload 성공 + metadata commit 실패 object는 GC의 two-epoch 삭제(§16.4.3)로 수거
 
 ### 49.11 Workerd escape 의심
 
@@ -6750,7 +6750,7 @@ turn.completed
 
 ## 54. 최종 권장 기본 구성
 
-기능-complete reference deployment의 기본값:
+기능-complete reference deployment의 구성을 개념적으로 요약하면 다음과 같다. 이 블록은 §45 설정 schema의 문서가 아니다. `agent.shard.boundedResidentSessions`, `workspace.provider`, `state.turnAuthority`, `capability`, `extensions`, `sandbox`처럼 schema에 없는 key를 포함하므로 parser 입력으로 쓸 수 없다. 설정 parser는 기본값을 채우지 않으며 실제 설정 문서는 §45의 예시를 따른다.
 
 ```yaml
 agent:
@@ -6878,7 +6878,7 @@ Agent Isolation은 기본적으로 admin/Registry policy가 자동 결정하고 
 
 13. Workspace external commit과 Session settlement 사이 crash window를 정상적으로 복구해야 한다.
 
-14. stale turn/placement/authorization generation의 request는 거부한다.
+14. stale turn/placement/sandbox/authorization generation의 request는 거부한다.
 
 15. Dynamic Worker env에는 long-lived raw bearer secret 대신 stable broker binding을 둔다.
 
