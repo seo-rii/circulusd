@@ -67,9 +67,8 @@ type executor struct {
 	backend   string
 	envDigest string
 	permitKey []byte
-	// keyed counts the idempotency-keyed RPCs sent to this generation.
-	// sandboxd's ledger never forgets a key, so the pool relaunches the
-	// generation before the ledger fills up.
+	// keyed counts the idempotency-keyed RPCs sent to this generation, for
+	// the session listing.
 	keyed int
 }
 

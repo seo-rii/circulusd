@@ -23,9 +23,8 @@ import (
 )
 
 const (
-	// sandboxd's ledger holds 4096 keys per generation (sandboxrpc
-	// maximumIdempotencyKeys); the default budget leaves room for the last
-	// run's spawn, stdin chunks, close-stdin and a cancel.
+	// defaultLedgerBudget is only what --ledger-budget reports when unset;
+	// see the flag.
 	defaultLedgerBudget = 3800
 	defaultMaxSessions  = 16
 	defaultSessionIdle  = time.Hour
@@ -65,7 +64,12 @@ func runServe(args []string) int {
 	flags.StringVar(&options.bindHost, "bind-host", "127.0.0.1", "address for the local JSON API")
 	flags.IntVar(&options.maxSessions, "max-sessions", defaultMaxSessions, "maximum number of session sandboxes kept at once (LRU idle eviction)")
 	flags.DurationVar(&options.sessionIdle, "session-idle", defaultSessionIdle, "stop a session's sandbox after this idle time (0 = never)")
-	flags.IntVar(&options.ledgerBudget, "ledger-budget", defaultLedgerBudget, "keyed RPCs per sandboxd generation before it is relaunched")
+	// sandboxd used to keep every idempotency key for a generation's lifetime,
+	// so the agent relaunched a session's sandbox, resetting its /workspace,
+	// before 4096 keyed RPCs. Receipts now expire and a full ledger is
+	// reported as such, so nothing is relaunched by count. The flag is still
+	// accepted and echoed in the ready line for callers that pass it.
+	flags.IntVar(&options.ledgerBudget, "ledger-budget", defaultLedgerBudget, "ignored: a sandbox generation is no longer relaunched after a number of keyed RPCs")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -79,8 +83,8 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "serve: unknown launcher %q\n", options.launcher)
 		return 2
 	}
-	if options.maxSessions < 1 || options.ledgerBudget < 1 || options.ledgerBudget > 4000 {
-		fmt.Fprintln(os.Stderr, "serve: --max-sessions must be >= 1 and --ledger-budget in 1..4000")
+	if options.maxSessions < 1 {
+		fmt.Fprintln(os.Stderr, "serve: --max-sessions must be >= 1")
 		return 2
 	}
 
