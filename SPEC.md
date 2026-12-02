@@ -4606,6 +4606,7 @@ v0.3 reference 인증은 오프라인에서 완결되어야 한다.
 - 로그인 성공/실패, lockout, PAT 발급/사용은 §48 audit event에 포함한다.
 - PAT의 성공한 사용은 첫 사용과, 마지막으로 기록된 사용 뒤 사용 audit 간격(기본 5분, 최대 24시간)이 지난 사용만 `LastUsedAt`, `UseCount`, `used` audit row로 durable하게 기록한다. 그 밖의 사용은 현재 durable record로 검증만 하고 쓰지 않는다. 따라서 `UseCount`는 기록된 사용 window의 수이고, 기록되지 않은 사용의 scope와 시각은 audit되지 않는다.
 - PAT revoke는 caller version을 받지 않는다. store transaction 안에서 현재 record에 적용하고 동시 수정이면 재시도한다. record를 새로 만드는 연산은 reserve를 남겨야 하므로, 발급이 capacity로 거부되어도 기존 record의 사용, revoke, login은 계속 기록된다.
+- 벽시계가 audit chain head의 commit 시각보다 뒤로 가도 발급, 사용 기록, revoke, login을 거부하지 않는다. store는 그 transaction의 현재 시각을 chain head의 commit 시각으로 올려서 row의 commit 시각이 줄어들지 않게 하고, 만료를 포함한 transition도 같은 high-water mark로 판정한다. revoke 시각은 그 PAT의 발급 시각과 마지막으로 기록된 사용 시각보다 앞서지 않는다. row의 event 시각은 호출자의 시계 값 그대로이며 row 사이의 순서를 보장하지 않는다. 따라서 시계가 역행한 동안에도 존재하는 username과 없는 username의 login 실패는 같은 결과를 낸다. revoke의 내부 재시도는 5 ms에서 시작해 두 배씩 늘어나는 backoff를 두고 최대 8회 시도한다.
 - 계정이 없는 username에 대한 login 실패는 account object와 그 audit chain에 넣지 않고, tenant별 고정 크기 record(`auth-unknown-logins:<tenantId>`)에 기록한다. 이 record는 포화하는 total, 첫·마지막 시도 시각, 최근 64건의 ring만 가지므로 traffic에 따라 커지지 않고 실제 account login과 경합하지 않는다.
 - credential·account audit chain의 보존과 checkpoint는 §48.4를 따른다.
 
