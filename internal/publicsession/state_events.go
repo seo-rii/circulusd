@@ -135,7 +135,10 @@ func (service *SessionEventService) ReadSessionEventPage(
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return SessionPublicEventPage{}, ctxErr
 	}
-	if err != nil || ValidateAuthorizationPermit(permit, authorizationRequest) != nil {
+	if err != nil {
+		return SessionPublicEventPage{}, AuthorizationError(err)
+	}
+	if ValidateAuthorizationPermit(permit, authorizationRequest) != nil {
 		return SessionPublicEventPage{}, ErrAccessDenied
 	}
 	page, err := service.reader.ReadSessionEventPage(ctx, AuthorizedSessionEventPageRequest{

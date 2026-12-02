@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -913,4 +914,28 @@ func stateEventString(value string) *string {
 
 func stateEventTurnStatus(value platformapi.TurnStatus) *platformapi.TurnStatus {
 	return &value
+}
+
+// Review 2026-12-02 P-7: an authorizer that could not decide is a repository
+// failure, not a denial; only ErrAccessDenied is.
+func TestStateEventAuthorizerFailureIsNotReportedAsDenial(t *testing.T) {
+	t.Parallel()
+	for name, scenario := range map[string]struct{ authorizer, want error }{
+		"denied":  {authorizer: fmt.Errorf("%w: private membership detail", platformapi.ErrAccessDenied), want: platformapi.ErrAccessDenied},
+		"outage":  {authorizer: errors.New("private authorization source outage"), want: platformapi.ErrRepositoryFailure},
+		"missing": {authorizer: platformapi.ErrSessionNotFound, want: platformapi.ErrRepositoryFailure},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			reader := &stateEventReader{page: emptyStateEventPage()}
+			service := newStateEventService(t, reader, &stateEventAuthorizer{err: scenario.authorizer})
+			_, err := service.ReadSessionEventPage(context.Background(), stateEventRequest(0, 1))
+			if err != scenario.want {
+				t.Fatalf("ReadSessionEventPage() error = %v, want exactly %v", err, scenario.want)
+			}
+			if reader.calls != 0 {
+				t.Fatalf("reader calls = %d without a permit, want 0", reader.calls)
+			}
+		})
+	}
 }
