@@ -217,6 +217,19 @@ Two other generated files have their own commands:
 - `pnpm --filter @circulusd/state-app types:worker` regenerates
   `workers/state-app/worker-configuration.d.ts` from `wrangler.jsonc`.
 
+The gateway stored-state fixtures deliberately have no update switch:
+
+- `internal/mcpgateway/testdata/native-repository-v3.hex` and
+  `internal/modelgateway/testdata/native-model-admission-v3.hex` are native
+  aggregates written by a released build. `native_golden_test.go` in each
+  package checks that they still decode, and pins the policy digest of a fixed
+  configuration.
+- Both encodings are derived by reflection from Go types. If one of these tests
+  fails after a field was added, renamed or removed, deployed state would stop
+  decoding or be rejected as a policy change. Do not regenerate the fixture:
+  add a versioned decode path for the old bytes, and add a new fixture for the
+  new version next to the old one.
+
 ## Protobuf regeneration
 
 `api/proto/generate.sh` regenerates the Go protobuf and Connect code from
