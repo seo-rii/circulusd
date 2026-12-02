@@ -377,7 +377,8 @@ doctor report as JSON on stdout. The probes are:
 - **`host.*`:** host checks, including at least 5 GiB of free space and
   100,000 free inodes in the configured `server.dataDirectory`;
 - **`release.signature`;**
-- **`uds.protocol`:** this probe checks the three daemon sockets.
+- **`uds.protocol`:** this probe checks the three daemon sockets. It checks
+  all three even when one fails, and its reason names every failing daemon.
 
 ```text
 platformctl doctor [--config PATH] [--profile NAME] [--release-manifest PATH]
