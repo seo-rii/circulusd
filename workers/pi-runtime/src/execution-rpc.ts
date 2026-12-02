@@ -3,6 +3,7 @@ import {
 } from "@circulusd/protocol-types";
 import type { AgentEvent } from "../../session-host/src/index.ts";
 
+import { DEFAULT_ENGINE_BUDGETS } from "./engine.ts";
 import { PiRuntimeError } from "./errors.ts";
 import { snapshotPiGenesisScope, type PiGenesisScope } from "./genesis.ts";
 import { boundedIdentifier, exactRecord } from "./validation.ts";
@@ -10,6 +11,10 @@ import { boundedIdentifier, exactRecord } from "./validation.ts";
 export const PI_EXECUTION_PROTOCOL = "circulusd.pi.execution";
 export const PI_EXECUTION_MAX_REQUEST_BYTES = 6 * 1_048_576;
 export const PI_EXECUTION_MAX_REPLY_BYTES = 2 * 1_048_576;
+// The wall-clock budget of one engine step inside the execution worker. The
+// entrypoint builds its engine with it and the host proxy waits longer than it
+// for a pull, so the engine's own STEP_TIMEOUT boundary can be delivered.
+export const PI_EXECUTION_STEP_BUDGET_MS = DEFAULT_ENGINE_BUDGETS.maxWallClockMs;
 const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
 const byteLengthGetter = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteLength")!.get!;
 const byteOffsetGetter = Object.getOwnPropertyDescriptor(typedArrayPrototype, "byteOffset")!.get!;
