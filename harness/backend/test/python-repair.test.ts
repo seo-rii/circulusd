@@ -211,6 +211,56 @@ test("python cancellation stops the sole repaired execution without a retry", py
   }
 });
 
+test("a host python call ends at its timeout even when a detached descendant holds the output", pythonAvailable, async () => {
+  const host = new HostPythonExecutor(interpreter!);
+  const call = context();
+  // The grandchild leaves the process group, so the timeout's group kill does
+  // not reach it, and it inherits stdout and stderr.
+  const code = [
+    "import subprocess, time",
+    "subprocess.Popen(['sleep', '20'], start_new_session=True)",
+    "print('started', flush=True)",
+    "time.sleep(30)",
+  ].join("\n");
+  try {
+    const started = Date.now();
+    const result = await host.run({ code, stdin: "", timeoutMs: 1_000, context: call });
+    const elapsed = Date.now() - started;
+    assert.equal(result.isError, true);
+    assert.match(result.text, /timed out after 1000 ms/);
+    assert.match(result.text, /started/);
+    assert.ok(elapsed < 10_000, `the call returned after ${elapsed} ms`);
+  } finally {
+    await host.closeSession(call.sessionId);
+  }
+});
+
+test("aborting a host python call ends it even when a detached descendant holds the output", pythonAvailable, async () => {
+  const host = new HostPythonExecutor(interpreter!);
+  const controller = new AbortController();
+  const call = context(controller.signal);
+  const code = [
+    "import subprocess, time",
+    "subprocess.Popen(['sleep', '20'], start_new_session=True)",
+    "open('started.txt', 'w').write('ready')",
+    "time.sleep(30)",
+  ].join("\n");
+  try {
+    const pending = host.run({ code, stdin: "", timeoutMs: 60_000, context: call });
+    await waitForFile(join(sessionWorkspace(call.sessionId), "started.txt"));
+    const aborted = Date.now();
+    controller.abort();
+    const result = await pending;
+    const elapsed = Date.now() - aborted;
+    assert.equal(result.isError, true);
+    assert.match(result.text, /cancelled/);
+    assert.ok(elapsed < 10_000, `the call returned ${elapsed} ms after the abort`);
+  } finally {
+    controller.abort();
+    await host.closeSession(call.sessionId);
+  }
+});
+
 interface AgentRequest {
   readonly sessionId: string;
   readonly turnId: string;
