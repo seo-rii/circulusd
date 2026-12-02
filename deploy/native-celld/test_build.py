@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -165,6 +166,63 @@ class BuildEnvironmentTests(unittest.TestCase):
         self.assertEqual(captured["CARGO_PROFILE_RELEASE_LTO"], "false")
         self.assertTrue(captured.get("PATH") == os.environ["PATH"], "PATH must still be inherited")
 
+    def run_failed_cargo(self, inherited, pass_environment=()):
+        captured = {}
+
+        class FailedCargo:
+            pid = 0
+
+            def poll(self):
+                return 1
+
+            def wait(self, timeout=None):
+                return 1
+
+        def popen(command, **options):
+            captured.update(options["env"])
+            return FailedCargo()
+
+        with mock.patch.dict(os.environ, inherited), \
+                mock.patch.object(self.module, "validate_source", return_value={}), \
+                mock.patch.object(self.module.os, "nice"), \
+                mock.patch.object(self.module.os, "sched_setaffinity"), \
+                mock.patch.object(self.module.subprocess, "check_output", return_value="rustc 1.97.0\n"), \
+                mock.patch.object(self.module.subprocess, "Popen", side_effect=popen), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = self.module.build(self.root, self.root, self.root / "build", self.root / "status.json",
+                                     pass_environment=frozenset(pass_environment))
+        self.assertEqual(code, 1)
+        return captured
+
+    def test_only_listed_variables_are_inherited(self):
+        toolchain_settings = {
+            "CC": "/inherited/cc", "CXX": "/inherited/c++", "AR": "/inherited/ar",
+            "CFLAGS": "-O0", "CXXFLAGS": "-O0", "LDFLAGS": "-L/inherited",
+            "RUSTY_V8_ARCHIVE": "/inherited/librusty_v8.a", "RUSTY_V8_MIRROR": "https://mirror.invalid",
+            "V8_FROM_SOURCE": "1", "RUSTUP_TOOLCHAIN": "nightly", "LD_PRELOAD": "/inherited/preload.so",
+            "PKG_CONFIG_PATH": "/inherited/pkgconfig", "CIRCULUSD_UNRELATED_SETTING": "1",
+        }
+        kept = {"LC_ALL": "C.UTF-8", "HTTPS_PROXY": "http://proxy.invalid:3128", "RUSTUP_HOME": "/inherited/rustup"}
+        captured = self.run_failed_cargo({**toolchain_settings, **kept})
+        # Compare names only so a failure never prints the inherited environment.
+        self.assertEqual(sorted(toolchain_settings.keys() & captured.keys()), [])
+        self.assertEqual({name: captured.get(name) for name in kept}, kept)
+        self.assertEqual(captured["RUSTY_V8_CACHE"], str(self.root / "build/v8cache"))
+
+    def test_an_operator_named_variable_is_inherited(self):
+        inherited = {"LIBCLANG_PATH": "/opt/llvm/lib", "CC": "/inherited/cc"}
+        captured = self.run_failed_cargo(inherited, pass_environment=["LIBCLANG_PATH"])
+        self.assertEqual(captured.get("LIBCLANG_PATH"), "/opt/llvm/lib")
+        self.assertNotIn("CC", captured)
+
+    def test_pinned_build_settings_cannot_be_passed_through(self):
+        for name in ("RUSTFLAGS", "CARGO_BUILD_TARGET", "RUSTC_WRAPPER", "RUSTY_V8_ARCHIVE", "not a name", "A=B"):
+            with mock.patch.object(sys, "argv", ["build.py", "--source", str(self.root), "--output",
+                                                 str(self.root / "output"), "--pass-environment", name]), \
+                    self.assertRaisesRegex(SystemExit, "cannot name this variable"):
+                self.module.main()
+        self.assertFalse((self.root / "output").exists())
+
 
 class BuildRootCleanupTests(unittest.TestCase):
     def setUp(self):
@@ -218,6 +276,10 @@ class BuildRootCleanupTests(unittest.TestCase):
         self.assertEqual((code, status["exitCode"]), (0, 0))
         self.assertTrue((self.output / "celld-native").is_file())
         self.assertTrue((self.output / "provenance.json").is_file())
+        provenance = json.loads((self.output / "provenance.json").read_text())
+        self.assertIn("PATH", provenance["inheritedEnvironment"])
+        self.assertEqual(provenance["inheritedEnvironment"], sorted(provenance["inheritedEnvironment"]))
+        self.assertNotIn("CARGO_HOME", provenance["inheritedEnvironment"])
         self.assertFalse(self.build_root.exists())
         self.assertIs(status["buildRootRemoved"], True)
 
