@@ -4514,6 +4514,11 @@ NsJail jail, Docker container, Firecracker guest 안에서 동일한 작은 bina
 - `--protocol-version=1`과 하나 이상의 `--allow-client-uid`
 - FD 3의 one-use 32-byte named-pipe launch nonce
 
+선택 입력으로 canonical absolute `--process-cgroup-root`를 받는다. 이 값은 sandboxd에 위임된
+cgroup v2 directory다. 주어지면 sandboxd는 tool process마다 그 아래에 child cgroup을 만들어
+kill과 cancel의 범위로 쓴다(`cgroup.kill`, Linux 5.14 이상). 주어진 root를 쓸 수 없으면
+그 root 없이 실행하지 않고 시작에 실패한다.
+
 backend와 execution-environment digest는 `ServerConfig`의 launch authority로 고정된다.
 `Spawn`의 `SandboxHandle`이 sandbox ID, generation, backend 또는 environment digest 중
 하나라도 다르면 runner 호출 전에 거부하며, 이후 process operation은 그 검증된 Spawn으로
@@ -5318,6 +5323,13 @@ retained report의 component identity에 포함되지도 않는다. production g
 `platformd-dev`, 초기 `agentd`/`executord` diagnostic shell 또는 custom UDS가 handshake에
 응답했다는 사실을 startup authority로 승격해서는 안 된다.
 
+daemon이 `platformctl`과 다른 UID로 실행되는 구성에서는 `--platformd-uid`, `--agentd-uid`,
+`--executord-uid`로 각 control socket을 소유하고 serve해야 하는 UID를, `--control-socket-group`으로
+그 socket들이 공유될 수 있는 GID를 준다(§37.9). UID를 주지 않은 endpoint는 관측된 socket
+owner를 그대로 신뢰하고, group을 주지 않으면 owner-only(`0600`) socket만 받는다.
+`platformctl capabilities`는 한 endpoint에 대해 같은 의미의 `--server-role`, `--socket`,
+`--server-uid`, `--socket-group`을 받는다.
+
 ## 45. 기본 설정 파일
 
 경로:
@@ -5536,8 +5548,9 @@ parser가 하나의 값만 받는 항목. 이 값들은 선택지가 아니라 �
 이 schema에 없는 key는 거부된다. 본문에서 언급하지만 설정 schema에 아직 없는 key(예: `sessions.concurrentTurnPolicy`, §34.1)와 값(예: `execution.sandboxScope: workspace`, §25)은 예약이다.
 
 이 파일은 production-shaped 구성 예시이며 `platformd-dev`가 읽지 않는다.
-development diagnostic shell은 `--listen`과 `--socket`만으로 시작하며 production
-configuration, release manifest, trust roots를 받지 않는다.
+development diagnostic shell은 `--listen`, `--socket`과 control socket의 peer를 정하는
+`--allow-uid`, `--socket-group`만 받으며 production configuration, release manifest,
+trust roots를 받지 않는다.
 
 `state.endpoint`는 pin된 celld의 public Worker listener를 가리키는 명시적
 port의 literal-loopback HTTP origin이어야 한다. Reference service는 celld를
@@ -6426,7 +6439,7 @@ NsJail을 첫 lightweight provider로 구현한다. 이 단계에서는 environm
 ✓ workspace commit/recovery
 ✓ seccomp/network/resource enforcement
 ✓ end-to-end durable turn/effect recovery
-✓ platformctl doctor --backend nsjail
+✓ platformctl doctor --profile lightweight
 ```
 
 NsJail rootfs packaging이 운영상 예상보다 큰 장애가 되는 경우 DockerProvider를 먼저 구현할 수 있지만, 동시에 두 provider를 디버깅하며 Phase 1 correctness를 검증해서는 안 된다.
