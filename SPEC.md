@@ -5024,22 +5024,46 @@ bundle/
 
 ### 42.1 Release manifest
 
-```yaml
-release:
-  version: 0.3.0
-  architecture: x86_64
+release manifest는 bundle의 `release-manifest.json`이며 wire 형식은 `api/json-schema/v1alpha/release-manifest.schema.json`이다. 아래는 `candidate` release의 완전한 예시다. `<sha256>`은 lowercase hexadecimal 64자 digest, `<commit>`은 lowercase hexadecimal 40자 git commit, `<signature>`는 64-byte Ed25519 signature의 padded standard base64(88자)를 나타내는 자리표시자다. 표식 주석(`spec:release-manifest-example`) 사이의 블록은 자리표시자를 채운 뒤 release manifest 검증을 그대로 통과해야 하는 test 입력이므로 표식을 유지한다.
 
-  components:
-    platformd: sha256:...
-    agentd: sha256:...
-    executord: sha256:...
-    sandboxd: sha256:...
-    workerd: sha256:...
-    celld: sha256:...
-    nsjail: sha256:...
-    firecracker: sha256:...
-    jailer: sha256:...
+<!-- spec:release-manifest-example:begin -->
+```json
+{
+  "schemaVersion": 1,
+  "release": {"version": "0.3.0", "status": "candidate", "architectures": ["x86_64"]},
+  "toolchains": {"go": "1.26.9", "node": "24.1.0", "pnpm": "10.30.0", "protoc": "3.21.12", "protocGenGo": "1.36.10", "protocGenConnectGo": "1.19.1"},
+  "components": [
+    {"name": "platformd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/platformd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "platformd.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "agentd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/agentd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "agentd.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "executord", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/executord", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "executord.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "sandboxd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/sandboxd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "sandboxd.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "workerd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/workerd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "workerd.gz", "sha256": "<sha256>", "extractionRecipe": "gzip-single-file-v1", "extractedExecutableSha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "celld", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/celld", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "celld.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "session-host", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/session-host", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "session-host.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "pi-runtime", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/pi-runtime", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "pi-runtime.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "state-app", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/state-app", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "state-app.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]}
+  ],
+  "protocolCompatibility": [
+    {"pair": "platformd-agentd", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "platformd-executord", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "session-host-dynamic-worker", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "executord-sandboxd", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "state-app-schema", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"}
+  ],
+  "signatures": [{"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}]
+}
 ```
+<!-- spec:release-manifest-example:end -->
+
+규칙:
+
+- `release.status`는 `development`, `candidate`, `production` 중 하나다. `release.architectures`는 `x86_64`, `aarch64` 중 중복 없는 1개 이상이다.
+- component 이름은 `^[a-z][a-z0-9-]{0,63}$`이고 manifest 안에서 고유하다. 각 component는 `name`, `version`, `commit`, `license`, HTTPS `source`, `qualification`, `artifacts`를 가진다.
+- `candidate`와 `production` release는 다음 9개 component를 모두 포함해야 한다: `platformd`, `agentd`, `executord`, `sandboxd`, `workerd`, `celld`, `session-host`, `pi-runtime`, `state-app`. `nsjail`, `firecracker`, `jailer`, object store처럼 그 밖의 component는 같은 형식으로 추가한다.
+- `candidate`와 `production` release는 §50.3의 다섯 protocol pair를 모두 `protocolCompatibility`에 가지며, manifest signature가 1개 이상이고 `unresolvedArtifacts`가 비어 있어야 한다. 모든 component는 release의 각 architecture(또는 `any`)에 대한 artifact를 가지며, 모든 artifact는 양수 `sizeBytes`와 `signature`를 가진다. `toolchains`는 `protocGenGo`와 `protocGenConnectGo`도 pin한다.
+- `workerd` artifact는 `extractionRecipe: gzip-single-file-v1`과 `extractedExecutableSha256`을 함께 가진다(§45).
+- `development` release는 위 필수 component, signature, protocol pair 요구를 받지 않으며 `unresolvedArtifacts`에 아직 없는 artifact를 적을 수 있다. release signature 검증은 `candidate`와 `production` 상태만 받으므로 `development` manifest는 production startup의 근거가 될 수 없다.
+- 이 검증은 형식과 promotion 완전성만 확인한다. signature bytes의 신뢰는 offline release trust root로 따로 검증한다.
 
 모든 rootfs/image/seccomp bundle도 digest와 signature를 갖는다.
 
@@ -6243,24 +6267,7 @@ sandbox cache는 모두 없어도 정상 동작해야 한다.
 
 ## 50. 업그레이드
 
-모든 component와 execution artifact는 release manifest로 고정한다.
-
-```yaml
-release:
-  version: 0.3.0
-
-  components:
-    workerd: sha256:...
-    celld: sha256:...
-    piRuntime: sha256:...
-    platformd: sha256:...
-    agentd: sha256:...
-    executord: sha256:...
-    sandboxd: sha256:...
-    nsjail: sha256:...
-    firecracker: sha256:...
-    jailer: sha256:...
-```
+모든 component와 execution artifact는 release manifest로 고정한다. manifest의 형식, 필수 component, 예시는 §42.1을 따른다.
 
 ### 50.1 Upgrade order
 
