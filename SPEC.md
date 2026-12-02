@@ -4091,6 +4091,8 @@ durability나 provider result retrieval 증거로 취급하지 않는다.
 
 Public API는 resource identity, idempotency, durable event replay를 일관되게 지원해야 한다.
 
+**현재 구현 상태:** 이 절의 route 가운데 reference 구현의 public handler가 제공하는 것은 `POST /v1/sessions/{sessionId}/turns`(§36.5)와 `GET /v1/sessions/{sessionId}/events`(§36.6) 둘이다. 나머지 route는 목표 상태이며, 현재 handler는 그 path에 `404 not_found`(`ROUTE_NOT_FOUND`)로 응답한다. 구현된 두 route는 header와 body를 검사하기 전에 caller를 인증하며 실패하면 `401 unauthenticated`(`AUTHENTICATION_REQUIRED`)로 응답한다. 두 route의 그 밖의 관찰 가능한 동작은 각 절의 "Reference 구현 동작"에 적는다.
+
 ### 36.1 Capabilities
 
 ```http
@@ -4218,6 +4220,23 @@ Content-Type: application/json
 
 응답은 `turnId`를 즉시 반환하고 SSE/WebSocket stream을 연결할 수 있다.
 
+Reference 구현 동작:
+
+- `Content-Type` header는 정확히 하나이고 media type은 `application/json`이어야 한다. 아니면 `415 invalid_argument`(`UNSUPPORTED_MEDIA_TYPE`)다.
+- `Idempotency-Key` header는 정확히 하나여야 한다. 없거나 둘 이상이면 `400 invalid_argument`(`INVALID_IDEMPOTENCY_KEY`)다. key는 1 byte 이상 256 bytes 이하이며, 이 길이를 벗어난 key는 `INVALID_REQUEST`로 거부된다.
+- body는 유효한 UTF-8 JSON object `{"messages": [...]}` 하나이며 다른 member를 받지 않는다. 문자열의 `\u` escape가 짝이 맞지 않는 surrogate를 만들면 거부한다. 설정된 body 크기를 넘으면 `413 resource_exhausted`(`REQUEST_BODY_TOO_LARGE`)다.
+- `messages`는 1개 이상 256개 이하다. 각 message는 `role`이 `user`이고 `content`가 비어 있지 않은 canonical text(§17.4.1)여야 한다. 서버는 text를 정규화하지 않는다. NFC가 아닌 입력(예: 자모로 분해된 한글)은 고쳐 쓰지 않고 거부하므로 client가 NFC로 정규화해서 보내야 한다. 모든 `content`의 byte 합은 배포가 정한 입력 한도(최대 1 MiB) 이하여야 한다.
+- 위 body·message 규칙 위반은 `400 invalid_argument`(`INVALID_REQUEST`)이며 어느 규칙을 어겼는지는 응답에 싣지 않는다.
+- 새 turn은 `202 Accepted`, 같은 key와 같은 request의 재전송은 `200 OK`로 응답한다. 응답 body는 다음과 같고 `status`는 `active` 또는 `queued`(§34.1)다. 재전송의 응답은 `deduplicated`가 `true`다.
+
+```json
+{
+  "turnId": "turn_...",
+  "status": "active",
+  "deduplicated": false
+}
+```
+
 ### 36.6 Event stream
 
 ```http
@@ -4225,8 +4244,9 @@ GET /v1/sessions/{sessionId}/events
 Last-Event-ID: 1842
 ```
 
-event 이름은 §33.3과 같다.
+event 이름은 §33.3과 같다. 표식 주석(`spec:event-names`) 사이의 목록은 구현의 event type과 같은지 검사하는 test의 입력이므로 표식을 유지한다.
 
+<!-- spec:event-names:begin -->
 ```text
 turn.accepted              durable
 model.effect.prepared      durable
@@ -4243,10 +4263,21 @@ turn.completed             durable
 turn.failed                durable
 turn.aborted               durable
 ```
+<!-- spec:event-names:end -->
 
 tool이 만든 artifact는 별도 event가 아니라 `tool.settled`의 settlement 결과가 참조한다.
 
 SSE reconnect 시 `Last-Event-ID` 이후 durable event를 재전송하고 현재 turn snapshot을 함께 제공할 수 있다.
+
+Reference 구현 동작:
+
+- `Accept` header는 정확히 `text/event-stream` 하나여야 한다. 아니면 `406 invalid_argument`(`SSE_ACCEPT_REQUIRED`)다.
+- `Last-Event-ID`는 생략하거나(처음부터 replay) 앞에 0을 붙이지 않은 10진 정수 하나여야 한다. 형식이 다르거나 현재 head보다 앞선 cursor는 `400 invalid_argument`(`INVALID_CURSOR`)다.
+- 응답은 `retry: 1000` 다음에 `id`가 없는 `session.snapshot` event 하나를 보내고, 이어서 cursor 뒤의 durable event를 sequence 순서로 한 page까지 보낸다. durable event의 `id`는 event sequence, `event`는 위 목록의 이름이다.
+- `session.snapshot`의 `data`는 `sessionId`, `activeTurnId`, `turnStatus`, `lastEventSequence`를 가진 JSON이다. active turn이 없으면 `activeTurnId`와 `turnStatus`는 `null`이다.
+- durable event의 `data`는 `sequence`, `type`, `turnId`, `turnSequence`를 가진 JSON이며, event에 따라 `status`, `effectId`, `invocationId`, `service`, `operation`, `externalCommitId`, `resultRef`, `settlementKind`가 더 붙는다.
+- handler는 한 page를 쓴 뒤 응답을 끝낸다. client는 마지막으로 받은 `id`를 `Last-Event-ID`로 다시 연결해 이어 받는다. 마지막 `id`가 `lastEventSequence`와 같으면 그 시점의 durable event를 모두 받은 것이다.
+- ephemeral event(`model.delta`, `tool.stdout`, `tool.stderr`, `tool.lease.waiting`)는 현재 이 route로 전달되지 않는다.
 
 ### 36.7 Abort
 
