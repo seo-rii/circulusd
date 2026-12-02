@@ -4719,6 +4719,29 @@ function boundedIdentifier(value, path, code) {
   }
   return value;
 }
+function boundedErrorText(value, fallback, maximumBytes) {
+  const collapsed = value.replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim();
+  let text;
+  try {
+    text = normalizeCanonicalText(collapsed.slice(0, maximumBytes * 2).toWellFormed());
+  } catch {
+    return fallback;
+  }
+  const codePoints = Array.from(text);
+  let bytes = 0;
+  let end = 0;
+  while (end < codePoints.length) {
+    const size = textEncoder3.encode(codePoints[end]).byteLength;
+    if (bytes + size > maximumBytes) break;
+    bytes += size;
+    end += 1;
+  }
+  let message = codePoints.slice(0, end).join("").trimEnd();
+  while (message.length > 0 && !isCanonicalText(message)) {
+    message = Array.from(message).slice(0, -1).join("").trimEnd();
+  }
+  return message.length === 0 ? fallback : message;
+}
 function boundedSafeInteger(value, minimum, path, code) {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
     validationFailure(code, `${path} must be a safe integer >= ${minimum}`);
@@ -5302,6 +5325,7 @@ var TOOL_BATCH_DIGEST_DOMAIN = "circulusd.session.tool-batch";
 var DIGEST_SCHEMA_VERSION = 1;
 var MAX_PENDING_ABORT_TURNS = 64;
 var TERMINAL_HEADROOM_CODE = "EXTENSION_OUTPUT_INVALID";
+var MAX_FAULT_MESSAGE_BYTES = 1024;
 var DEFAULT_ENGINE_BUDGETS = Object.freeze({
   maxStepInputBytes: 5 * 1048576,
   maxCoreOutputBytes: 1048576,
@@ -5965,10 +5989,22 @@ var LowLevelPiAgentEngine = class {
             this.#terminalState(null, fault.code)
           );
         }
-        return this.#attachCheckpoint(nextCheckpoint, {
-          kind: "turn_error",
-          error: { code: fault.code, message: fault.message, retryable: false }
-        });
+        try {
+          return await this.#attachCheckpoint(nextCheckpoint, {
+            kind: "turn_error",
+            error: {
+              code: fault.code,
+              message: boundedErrorText(fault.message, fault.code, MAX_FAULT_MESSAGE_BYTES),
+              retryable: false
+            }
+          });
+        } catch (attachError) {
+          if (!(attachError instanceof ProtocolValidationError)) throw attachError;
+          return await this.#attachCheckpoint(nextCheckpoint, {
+            kind: "turn_error",
+            error: { code: fault.code, message: fault.code, retryable: false }
+          });
+        }
       } finally {
         this.#clock.clearTimeout(timeoutHandle);
         controller.signal.removeEventListener("abort", onAbort);
@@ -19733,24 +19769,8 @@ var PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2;
 var PI_AGENT_CORE_STATE_VERSION = 2;
 var maximumAdapterValueBytes = 4 << 20;
 var maximumErrorMessageBytes = 256;
-var errorMessageEncoder = new TextEncoder();
 function boundedPiErrorMessage(value, fallback) {
-  const codePoints = Array.from(
-    normalizeCanonicalText(value).replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim()
-  );
-  let bytes = 0;
-  let end = 0;
-  while (end < codePoints.length) {
-    const size = errorMessageEncoder.encode(codePoints[end]).byteLength;
-    if (bytes + size > maximumErrorMessageBytes) break;
-    bytes += size;
-    end += 1;
-  }
-  let message = codePoints.slice(0, end).join("").trimEnd();
-  while (message.length > 0 && !isCanonicalText(message)) {
-    message = Array.from(message).slice(0, -1).join("").trimEnd();
-  }
-  return message.length === 0 ? fallback : message;
+  return boundedErrorText(value, fallback, maximumErrorMessageBytes);
 }
 function createPiAgentCoreInitialState() {
   return {

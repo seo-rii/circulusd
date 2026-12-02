@@ -2,6 +2,7 @@ import {
   ProtocolValidationError,
   encodeCanonicalCbor,
   isCanonicalText,
+  normalizeCanonicalText,
   normalizeProtocolValue,
   parseDigest,
   type Digest,
@@ -90,6 +91,40 @@ export function boundedIdentifier(
     validationFailure(code, `${path} must be a non-empty bounded NFC identifier`);
   }
   return value;
+}
+
+/**
+ * Turns free-form text into a valid error message: non-empty, NFC, one line,
+ * no control characters, at most maximumBytes UTF-8 bytes. It never throws;
+ * text that has no such form yields the fallback.
+ */
+export function boundedErrorText(value: string, fallback: string, maximumBytes: number): string {
+  // Collapse first, so that the prefix kept below starts at the first visible
+  // character. The result needs at most maximumBytes UTF-16 units; twice that
+  // leaves room for normalization to shorten the text.
+  const collapsed = value.replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim();
+  let text: string;
+  try {
+    text = normalizeCanonicalText(collapsed.slice(0, maximumBytes * 2).toWellFormed());
+  } catch {
+    // Text with a run of more than 30 non-starters has no canonical form.
+    return fallback;
+  }
+  const codePoints = Array.from(text);
+  let bytes = 0;
+  let end = 0;
+  while (end < codePoints.length) {
+    const size = textEncoder.encode(codePoints[end]).byteLength;
+    if (bytes + size > maximumBytes) break;
+    bytes += size;
+    end += 1;
+  }
+  let message = codePoints.slice(0, end).join("").trimEnd();
+  // A truncated prefix can, in rare cases, stop being NFC; shorten until stable.
+  while (message.length > 0 && !isCanonicalText(message)) {
+    message = Array.from(message).slice(0, -1).join("").trimEnd();
+  }
+  return message.length === 0 ? fallback : message;
 }
 
 export function boundedSafeInteger(
