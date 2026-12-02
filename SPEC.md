@@ -5544,7 +5544,21 @@ port의 literal-loopback HTTP origin이어야 한다. Reference service는 celld
 `--listen 127.0.0.1:8080`으로 시작한다. celld의 internal/operator listener나
 private route를 application protocol로 사용하지 않는다.
 
-state read와 dispatch-start 권한은 서로 다른 key ID와 root-key 파일을 사용한다.
+state app에 대한 application 요청 권한은 네 credential role로 나뉘며, role마다 서로
+다른 key ID와 root-key 파일을 사용한다.
+
+| Role | 설정 key | 서명하는 state-app ingress |
+|---|---|---|
+| read | `readKeyId`, `readRootKeyFile` | Session event와 blob 읽기 |
+| dispatch start | `dispatchStartKeyId`, `dispatchStartRootKeyFile` | dispatch attempt의 start claim(§35.1.2) |
+| admission | `admissionKeyId`, `admissionRootKeyFile` | turn admission과 admission planning(§33.2) |
+| broker | `brokerKeyId`, `brokerRootKeyFile` | Session broker 연산(engine step, dispatch, settlement, 복구, turn 제어; §34.4) |
+
+state app은 각 ingress에서 그 role에 구성된 key만 받으므로 한 role의 key로 서명한
+요청은 다른 role의 ingress에서 거부된다. 서로 다른 role이 같은 key ID나 같은 key
+material을 쓰는 구성은 state app과 platformd 양쪽에서 거부한다. role별 ingress path,
+Worker binding, key rotation 절차는 `docs/reference/state-app-credentials.md`를 따른다.
+
 key material을 YAML에 직접 넣지 않으며, 모든 credential/evidence/root 경로는
 서로 다른 canonical absolute non-root 파일이어야 한다. credential 파일 내용은
 공백이나 개행이 없는 canonical lowercase hex이고, decode 결과는 32..256
@@ -5552,10 +5566,10 @@ bytes여야 한다. Linux credential loader는 모든 경로 component를 pinned
 순회하며 symbolic/magic link를 거부한다. credential parent는 root 또는 platformd
 effective UID 소유이고 group/other writable이 아니어야 한다(root-owned sticky
 directory는 허용한다). 최종 credential은 platformd effective UID가 소유한
-link-count 1의 regular file이며 mode는 정확히 `0400` 또는 `0600`이어야 한다. 두
-credential은 path, device/inode, decoded key material이 모두 달라야 한다.
+link-count 1의 regular file이며 mode는 정확히 `0400` 또는 `0600`이어야 한다. 네
+credential은 key ID, path, device/inode, decoded key material이 모두 달라야 한다.
 
-startup은 두 파일 descriptor를 함께 고정하고 `fstat` 전후의 identity, metadata,
+startup은 네 파일 descriptor를 함께 고정하고 `fstat` 전후의 identity, metadata,
 size가 같은 bounded snapshot을 한 번만 읽는다. client가 key를 복사한 뒤 encoded와
 decoded loader buffer를 지우며, 비-Linux build는 안전하지 않은 fallback 없이
 fail-closed한다. request별 파일 재읽기는 key rotation protocol로 간주하지 않는다.
@@ -5691,8 +5705,8 @@ request는 canonical CBOR exact map
 schema digest는
 `sha256:33c8297cba9d6460e219e31e8c080927ed6275407c6eb159ea1f4d06fc87910f`,
 nonce는 정확히 32-byte byte string이다. request는 256 bytes, depth 2, item 16을
-넘을 수 없다. challenge는 비밀이나 authority가 아니므로 state read 또는
-dispatch-start HMAC header/key를 이 route에 재사용하지 않는다.
+넘을 수 없다. challenge는 비밀이나 authority가 아니므로 어느 credential
+role의 HMAC header/key도 이 route에 재사용하지 않는다.
 
 response는 status `200`, 같은 exact content type, `Cache-Control: no-store`, no content
 encoding인 canonical CBOR exact map
