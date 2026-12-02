@@ -495,6 +495,13 @@ type RecoveryRequest struct {
 	Reason              *v1.PublicError
 }
 
+// RecoveryDecision is the outcome of one recovery operation. DispatchAttempt
+// is the attempt the decision is about; for RecoveryReplay that is the newly
+// reserved attempt carried by DispatchPermit, on the first response and on
+// every replay of the operation. PreparationPermit accompanies
+// RecoveryDispatch. With RecoveryReplay only the call that reserved the retry
+// returns it: the dispatch consumed it, and a replay returns DispatchPermit
+// alone.
 type RecoveryDecision struct {
 	Action            RecoveryAction
 	EffectKey         EffectKey

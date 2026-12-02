@@ -385,3 +385,38 @@ func TestDispatchStartGraceMatchesSessionStore(t *testing.T) {
 		t.Fatalf("Session store grace = %dms, coordinator grace = %s", product, DispatchStartGrace)
 	}
 }
+
+// A retry decision and the exact replay of its operation must name the same
+// attempt: the reserved one that the dispatch permit carries. The first
+// response used to name the attempt that was being closed instead.
+func TestRecoveryReplayDecisionNamesTheReservedAttemptOnEveryResponse(t *testing.T) {
+	t.Parallel()
+	for index, policy := range []ReplayPolicy{ReplaySafe, ReplayIdempotencyKey, ReplayConfirm} {
+		t.Run(string(policy), func(t *testing.T) {
+			t.Parallel()
+			base := time.Unix(1_900_400_000+int64(index)*1_000, 0).UTC()
+			c := newClaimedStartCase(t, base, policy, LedgerAbsent)
+			recoveryNow := c.dispatch.Deadline.Add(DispatchStartGrace)
+			c.setStoreClock(recoveryNow)
+			request := baseRecoveryRequest(recoveryNow, "reserve-retry")
+			if policy == ReplayConfirm {
+				// A confirm effect is blocked first; the confirmed retry reserves.
+				if blocked, err := c.coordinator.RecoverEffect(context.Background(), baseRecoveryRequest(recoveryNow, "block")); err != nil || blocked.Action != RecoveryNeedsConfirmation {
+					t.Fatalf("RecoverEffect() = %#v, %v", blocked, err)
+				}
+				request.UserConfirmed = true
+			}
+			first, err := c.coordinator.RecoverEffect(context.Background(), request)
+			if err != nil || first.Action != RecoveryReplay || first.DispatchPermit == nil || first.DispatchPermit.DispatchAttempt != 2 {
+				t.Fatalf("RecoverEffect() = %#v, %v", first, err)
+			}
+			replayed, err := c.coordinator.RecoverEffect(context.Background(), request)
+			if err != nil || replayed.Action != RecoveryReplay || replayed.DispatchPermit == nil {
+				t.Fatalf("replayed RecoverEffect() = %#v, %v", replayed, err)
+			}
+			if first.DispatchAttempt != 2 || replayed.DispatchAttempt != first.DispatchAttempt {
+				t.Fatalf("decision attempts = %d then %d, want the reserved attempt 2 both times", first.DispatchAttempt, replayed.DispatchAttempt)
+			}
+		})
+	}
+}
