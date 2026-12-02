@@ -35,6 +35,7 @@ pnpm install --frozen-lockfile
 | Contract checker tests | `python3 -m unittest api.proto.check_contract_test` | Run from the repository root. |
 | Script tests (Node) | `node --test scripts/tests/prepare-native-*.test.mjs scripts/tests/update-rpc-digests.test.mjs` | Needs `pnpm install` (esbuild). |
 | Script tests (Python) | `python3 scripts/tests/test_isolated_codex_test.py` | Tests `scripts/test-isolated-codex.py`. |
+| SPEC lint | `python3 scripts/spec-lint.py` | Section references, heading numbering, replaced terms and `spec:` markers. Tests: `python3 scripts/tests/spec_lint_test.py`. |
 | Native celld fork | see [`deploy/native-celld/README.md`](../deploy/native-celld/README.md) | Python, Node and Rust checks. |
 | Live gates | environment variables in [Opt-in live gates](#opt-in-live-gates) | Skipped unless selected. |
 
@@ -59,8 +60,8 @@ version in `packageManager`, and runs `pnpm install --frozen-lockfile`,
 `pnpm check`, `pnpm lint`, `pnpm test`, `check:rpc-digests` and the four
 Node script tests. `contracts` installs Python 3.12, pinned `protobuf` and
 `jsonschema`, and protoc 3.21.12 from the protobuf release archive (checked
-against a pinned SHA-256), and runs the contract checker, its tests and the two
-Python script tests. `helm` runs `helm lint` and `helm template` for both chart
+against a pinned SHA-256), and runs the contract checker, its tests, the two
+Python script tests and the SPEC lint. `helm` runs `helm lint` and `helm template` for both chart
 profiles. The `node` and `contracts` jobs fail if a step leaves a change in
 `git status`.
 CI does not run `native-rpc-output-gate.test.mjs`, the opt-in live gates, fuzzing
@@ -142,8 +143,20 @@ pnpm --filter @circulusd/state-app check:worker-types
 python3 api/proto/check_contract.py
 python3 -m unittest api.proto.check_contract_test
 python3 scripts/tests/test_isolated_codex_test.py
+python3 scripts/tests/spec_lint_test.py
+python3 scripts/spec-lint.py
 python3 -m unittest discover -s deploy/native-celld -p test_build.py -v
 ```
+
+`scripts/spec-lint.py` needs only the standard library. It fails when a
+numbered `SPEC.md` heading repeats or skips a number, when a `§x.y` reference
+in `SPEC.md` or in a source or document file names no `SPEC.md` heading, when
+a term an earlier revision replaced (for example `policyGeneration`) reappears
+in the `SPEC.md` body, or when a `<!-- spec:<name>:begin -->` marker has no
+single matching end. It does not judge whether a reference names the right
+section. Past reviews (`docs/review-*.md`) are not checked, because they cite
+the section numbers of the revision they reviewed. When a `SPEC.md` section is
+renumbered, update the references the lint reports in the same change.
 
 `check_contract.py` compiles `api/proto/circulus/v1alpha/*.proto` with
 `protoc` and validates the wire-contract rules and the JSON Schemas in
