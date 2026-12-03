@@ -30,6 +30,7 @@ import (
 
 	"github.com/hancomac/circulusd/internal/celldbridge"
 	"github.com/hancomac/circulusd/internal/conformance/celld/issuance"
+	"github.com/hancomac/circulusd/internal/privatefile"
 	"golang.org/x/sys/unix"
 )
 
@@ -151,19 +152,9 @@ func validRelayConfig(c config) bool {
 }
 
 func readPrivate(path string, out any) error {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	data, err := privatefile.ReadOwned(path, 65536)
 	if err != nil {
 		return err
-	}
-	f := os.NewFile(uintptr(fd), "private-native-owner-input")
-	defer f.Close()
-	var st unix.Stat_t
-	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uint32(os.Geteuid()) || st.Mode&0077 != 0 || st.Nlink != 1 || st.Size > 65536 {
-		return errors.New("invalid private file")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, 65537))
-	if err != nil || len(data) > 65536 {
-		return errors.New("invalid bounded input")
 	}
 	return issuance.DecodeStrict(data, out)
 }
@@ -184,16 +175,7 @@ func privateParent(path string) (int, error) {
 	return fd, nil
 }
 func createPrivate(path string) (*os.File, error) {
-	parent, err := privateParent(path)
-	if err != nil {
-		return nil, err
-	}
-	defer unix.Close(parent)
-	fd, err := unix.Openat(parent, filepath.Base(path), unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, err
-	}
-	return os.NewFile(uintptr(fd), "private-native-owner-report"), nil
+	return privatefile.Create(path, "private-native-owner-report")
 }
 
 type commitFacts struct {

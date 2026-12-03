@@ -21,6 +21,7 @@ import (
 
 	"github.com/hancomac/circulusd/internal/conformance"
 	"github.com/hancomac/circulusd/internal/objectstore"
+	"github.com/hancomac/circulusd/internal/privatefile"
 	"github.com/hancomac/circulusd/internal/strictjson"
 	"golang.org/x/sys/unix"
 )
@@ -181,20 +182,7 @@ func openPrivateReport(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	parent, err := unix.Open(filepath.Dir(absolute), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer unix.Close(parent)
-	var information unix.Stat_t
-	if unix.Fstat(parent, &information) != nil || information.Uid != uint32(os.Geteuid()) || information.Mode&0077 != 0 {
-		return nil, errors.New("output directory must be private and owned by this user")
-	}
-	descriptor, err := unix.Openat(parent, filepath.Base(absolute), unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, err
-	}
-	return os.NewFile(uintptr(descriptor), "qualification-report"), nil
+	return privatefile.Create(absolute, "qualification-report")
 }
 
 func readJSONFile(path string, value any, private bool) error {

@@ -27,7 +27,7 @@ import (
 
 	"github.com/hancomac/circulusd/internal/celldbridge"
 	celldconformance "github.com/hancomac/circulusd/internal/conformance/celld"
-	"golang.org/x/sys/unix"
+	"github.com/hancomac/circulusd/internal/privatefile"
 )
 
 type observationConfig struct {
@@ -276,40 +276,13 @@ func openPrivateReport(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	parent, err := unix.Open(filepath.Dir(absolute), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer unix.Close(parent)
-	var stat unix.Stat_t
-	if unix.Fstat(parent, &stat) != nil || stat.Uid != uint32(os.Geteuid()) || stat.Mode&0077 != 0 {
-		return nil, errors.New("report parent not private")
-	}
-	fd, err := unix.Openat(parent, filepath.Base(absolute), unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, err
-	}
-	return os.NewFile(uintptr(fd), "raw-observation-report"), nil
+	return privatefile.Create(absolute, "raw-observation-report")
 }
 
 func readPrivateJSON(path string, destination any) error {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	data, err := privatefile.ReadOwned(path, 65536)
 	if err != nil {
 		return err
-	}
-	file := os.NewFile(uintptr(fd), "raw-observation-input")
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
-		return errors.New("invalid input file")
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 || info.Mode().Perm()&0077 != 0 {
-		return errors.New("input must be private owned regular file")
-	}
-	data, err := io.ReadAll(io.LimitReader(file, 65537))
-	if err != nil || len(data) > 65536 {
-		return errors.New("input exceeds limit")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
