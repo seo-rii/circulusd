@@ -30,7 +30,7 @@ export interface SandboxLaunchOptions {
   readonly maxSessions?: number;
   /** Go duration (e.g. "1h", "30m", "0" = never) after which an idle session's sandbox is stopped. */
   readonly sessionIdle?: string;
-  /** Keyed RPCs per sandboxd generation before the agent relaunches it (testing knob). */
+  /** Passed through as --ledger-budget and echoed by the agent; it no longer relaunches a generation by RPC count. */
   readonly ledgerBudget?: number;
   readonly log: (line: string) => void;
   readonly startupTimeoutMs?: number;
