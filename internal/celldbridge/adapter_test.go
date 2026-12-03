@@ -736,7 +736,7 @@ func TestAdapterCancellationAndTransportErrorsExposeNoSuccess(t *testing.T) {
 // sentinels; mapping them to ErrUnavailable would make callers retry forever.
 func TestAdapterPreservesDefiniteNativeRejections(t *testing.T) {
 	for _, phase := range []string{"snapshot", "receipt", "commit", "barrier"} {
-		for _, definite := range []error{ErrInvalidRequest, celld.ErrIdempotencyConflict} {
+		for _, definite := range []error{ErrInvalidRequest, celld.ErrIdempotencyConflict, ErrCorruptState} {
 			t.Run(phase+"/"+definite.Error(), func(t *testing.T) {
 				n, _, s := newAdapter(t)
 				rejection := fmt.Errorf("%w: %w", definite, adapterDiagnostic)

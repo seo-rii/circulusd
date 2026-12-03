@@ -478,9 +478,10 @@ func nativeError(ctx context.Context, err error) error {
 	if contextErr := ctx.Err(); contextErr != nil {
 		return contextErr
 	}
-	// ErrInvalidRequest and ErrIdempotencyConflict are definite, not committed
-	// rejections; reporting them as unavailable would invite endless retries.
-	for _, safe := range []error{context.Canceled, context.DeadlineExceeded, ErrSnapshotConflict, ErrInvalidRequest, celld.ErrIdempotencyConflict,
+	// ErrInvalidRequest, ErrIdempotencyConflict and ErrCorruptState are definite,
+	// not committed rejections; reporting them as unavailable would invite
+	// endless retries.
+	for _, safe := range []error{context.Canceled, context.DeadlineExceeded, ErrSnapshotConflict, ErrInvalidRequest, celld.ErrIdempotencyConflict, ErrCorruptState,
 		ErrInvalidResponse, ErrUnauthenticatedResponse, ErrClosed, dependency.ErrUnverifiedDependency} {
 		if errors.Is(err, safe) {
 			return safe
