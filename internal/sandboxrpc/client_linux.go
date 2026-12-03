@@ -19,6 +19,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/hancomac/circulusd/api/generated/circulus/v1alpha"
 	v1connect "github.com/hancomac/circulusd/api/generated/circulus/v1alpha/circulusv1alphaconnect"
+	"github.com/hancomac/circulusd/internal/sandboxd"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 )
@@ -57,6 +58,9 @@ type Client struct {
 	handshakeInFlight  chan struct{}
 	handshakeSession   string
 	handshakeError     error
+	// processContainment is what the handshake reported, guarded by
+	// handshakeMu.
+	processContainment string
 }
 
 // ProcessEventStream validates one ordered, generation-bound process stream.
@@ -588,11 +592,12 @@ func (client *Client) ensureHandshake(ctx context.Context) (string, error) {
 		nonce := append([]byte(nil), client.nonce[:]...)
 		client.handshakeMu.Unlock()
 
-		session, err := client.performHandshake(ctx, nonce)
+		session, containment, err := client.performHandshake(ctx, nonce)
 		client.handshakeMu.Lock()
 		clear(client.nonce[:])
 		if err == nil && !client.closed.Load() {
 			client.handshakeSession = session
+			client.processContainment = containment
 		} else {
 			client.handshakeError = err
 		}
@@ -609,7 +614,7 @@ func (client *Client) ensureHandshake(ctx context.Context) (string, error) {
 	}
 }
 
-func (client *Client) performHandshake(ctx context.Context, nonce []byte) (string, error) {
+func (client *Client) performHandshake(ctx context.Context, nonce []byte) (string, string, error) {
 	request := connect.NewRequest(&v1.HandshakeRequest{
 		Peer:              v1.ProtocolPeer_PROTOCOL_PEER_EXECUTORD,
 		MinimumVersion:    protocolVersion(),
@@ -623,27 +628,65 @@ func (client *Client) performHandshake(ctx context.Context, nonce []byte) (strin
 	})
 	response, err := client.control.Handshake(ctx, request)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
+	// Read before the validation below, which still rejects a nil response.
+	var status *v1.CapabilityStatus
+	if response != nil {
+		status = response.Msg.GetStatus()
+	}
+	containment, validContainment := processContainmentOf(status)
 	if response == nil || response.Msg == nil || hasUnknownFields(response.Msg) ||
 		!isProtocolVersion(response.Msg.GetSelectedVersion()) || response.Msg.GetFeatureBitmap() != 0 ||
 		response.Msg.GetServerPeer() != v1.ProtocolPeer_PROTOCOL_PEER_SANDBOXD ||
 		response.Msg.GetMaximumFrameSize() != maximumMessageBytes || !isDescriptorDigest(response.Msg.GetDescriptorDigest()) ||
-		response.Msg.GetStatus().GetName() != "sandbox.process" ||
+		response.Msg.GetStatus().GetName() != processCapability ||
 		response.Msg.GetStatus().GetAvailability() != v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE ||
+		!validContainment ||
 		!bytes.Equal(response.Msg.GetNonceProof(), nonceProof(
 			nonce,
 			client.sandboxID,
 			client.generation,
 			v1.ProtocolPeer_PROTOCOL_PEER_SANDBOXD,
 		)) {
-		return "", connect.NewError(connect.CodeDataLoss, errors.New("handshake response failed protocol validation"))
+		return "", "", connect.NewError(connect.CodeDataLoss, errors.New("handshake response failed protocol validation"))
 	}
 	session := response.Header().Get(sessionHeader)
 	if len(session) == 0 || len(session) > 128 {
-		return "", connect.NewError(connect.CodeDataLoss, errors.New("handshake session is missing"))
+		return "", "", connect.NewError(connect.CodeDataLoss, errors.New("handshake session is missing"))
 	}
-	return session, nil
+	return session, containment, nil
+}
+
+// processContainmentOf reads the kill domain a process capability reports. A
+// status without attributes reports none; any other attribute or value fails
+// validation.
+func processContainmentOf(status *v1.CapabilityStatus) (string, bool) {
+	attributes := status.GetAttributes()
+	if len(attributes) == 0 {
+		return "", true
+	}
+	containment, found := attributes[processContainmentAttribute]
+	if !found || len(attributes) != 1 {
+		return "", false
+	}
+	switch sandboxd.ProcessContainment(containment) {
+	case sandboxd.ProcessContainmentCgroup, sandboxd.ProcessContainmentProcessGroup:
+		return containment, true
+	}
+	return "", false
+}
+
+// ProcessContainment returns the kill domain sandboxd reported for its
+// processes in the handshake: "cgroup", "process-group", or "" before a
+// successful handshake or when sandboxd did not report one.
+func (client *Client) ProcessContainment() string {
+	if client == nil {
+		return ""
+	}
+	client.handshakeMu.Lock()
+	defer client.handshakeMu.Unlock()
+	return client.processContainment
 }
 
 func prepareRequest(ctx context.Context, message proto.Message) (proto.Message, []byte, error) {

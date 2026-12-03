@@ -1,0 +1,11 @@
+# Rendered by CI (helm job). Values that must keep their type in the output:
+# UIDs/GIDs of one million or more stay integers (a float would print 1e+06),
+# and container args stay strings even when written as YAML numbers/booleans.
+runAsUser: 1000000
+runAsGroup: 1000000
+controlPeerUID: 1000000
+daemons:
+  agentd:
+    extraArgs: ["-x", 5]
+  executord:
+    extraArgs: ["-y", true]

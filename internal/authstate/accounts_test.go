@@ -248,8 +248,11 @@ func TestAccountTransitionsRejectStalePasswordProofAndCallerPolicyChanges(t *tes
 				event.At = f.clock().Add(time.Second)
 				want = auth.ErrAuthenticationClock
 			case "old-time":
+				// An event time before the account's creation is no longer a
+				// clock error (a regressed clock must not tell known from
+				// unknown usernames); the proof still fails because it was not
+				// computed for that time.
 				event.At = f.clock().Add(-2 * time.Second)
-				want = auth.ErrAuthenticationClock
 			case "missing-became-known":
 				versionPtr, nextPtr = nil, nil
 				event.TenantID, event.UserID, event.Status = "", "", auth.LoginInvalidCredentials

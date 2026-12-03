@@ -23,6 +23,7 @@ import {
   CONTROL_STATE_SCHEMA_VERSION,
   type AgentIsolationPolicy,
   type ApplyUserCommandResult,
+  type ControlApplyContext,
   type CreateUserStateInput,
   type ControlAuthoritySnapshot,
   type ExecutionBackend,
@@ -292,6 +293,7 @@ export async function readUserState(
 export async function applyUserCommand(
   state: UserAggregateState,
   command: UserCommand,
+  context?: ControlApplyContext,
 ): Promise<ApplyUserCommandResult> {
   assertUserState(state);
   const commandRecord = validatedDataRecord(command, "command");
@@ -334,10 +336,11 @@ export async function applyUserCommand(
     "command.expectedRevision",
     0,
   );
+  const commandNow = validatedInteger(command.now, "command.now", 0);
   const authority = validatedAuthority(
     command.authority,
     { tenantId: state.tenantId, subjectKind: "user", subjectId: state.userId },
-    command.now,
+    context?.transactionTime ?? commandNow,
     requiredPermission,
   );
   if (

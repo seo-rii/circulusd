@@ -209,6 +209,45 @@ func TestSandboxWireReceiptsExpireAfterRetention(t *testing.T) {
 	}
 }
 
+// A Spawn receipt must expire on the clock that judges its permits. The
+// permits are checked against wall-clock milliseconds, so a receipt kept by
+// monotonic time could expire while a wall clock stepped backwards still
+// admits the same key (review 2026-12-02, X-9).
+func TestSandboxWireSpawnReceiptExpiresOnThePermitClock(t *testing.T) {
+	t.Parallel()
+
+	runner := sandboxd.NewFakeRunner()
+	server, client := startTestTransportWithRunner(t, runner)
+	defer server.Close()
+	defer client.Close()
+	// The workspace permit expires before the receipt retention ends, so the
+	// retention, not the permit expiry, sets the receipt's lifetime.
+	spawnRequest := validSpawnRequest("permit-clock-spawn", "permit-clock-invo")
+	permitExpiry := time.Now().Add(idempotencyReceiptRetention / 2)
+	spawnRequest.WorkspaceProtection.ExpiresAtUnixMs = uint64(permitExpiry.UnixMilli())
+	before := time.Now()
+	if _, err := client.Spawn(context.Background(), spawnRequest); err != nil {
+		t.Fatalf("Spawn() error = %v", err)
+	}
+	nextFakeProcess(t, runner).Complete(sandboxd.RunResult{ExitCode: 0})
+	server.handler.mu.Lock()
+	call := server.handler.operations["spawn\x00"+string(spawnRequest.GetMeta().GetIdempotencyKey())]
+	var expiresAt time.Time
+	if call != nil {
+		expiresAt = call.expiresAt
+	}
+	server.handler.mu.Unlock()
+	if call == nil {
+		t.Fatal("spawn receipt was not kept")
+	}
+	if expiresAt.Before(before.Add(idempotencyReceiptRetention)) {
+		t.Fatalf("spawn receipt expires at %s, want at least the receipt retention", expiresAt)
+	}
+	if expiresAt != expiresAt.Round(0) {
+		t.Fatalf("spawn receipt expiry %s carries a monotonic reading; want the wall clock that judges its permits", expiresAt)
+	}
+}
+
 func TestSandboxWireKeyLimitCountsOnlyLiveReceipts(t *testing.T) {
 	t.Parallel()
 
@@ -239,8 +278,12 @@ func TestSandboxWireKeyLimitCountsOnlyLiveReceipts(t *testing.T) {
 			t.Fatalf("Signal(%d) error = %v", index, err)
 		}
 	}
-	if err := signal(testKeyLimit); connect.CodeOf(err) != connect.CodeResourceExhausted {
+	err = signal(testKeyLimit)
+	if connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("Signal() beyond the live receipts error = %v, want resource exhausted", err)
+	}
+	if reason := ExhaustedReason(err); reason != ExhaustedIdempotencyLedger {
+		t.Fatalf("Signal() beyond the live receipts reason = %q, want %q", reason, ExhaustedIdempotencyLedger)
 	}
 	clock.Advance(idempotencyReceiptRetention)
 	if err := signal(testKeyLimit); err != nil {

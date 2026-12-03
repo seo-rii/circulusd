@@ -24,6 +24,7 @@ import {
 import {
   CONTROL_STATE_SCHEMA_VERSION,
   type ApplyExtensionStateCommandResult,
+  type ControlApplyContext,
   type CreateExtensionStateInput,
   type CreateMigratedExtensionStateInput,
   type ControlAuthoritySnapshot,
@@ -378,6 +379,7 @@ export async function readExtensionState(
 export async function applyExtensionStateCommand(
   state: ExtensionStateAggregateState,
   command: ExtensionStateCommand,
+  context?: ControlApplyContext,
 ): Promise<ApplyExtensionStateCommandResult> {
   assertExtensionState(state);
   const commandRecord = validatedDataRecord(command, "command");
@@ -406,6 +408,7 @@ export async function applyExtensionStateCommand(
     "command.expectedRevision",
     0,
   );
+  const commandNow = validatedInteger(command.now, "command.now", 0);
   validatedAuthority(
     command.authority,
     {
@@ -413,7 +416,7 @@ export async function applyExtensionStateCommand(
       subjectKind: state.scopeKind,
       subjectId: state.scopeId,
     },
-    command.now,
+    context?.transactionTime ?? commandNow,
     "extension-state.write",
   );
   const value =

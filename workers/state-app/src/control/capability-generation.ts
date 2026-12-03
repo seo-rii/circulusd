@@ -21,6 +21,7 @@ import {
   type CapabilityGenerationCommandOutcome,
   type CapabilityGenerationKind,
   type CapabilityGenerationRotation,
+  type ControlApplyContext,
   type ControlAuthoritySnapshot,
   type ControlPermission,
   type ControlSubjectKind,
@@ -301,6 +302,7 @@ export function assertCurrentCapabilityGeneration(
 export async function applyCapabilityGenerationCommand(
   state: CapabilityGenerationAggregateState,
   command: CapabilityGenerationCommand,
+  context?: ControlApplyContext,
 ): Promise<ApplyCapabilityGenerationCommandResult> {
   assertGenerationState(state);
   const commandRecord = validatedDataRecord(command, "command");
@@ -327,7 +329,10 @@ export async function applyCapabilityGenerationCommand(
     "command.expectedRevision",
     0,
   );
-  const now = validatedInteger(command.now, "command.now", 0);
+  // Authority validity and the recorded rotation time use the trusted host
+  // time; command.now is only the fallback of pure use without a host.
+  const commandNow = validatedInteger(command.now, "command.now", 0);
+  const now = context?.transactionTime ?? commandNow;
   const authority = validatedCurrentGenerationAuthority(
     state,
     command.authority,

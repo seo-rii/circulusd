@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 // Prepare a local deployment project only. No credentials, target service or
 // bucket are discovered, and this command never deploys or grants admission.
-import { createHash } from "node:crypto";
-import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { parseArguments, readPrivateFile, requireAbsentOutput, sha256, writePrivateDirectory } from "./lib/private-io.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const celldCommit = "89e4ffc53a14ecb496d2ca5014ff9d19b0061ad9";
@@ -21,48 +20,13 @@ const supportedFlags = new Set(["delete_all_deletes_alarm", "fetcher_no_get_put_
 const configurationFields = ["schemaVersion", "keyId", "rootKeyHex", "bounds", "timeoutMs",
   "compatibilityDate", "compatibilityFlags"];
 const reservedProbePaths = ["/circulusd/native-storage/v1/production:probe", "/circulusd/state/v1/production:probe"];
-const sha256 = (value) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
 function invalid() { throw new Error("Invalid preparation input."); }
 function exactObject(value, fields) {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype ||
       Object.keys(value).length !== fields.length || fields.some((key) => !Object.hasOwn(value, key))) invalid();
 }
-function canonicalFilePath(value) {
-  if (typeof value !== "string" || !path.isAbsolute(value) || path.normalize(value) !== value ||
-      value === path.parse(value).root || [...value].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)) invalid();
-  return value;
-}
-function argumentsFrom(input) {
-  if (input.length !== 4) invalid();
-  const retained = {};
-  for (let index = 0; index < input.length; index += 2) {
-    const flag = input[index];
-    if (!["--config", "--output"].includes(flag) || Object.hasOwn(retained, flag)) invalid();
-    retained[flag] = canonicalFilePath(input[index + 1]);
-  }
-  if (!retained["--config"] || !retained["--output"]) invalid();
-  return { configuration: retained["--config"], output: retained["--output"] };
-}
-function statIdentity(left, right) {
-  return left.dev === right.dev && left.ino === right.ino && left.size === right.size &&
-    left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
-}
 function readPrivateConfiguration(filename) {
-  const fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  const bytes = Buffer.alloc(maximumConfigurationBytes + 1);
-  try {
-    const before = fstatSync(fd, { bigint: true });
-    if (!before.isFile() || before.uid !== BigInt(process.getuid()) || before.nlink !== 1n ||
-        ![0o400, 0o600].includes(Number(before.mode & 0o7777n)) || before.size > BigInt(maximumConfigurationBytes)) invalid();
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-      const amount = readSync(fd, bytes, offset, bytes.byteLength - offset, null);
-      if (amount === 0) break;
-      offset += amount;
-    }
-    if (offset > maximumConfigurationBytes || BigInt(offset) !== before.size ||
-        !statIdentity(before, fstatSync(fd, { bigint: true }))) invalid();
-    const ownedBytes = bytes.subarray(0, offset);
+  return readPrivateFile(filename, maximumConfigurationBytes, invalid, (ownedBytes) => {
     const configurationDigest = sha256(ownedBytes);
     const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(ownedBytes));
     exactObject(value, configurationFields);
@@ -89,7 +53,7 @@ function readPrivateConfiguration(filename) {
     return { configurationDigest, keyId: value.keyId, rootKey: Array.from(Buffer.from(value.rootKeyHex, "hex")),
       bounds: Object.freeze(bounds), timeoutMs: value.timeoutMs, compatibilityDate: value.compatibilityDate,
       compatibilityFlags: Object.freeze(flags) };
-  } finally { bytes.fill(0); closeSync(fd); }
+  });
 }
 function wrapperSource(config) {
   // These static values are intentionally private. No native signing key,
@@ -107,18 +71,11 @@ export default { fetch(request, environment) {
 } };
 `;
 }
-function absentOutput(output) {
-  try { lstatSync(output); invalid(); }
-  catch (error) { if (error.code !== "ENOENT") throw error; }
-  const parent = lstatSync(path.dirname(output));
-  if (!parent.isDirectory() || parent.isSymbolicLink() || parent.uid !== process.getuid() ||
-      (parent.mode & 0o022) !== 0) invalid();
-}
 async function prepare(input) {
   // Every input and the complete in-memory bundle are validated before any
   // output directory is created. Existing outputs are never overwritten.
   const config = readPrivateConfiguration(input.configuration);
-  absentOutput(input.output);
+  requireAbsentOutput(input.output, invalid);
   let result;
   try {
     result = await build({ stdin: { contents: wrapperSource(config), resolveDir: repository,
@@ -140,40 +97,13 @@ async function prepare(input) {
     nativeProbe: "NATIVE_HOST_REQUIRED_WORKER_RETURNS_UNSIGNED_404" };
   const files = { "native-storage.mjs": bundle, "wrangler.json": `${JSON.stringify(wrangler, null, 2)}\n`,
     "manifest.json": `${JSON.stringify(manifest, null, 2)}\n` };
-  let directoryFd, directoryIdentity;
-  try {
-    mkdirSync(input.output, { mode: 0o700 });
-    directoryIdentity = lstatSync(input.output);
-    directoryFd = openSync(input.output, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    const retained = fstatSync(directoryFd);
-    if (!retained.isDirectory() || retained.uid !== process.getuid() ||
-        retained.dev !== directoryIdentity.dev || retained.ino !== directoryIdentity.ino) invalid();
-    fchmodSync(directoryFd, 0o700);
-    for (const [name, contents] of Object.entries(files)) {
-      // Pin the created directory while writing. A renamed path must not send
-      // the secret-bearing bundle into a substituted directory.
-      const fd = openSync(`/proc/self/fd/${directoryFd}/${name}`,
-        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-      try { fchmodSync(fd, 0o600); writeFileSync(fd, contents); }
-      finally { closeSync(fd); }
-    }
-  } catch (error) {
-    if (directoryIdentity) {
-      try {
-        const current = lstatSync(input.output);
-        if (current.dev === directoryIdentity.dev && current.ino === directoryIdentity.ino) {
-          rmSync(input.output, { recursive: true, force: true });
-        }
-      } catch { /* A changed output path must never be removed. */ }
-    }
-    throw error;
-  } finally { if (directoryFd !== undefined) closeSync(directoryFd); }
+  writePrivateDirectory(input.output, files, invalid);
   return { bundleDigest, qualification: "PREPARATION_ONLY", admissionReady: false };
 }
 
 try {
   if (process.platform !== "linux") invalid();
-  const result = await prepare(argumentsFrom(process.argv.slice(2)));
+  const result = await prepare(parseArguments(process.argv.slice(2), invalid));
   process.stdout.write(`${JSON.stringify(result)}\n`);
 } catch {
   // Do not print argv, config, esbuild diagnostics, stack traces or underlying
