@@ -160,6 +160,10 @@ func (resolver *Resolver) Resolve(request Request) (Revision, error) {
 		revision Revision
 		// versions holds the requested packages' versions in requestedIDs order.
 		versions []semanticVersion
+		// packageSet names every package of the revision in ID order, and
+		// allVersions holds their versions in the same order.
+		packageSet  string
+		allVersions []semanticVersion
 	}
 	candidates := make([]candidate, 0, len(resolver.revisions))
 	for _, revision := range resolver.revisions {
@@ -198,7 +202,19 @@ func (resolver *Resolver) Resolve(request Request) (Revision, error) {
 			for index, packageID := range requestedIDs {
 				versions[index] = packages[packageID]
 			}
-			candidates = append(candidates, candidate{revision: revision, versions: versions})
+			packageIDs := make([]string, 0, len(packages))
+			for packageID := range packages {
+				packageIDs = append(packageIDs, packageID)
+			}
+			sort.Strings(packageIDs)
+			allVersions := make([]semanticVersion, len(packageIDs))
+			for index, packageID := range packageIDs {
+				allVersions[index] = packages[packageID]
+			}
+			candidates = append(candidates, candidate{
+				revision: revision, versions: versions,
+				packageSet: strings.Join(packageIDs, "\x00"), allVersions: allVersions,
+			})
 		}
 	}
 	if len(candidates) == 0 {
@@ -206,7 +222,11 @@ func (resolver *Resolver) Resolve(request Request) (Revision, error) {
 	}
 	// Prefer the smallest superset, then the highest requested versions (in
 	// package ID order) so a curated package update wins over the revision it
-	// replaces, then the lowest digest.
+	// replaces. Between revisions of the same package set that tie there, an
+	// update of an unrequested package also wins, by the same rule over all
+	// packages. The lowest digest breaks any remaining tie. Revisions with
+	// different package sets are ordered by the set's names first, which keeps
+	// the order total.
 	sort.Slice(candidates, func(left, right int) bool {
 		leftCandidate, rightCandidate := candidates[left], candidates[right]
 		if len(leftCandidate.revision.Packages) != len(rightCandidate.revision.Packages) {
@@ -214,6 +234,14 @@ func (resolver *Resolver) Resolve(request Request) (Revision, error) {
 		}
 		for index := range leftCandidate.versions {
 			if order := leftCandidate.versions[index].compare(rightCandidate.versions[index]); order != 0 {
+				return order > 0
+			}
+		}
+		if leftCandidate.packageSet != rightCandidate.packageSet {
+			return leftCandidate.packageSet < rightCandidate.packageSet
+		}
+		for index := range leftCandidate.allVersions {
+			if order := leftCandidate.allVersions[index].compare(rightCandidate.allVersions[index]); order != 0 {
 				return order > 0
 			}
 		}

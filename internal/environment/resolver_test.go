@@ -312,3 +312,48 @@ func mustEnvironmentID(t *testing.T, kind identity.Kind, fill string) identity.I
 func testDigest(fill byte) string {
 	return "sha256:" + string(bytes.Repeat([]byte{fill}, 64))
 }
+
+// Two curated revisions with the same packages can differ only in a package
+// nobody requested, as when the curator ships a security update of a shared
+// library. The update must win even when the superseded revision's digest
+// sorts first.
+func TestResolverPrefersAnUpdateOfAnUnrequestedPackage(t *testing.T) {
+	t.Parallel()
+	artifacts := func() BackendArtifacts {
+		return BackendArtifacts{NsJail: &NsJailArtifact{RootfsDigest: testDigest('2')}}
+	}
+	updated := validRevision(t, "N", []Package{
+		{ID: "openssl", Version: "3.0.16", Digest: testDigest('7')},
+		{ID: "python-runtime", Version: "3.13.2", Digest: testDigest('1')},
+	}, artifacts())
+	var superseded Revision
+	for fill := byte('0'); fill <= '9'; fill++ {
+		superseded = validRevision(t, "P", []Package{
+			{ID: "openssl", Version: "3.0.15", Digest: testDigest(fill)},
+			{ID: "python-runtime", Version: "3.13.2", Digest: testDigest('1')},
+		}, artifacts())
+		if superseded.Digest < updated.Digest {
+			break
+		}
+	}
+	if superseded.Digest >= updated.Digest {
+		t.Fatal("could not build a superseded revision with a lower digest")
+	}
+	for _, revisions := range [][]Revision{{superseded, updated}, {updated, superseded}} {
+		resolver, err := NewResolver(revisions)
+		if err != nil {
+			t.Fatalf("NewResolver() error = %v", err)
+		}
+		resolved, err := resolver.Resolve(Request{
+			Architecture:     ArchitectureX8664,
+			RequiredBackends: []Backend{BackendNsJail},
+			Requirements:     []Requirement{{PackageID: "python-runtime", Constraint: "3.13.x"}},
+		})
+		if err != nil {
+			t.Fatalf("Resolve() error = %v", err)
+		}
+		if resolved.ID != updated.ID {
+			t.Fatalf("Resolve() selected openssl %s, want %s", resolved.Packages[0].Version, updated.Packages[0].Version)
+		}
+	}
+}
