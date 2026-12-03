@@ -1,6 +1,6 @@
 // Package auth defines the durable-credentials conformance gate. It enumerates
 // the credential-durability property the platform's authentication material must
-// prove (SPEC §27.4: credentials are provisioned from durable, fail-closed key
+// prove (SPEC §37.10: credentials are provisioned from durable, fail-closed key
 // material, survive restart, and honor rotation/expiry), and produces one
 // conformance Result per property.
 //
@@ -43,7 +43,7 @@ func RequiredChecks() []Check {
 		{
 			ID:          "durable-credentials",
 			Component:   "auth.durable-credentials",
-			Reference:   "SPEC §27.4",
+			Reference:   "SPEC §37.10",
 			Description: "authentication credentials are loaded from durable key material, survive restart, and honor rotation and expiry rather than an ephemeral in-memory default",
 		},
 	}
