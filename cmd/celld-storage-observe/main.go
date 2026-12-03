@@ -58,12 +58,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		(*phase != "seed" && *phase != "verify" && *phase != "stale-cas" && *phase != "response-loss") ||
 		(*phase == "seed" && *seedPath != "") || (*phase != "seed" && *seedPath == "") {
 		fmt.Fprintln(stderr, "storage observation: --config, --phase and --output required; non-seed phases also require --seed")
-		return 1
+		return 2
 	}
 	var config observationConfig
 	if readPrivateJSON(*configPath, &config) != nil || !validConfig(config) {
 		fmt.Fprintln(stderr, "storage observation: invalid private configuration")
-		return 1
+		return 2
 	}
 	rootKey, _ := hex.DecodeString(config.RootKeyHex)
 	defer clear(rootKey)
@@ -71,13 +71,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	client, err := celldbridge.NewClient(clientConfig)
 	if err != nil {
 		fmt.Fprintln(stderr, "storage observation: invalid loopback endpoint or authentication configuration")
-		return 1
+		return 2
 	}
 	defer client.Close()
 	var seed celldconformance.ObservationReport
 	if *phase != "seed" && readPrivateJSON(*seedPath, &seed) != nil {
 		fmt.Fprintln(stderr, "storage observation: invalid private seed report")
-		return 1
+		return 2
 	}
 	output, err := openPrivateReport(*outputPath)
 	if err != nil {
