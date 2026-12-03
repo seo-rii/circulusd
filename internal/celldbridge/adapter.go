@@ -227,9 +227,9 @@ func (s *Storage) DurabilityBarrier(ctx context.Context, token celld.CommitToken
 	if err != nil {
 		return nativeError(ctx, err)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	// A confirmation that matches this token and fresh marker is a fact about
+	// storage, not about the context: a context that ended after the reply
+	// must not report a durable commit as failed.
 	if response.Token != token || response.Marker != request.Marker || response.ObservedRevision < token.Revision ||
 		response.ObservedRevision > MaximumRevision || response.BarrierSerial == 0 || response.BarrierSerial > MaximumRevision {
 		return ErrInvalidResponse

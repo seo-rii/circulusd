@@ -45,9 +45,11 @@ type adapterNative struct {
 	mutateBarrier                                                      func(*BarrierResult)
 	mutateProbe                                                        func(*dependency.ProbeResponse)
 	afterSnapshot, afterReceipt, afterCommit, afterBarrier             context.CancelFunc
-	lastCommit                                                         CommitRequest
-	markers                                                            [][32]byte
-	snapshots, receipts, commits, barriers, probes                     atomic.Int32
+	// beforeBarrierReply runs before a failing barrier returns its error.
+	beforeBarrierReply                             context.CancelFunc
+	lastCommit                                     CommitRequest
+	markers                                        [][32]byte
+	snapshots, receipts, commits, barriers, probes atomic.Int32
 }
 
 var adapterDiagnostic = errors.New("native implementation secret diagnostic")
@@ -178,6 +180,9 @@ func (n *adapterNative) ConfirmBarrier(ctx context.Context, r BarrierRequest) (B
 		return BarrierResult{}, err
 	}
 	if n.barrierError != nil {
+		if n.beforeBarrierReply != nil {
+			n.beforeBarrierReply()
+		}
 		return BarrierResult{}, n.barrierError
 	}
 	o, ok := n.objects[r.Token.ObjectID]
@@ -721,6 +726,15 @@ func TestAdapterCancellationAndTransportErrorsExposeNoSuccess(t *testing.T) {
 						t.Fatal(err)
 					}
 					err = s.DurabilityBarrier(ctx, token)
+					if cancelled {
+						// The barrier was confirmed before the context ended:
+						// the commit is durable and must not be reported as
+						// failed (TestAdapterBarrierFailsOnlyBeforeConfirmation).
+						if err != nil {
+							t.Fatalf("confirmed barrier reported %v", err)
+						}
+						return
+					}
 				} else if token != (celld.CommitToken{}) {
 					t.Fatal("partial token escaped")
 				}
@@ -730,6 +744,45 @@ func TestAdapterCancellationAndTransportErrorsExposeNoSuccess(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestAdapterBarrierFailsOnlyBeforeConfirmation(t *testing.T) {
+	commit := func(t *testing.T) (*adapterNative, *Storage, celld.CommitToken) {
+		n, _, s := newAdapter(t)
+		token, err := s.Transaction(context.Background(), "barrier", func(tx celld.Transaction) error {
+			_, _, err := tx.LookupReceipt("c")
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n, s, token
+	}
+	t.Run("context ended before the barrier", func(t *testing.T) {
+		_, s, token := commit(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := s.DurabilityBarrier(ctx, token); err != context.Canceled {
+			t.Fatalf("DurabilityBarrier() = %v, want %v", err, context.Canceled)
+		}
+	})
+	t.Run("context ended while the barrier failed", func(t *testing.T) {
+		n, s, token := commit(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		n.barrierError = adapterDiagnostic
+		n.beforeBarrierReply = cancel
+		if err := s.DurabilityBarrier(ctx, token); err != context.Canceled {
+			t.Fatalf("DurabilityBarrier() = %v, want %v", err, context.Canceled)
+		}
+	})
+	t.Run("context ended after the barrier was confirmed", func(t *testing.T) {
+		n, s, token := commit(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		n.afterBarrier = cancel
+		if err := s.DurabilityBarrier(ctx, token); err != nil {
+			t.Fatalf("DurabilityBarrier() = %v, want success", err)
+		}
+	})
 }
 
 // A native transport reports a definite, not-committed rejection with these
