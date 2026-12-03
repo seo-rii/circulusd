@@ -179,6 +179,33 @@ describe("Session turn lease renewal", () => {
       nextLeaseExpiresAt: START + 3 * 60 * MINUTE })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
   });
 
+  it("holds a lease rotation to the renewal rules: live lease, no abort, policy TTL", async () => {
+    const f = await fixture();
+    await f.admit("turn");
+    const rotate = async (commandId: string, nextLeaseExpiresAt: number) => {
+      const turn = await f.read();
+      return f.executeRaw({ kind: "rotate_turn_lease", commandId, expectedEventSequence: turn.eventSequence, turnId: "turn",
+        fence: turn.fence, transactionTime: f.now(), nextTurnLeaseGeneration: turn.fence.turnLeaseGeneration + 1, nextLeaseExpiresAt });
+    };
+    const before = await f.state();
+    // Longer than one TTL from trusted time, although within the wall clock.
+    await expect(rotate("rotate-long", f.now() + TTL + 1)).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    await expect(rotate("rotate-max", Number.MAX_SAFE_INTEGER)).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    await rotate("rotate-ttl", f.now() + TTL);
+    // An expired lease is not revived.
+    f.advance(TTL + 60 * MINUTE);
+    await expect(rotate("rotate-expired", f.now() + MINUTE)).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    const g = await fixture();
+    await g.admit("turn");
+    await g.prepare();
+    await g.abort("turn", "abort");
+    const aborting = await g.read();
+    await expect(g.executeRaw({ kind: "rotate_turn_lease", commandId: "rotate-aborting", expectedEventSequence: aborting.eventSequence, turnId: "turn",
+      fence: aborting.fence, transactionTime: g.now(), nextTurnLeaseGeneration: aborting.fence.turnLeaseGeneration + 1,
+      nextLeaseExpiresAt: g.now() + MINUTE })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    expect((await f.state()).eventSequence).toBe(before.eventSequence + 1);
+  });
+
   it("replays a renewal's original receipt for the same operation key and rejects the key with another fence", async () => {
     const f = await fixture();
     await f.admit("turn");

@@ -3822,7 +3822,7 @@ Turn lease 수명(reference state app):
 
 - lease TTL(`turnLeaseTTLms`)은 1 ms 이상 5분 이하이고, turn wall-clock 상한(`maxTurnWallClockMs`)은 기본 2시간으로 TTL보다 길고 24시간 이하다. 두 값은 trusted host policy `CIRCULUSD_STATE_ADMISSION_POLICY`로 주어진다(§45).
 - lease는 turn이 active가 될 때 발급하고, activation 시각 + `maxTurnWallClockMs`를 그 turn의 wall-clock deadline으로 기록한다. queued turn은 promotion 시각부터 TTL을 받으므로 queue에서 기다리는 동안 lease가 만료되지 않는다. queued turn에 기록된 lease 필드는 admission lease 기록일 뿐이다.
-- 현재 lease holder는 broker 연산 `renew-lease`로 lease를 갱신한다. exact fence(현재 generation 집합)가 일치하고 lease가 아직 만료되지 않았어야 한다. 새 만료 시각은 `max(현재 만료, min(now + TTL, wall-clock deadline))`이며, 갱신은 lease를 줄이지 않는다. lease가 이미 deadline에 닿았거나 trusted policy가 없으면 거부한다. 갱신은 fence와 event sequence를 바꾸지 않으므로 이미 발급된 grant와 permit은 유효하게 남는다. lease rotation도 deadline을 넘을 수 없다.
+- 현재 lease holder는 broker 연산 `renew-lease`로 lease를 갱신한다. exact fence(현재 generation 집합)가 일치하고 lease가 아직 만료되지 않았어야 한다. 새 만료 시각은 `max(현재 만료, min(now + TTL, wall-clock deadline))`이며, 갱신은 lease를 줄이지 않는다. lease가 이미 deadline에 닿았거나 trusted policy가 없으면 거부한다. 갱신은 fence와 event sequence를 바꾸지 않으므로 이미 발급된 grant와 permit은 유효하게 남는다. lease rotation도 deadline을 넘을 수 없고, 갱신과 같이 만료된 lease나 abort가 요청된 turn에는 거부되며, trusted policy가 있으면 새 만료 시각은 now + TTL을 넘을 수 없다.
 - 갱신 receipt는 operation key로 replay된다. wall-clock deadline에 닿은 lease가 만료되면 그 turn은 더 이상 새 broker call을 받을 수 없다.
 
 ### 34.1 Admission policy

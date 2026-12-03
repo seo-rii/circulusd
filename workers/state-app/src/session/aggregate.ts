@@ -4303,6 +4303,19 @@ async function applySessionCoreCommand(
       if (nextLeaseExpiresAt <= verificationTime) {
         sessionError("FAILED_PRECONDITION", "the rotated turn lease must expire in the future");
       }
+      // A rotation hands the lease on under the same rules as a renewal: it
+      // does not revive an expired lease, does not grant an aborting turn new
+      // authority, and stays within one trusted TTL of host time.
+      if (verificationTime >= active.leaseExpiresAt) {
+        sessionError("FAILED_PRECONDITION", "turn lease has expired");
+      }
+      if (active.abortRequested) {
+        sessionError("FAILED_PRECONDITION", "turn abort blocks a lease rotation");
+      }
+      const policy = context?.turnLeasePolicy;
+      if (policy !== undefined && nextLeaseExpiresAt > verificationTime + policy.turnLeaseTTLms) {
+        sessionError("FAILED_PRECONDITION", "the rotated turn lease exceeds the trusted lease TTL");
+      }
       if (active.wallClockDeadline !== undefined && nextLeaseExpiresAt > active.wallClockDeadline) {
         sessionError("FAILED_PRECONDITION", "the rotated turn lease exceeds the turn wall-clock deadline");
       }
