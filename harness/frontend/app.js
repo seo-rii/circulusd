@@ -36,6 +36,10 @@ const EVENT_TYPES = [
   "turn.aborted",
 ];
 const MAX_LOG_ROWS = 300;
+// EventSource.CLOSED: the browser has given up on the stream and will not retry.
+const EVENT_SOURCE_CLOSED = 2;
+// Waits before reopening a stream the browser gave up on; the last one repeats.
+const STREAM_REOPEN_DELAYS_MS = [1_000, 2_000, 5_000, 10_000];
 const THINKING_PREVIEW_CHARS = 160;
 
 const state = {
@@ -412,15 +416,19 @@ function truncate(text, max) {
   return value.length > max ? `${value.slice(0, max)}…` : value;
 }
 
-function openEvents(sessionId) {
+function openEvents(sessionId, attempt = 0) {
   if (state.source) state.source.close();
   setConnection("retry");
-  const source = new EventSource(`/v1/sessions/${sessionId}/events`);
+  // A reopened stream continues after what this view already has; a new view starts at 0.
+  const resume = state.lastEventId > 0 ? `?lastEventId=${state.lastEventId}` : "";
+  const source = new EventSource(`/v1/sessions/${sessionId}/events${resume}`);
   const viewEpoch = state.viewEpoch;
+  let opened = false;
   for (const type of EVENT_TYPES) {
     source.addEventListener(type, (message) => {
       if (state.source !== source || !isCurrentView(sessionId, viewEpoch)) return;
       const event = JSON.parse(message.data);
+      if (event.type === "stream.open") opened = true;
       // EventSource retains the last durable cursor for events without id:.
       // The payload identifies ephemeral events without changing that cursor.
       if (event.id !== null && (!Number.isSafeInteger(event.id) || event.id < 1)) return;
@@ -428,6 +436,19 @@ function openEvents(sessionId) {
     });
   }
   let probing = false;
+  let reopening = false;
+  // EventSource retries by itself only after a network error. Any non-200
+  // answer (a proxy's 502 or 503 while the backend restarts) closes it for
+  // good, so a closed stream of a session that still exists is opened again.
+  const reopenIfClosed = () => {
+    if (reopening || state.source !== source || source.readyState !== EVENT_SOURCE_CLOSED) return;
+    reopening = true;
+    const next = opened ? 0 : attempt;
+    const delay = STREAM_REOPEN_DELAYS_MS[Math.min(next, STREAM_REOPEN_DELAYS_MS.length - 1)];
+    setTimeout(() => {
+      if (state.source === source && isCurrentView(sessionId, viewEpoch)) openEvents(sessionId, next + 1);
+    }, delay);
+  };
   source.onerror = () => {
     if (state.source !== source || !isCurrentView(sessionId, viewEpoch)) return;
     setConnection("retry");
@@ -445,9 +466,10 @@ function openEvents(sessionId) {
           ui.messages.append(element);
           return newSession();
         }
+        reopenIfClosed();
         return undefined;
       })
-      .catch(() => undefined)
+      .catch(() => reopenIfClosed())
       .finally(() => {
         probing = false;
       });

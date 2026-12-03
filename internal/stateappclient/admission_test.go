@@ -155,6 +155,19 @@ func TestAdmissionCredentialsAndInputFailBeforeTransport(t *testing.T) {
 		func(r *AdmitSessionTurnRequest) {
 			r.GenesisCheckpoint = canonical.Map{"sessionId": r.SessionID, "turnId": validID("turn", 9)}
 		},
+		// Within the ingress descriptor's 1,000,000 items, beyond the 100,000
+		// the Session cell parses.
+		func(r *AdmitSessionTurnRequest) {
+			checkpoint := canonical.Map{}
+			for key, value := range r.GenesisCheckpoint.(canonical.Map) {
+				checkpoint[key] = value
+			}
+			checkpoint["padding"] = make(canonical.Array, 100_000)
+			for i := range checkpoint["padding"].(canonical.Array) {
+				checkpoint["padding"].(canonical.Array)[i] = int64(0)
+			}
+			r.GenesisCheckpoint = checkpoint
+		},
 	} {
 		r := input
 		edit(&r)

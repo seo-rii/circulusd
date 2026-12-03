@@ -133,6 +133,21 @@ type Config struct {
 	SubscriberBuffer  int
 	ReadChunkBytes    int
 
+	// UnattendedOutputGrace bounds how long a process with no attachment may
+	// be paused because its replay window is full of output no client has
+	// read. It runs from the process start, or from the moment the last
+	// attachment ended. Within it the window drops nothing, so a client that
+	// attaches, or re-attaches, in time misses no output; after it the
+	// process runs on and the window keeps only the newest events. Zero
+	// selects DefaultUnattendedOutputGrace.
+	UnattendedOutputGrace time.Duration
+
+	// ToolEnvironment holds trusted launch-time NAME=value entries that
+	// override, by name, the fixed ToolBaseEnvironment of every tool process.
+	// A launcher whose sandbox differs from the base (for example one with no
+	// /scratch mount for HOME) states the difference here.
+	ToolEnvironment []string
+
 	// MaximumAttachments bounds outstanding attachments across all processes,
 	// including completed replay streams until Close. Zero selects 64.
 	MaximumAttachments int
@@ -145,6 +160,10 @@ type Config struct {
 	// at once; the oldest is evicted first. Zero selects
 	// DefaultMaximumTerminalProcesses.
 	MaximumTerminalProcesses int
+	// MaximumTerminalReplayBytes bounds the replay output that finished
+	// process records retain together; the oldest is evicted first. Zero
+	// selects DefaultMaximumTerminalReplayBytes.
+	MaximumTerminalReplayBytes int
 	// Clock supplies the time used for terminal results and retention.
 	// Nil selects time.Now.
 	Clock func() time.Time
@@ -153,6 +172,15 @@ type Config struct {
 const (
 	DefaultTerminalRetention        = 10 * time.Minute
 	DefaultMaximumTerminalProcesses = 256
+	// DefaultUnattendedOutputGrace covers the gap between Spawn and the first
+	// Attach, and between two attachments, including one retried request at
+	// the transport's default deadline.
+	DefaultUnattendedOutputGrace = 30 * time.Second
+
+	// DefaultMaximumTerminalReplayBytes keeps finished replay buffers well
+	// inside a sandbox memory limit: 16 full 1 MiB buffers at sandboxd's
+	// default replay limit, instead of up to 256.
+	DefaultMaximumTerminalReplayBytes = 16 << 20
 )
 
 // ProcessSignal always targets the runner's process group abstraction.
@@ -248,9 +276,12 @@ type SpawnResult struct {
 // Attachment is a bounded event stream. A client that stops reading pauses
 // the process output: the supervisor stops reading the process pipes, so the
 // process blocks in its next write, until the client reads, closes, or its
-// context ends. Only when the output of a terminated process must be cut off
-// while the client still lags is it disconnected with ErrOutputBackpressure
-// on Done; it can then reconnect using its last sequence.
+// context ends. Output is paused in the same way while no client is attached
+// and the replay window is full, for at most Config.UnattendedOutputGrace, so
+// attaching after Spawn or re-attaching from the last sequence misses nothing.
+// Only when the output of a terminated process must be cut off while the
+// client still lags is it disconnected with ErrOutputBackpressure on Done; it
+// can then reconnect using its last sequence.
 // Call Close even after Events ends to release the attachment's capacity.
 // Close discards any unread events; retained process history can be replayed.
 type Attachment struct {
@@ -282,8 +313,10 @@ type RunSpec struct {
 }
 
 // ProcessStdin is the runner-owned input pipe. WriteContext must return promptly
-// when its context is canceled. Close must also interrupt an ongoing write
-// without waiting for that write to release a lock.
+// when its context is canceled; it returns 0 and the context error only when
+// no byte of the chunk was delivered, which leaves the input usable. Close must
+// also interrupt an ongoing write without waiting for that write to release a
+// lock.
 type ProcessStdin interface {
 	WriteContext(context.Context, []byte) (int, error)
 	Close() error

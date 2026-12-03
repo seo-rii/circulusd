@@ -79,6 +79,48 @@ func TestEffectReconcilerExactReplayReturnsOriginalSettlement(t *testing.T) {
 	}
 }
 
+// Once the engine has consumed the settlement the turn has no active effect,
+// and it may have ended. An exact replay still returns the original receipt.
+func TestEffectReconcilerExactReplayAfterTheSettlementWasConsumed(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_800_010_150, 0).UTC()
+	snapshot := baseSnapshot(now)
+	snapshot.ActiveEffect = baseEffect(EffectExternallyCommitted)
+	store := newFakeStore(snapshot)
+	reconciler := mustEffectReconciler(t, mustCoordinator(t, store, nil))
+	request := baseEffectReconcileRequest(now, "recover-consumed", "settle-consumed")
+
+	first, err := reconciler.Reconcile(context.Background(), request)
+	if err != nil {
+		t.Fatalf("first Reconcile() error = %v", err)
+	}
+	beforeConsumption, err := reconciler.Reconcile(context.Background(), request)
+	if err != nil {
+		t.Fatalf("replayed Reconcile() before consumption error = %v", err)
+	}
+	store.mu.Lock()
+	store.snapshot.ActiveEffect = nil
+	store.mu.Unlock()
+	eventSequence := store.eventSequence
+	afterConsumption, err := reconciler.Reconcile(context.Background(), request)
+	if err != nil {
+		t.Fatalf("replayed Reconcile() after consumption error = %v", err)
+	}
+	if first.SettlementReceipt == nil || afterConsumption.SettlementReceipt == nil || !reflect.DeepEqual(*first.SettlementReceipt, *afterConsumption.SettlementReceipt) {
+		t.Fatalf("receipts = %#v then %#v, want the original receipt", first.SettlementReceipt, afterConsumption.SettlementReceipt)
+	}
+	if afterConsumption.Action != RecoveryNone || afterConsumption.EffectKey != first.EffectKey ||
+		afterConsumption.ReplayPolicy != first.ReplayPolicy || afterConsumption.DispatchAttempt != first.DispatchAttempt {
+		t.Fatalf("replay after consumption = %#v, want none for the effect, policy and attempt of %#v", afterConsumption, first)
+	}
+	if !reflect.DeepEqual(beforeConsumption, afterConsumption) {
+		t.Fatalf("replay after consumption = %#v, want the same decision as before it %#v", afterConsumption, beforeConsumption)
+	}
+	if store.eventSequence != eventSequence || len(store.settlements) != 1 {
+		t.Fatalf("replay mutated state: event sequence = %d (want %d), settlements = %d", store.eventSequence, eventSequence, len(store.settlements))
+	}
+}
+
 func TestEffectReconcilerSettlesTerminalError(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1_800_010_200, 0).UTC()
