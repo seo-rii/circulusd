@@ -2446,6 +2446,9 @@ async function applySessionCoreCommand(
   brokerFinalize?: Parameters<SessionBrokerCoreApply>[1],
 ): Promise<ApplySessionCommandResult> {
   await validateSessionState(state);
+  if (command === null || typeof command !== "object" || Array.isArray(command)) {
+    sessionError("INVALID_ARGUMENT", "command must be an object");
+  }
   if (brokerFinalize === undefined && state.broker !== undefined &&
     (command.kind === "commit_engine_step" || "effectId" in command)) {
     sessionError("FAILED_PRECONDITION", "broker-owned Session boundaries require a persisted broker proof");
