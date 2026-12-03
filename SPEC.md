@@ -2014,14 +2014,9 @@ Quota 정산:
 
 ### 17.7 Experimental FUSE mode
 
-FUSE는 고급 실험 모드로 MAY 제공한다.
+**예약.** FUSE projection(`fuse-experimental`)은 설정 schema(§45)가 받지 않는 값이다. `workspace.projectionMode`와 `execution.workspaceProjection`은 `materialized-manifest`만 받으며 parser는 다른 값을 거부한다. wire enum과 `SandboxSpec`의 projection 값에는 `fuse-experimental`이 남아 있지만 reference NsJail provider는 `materialized-manifest`가 아닌 projection의 sandbox 생성을 거부한다. FUSE projection의 mount, diff, commit 규칙이 정의되기 전까지 예약으로 둔다.
 
-```yaml
-workspace:
-  projectionMode: fuse-experimental
-```
-
-기본값:
+설정에 쓸 수 있는 값:
 
 ```yaml
 workspace:
@@ -5533,7 +5528,7 @@ parser가 하나의 값만 받는 항목. 이 값들은 선택지가 아니라 �
 - `models.default`는 `models.endpoints`의 key여야 한다.
 - 설치 profile은 활성 backend 집합을 고정한다. `lightweight`는 nsjail만, `docker`는 docker만, `firecracker`는 firecracker만 활성이고 각자가 default backend다. `full`은 default backend가 `docker` 또는 `nsjail`이며, `strictInstall: true`이면 세 backend가 모두 활성이어야 한다. `development`는 nsjail 또는 docker가 활성이고 firecracker는 비활성이다. 위 예시는 `full` profile이다.
 
-이 schema에 없는 key는 거부된다. 본문에서 언급하지만 설정 schema에 아직 없는 key(예: `sessions.concurrentTurnPolicy`, §34.1)와 값(예: `execution.sandboxScope: workspace`, §25)은 예약이다.
+이 schema에 없는 key는 거부된다. 본문에서 언급하지만 설정 schema에 아직 없는 key(예: `sessions.concurrentTurnPolicy`, §34.1)와 값(예: `execution.sandboxScope: workspace`, §25; `workspace.projectionMode: fuse-experimental`, §17.7)은 예약이다.
 
 이 파일은 production-shaped 구성 예시이며 `platformd-dev`가 읽지 않는다.
 development diagnostic shell은 `--listen`과 `--socket`만으로 시작하며 production
