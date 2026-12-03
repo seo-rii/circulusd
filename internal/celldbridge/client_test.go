@@ -435,3 +435,96 @@ func TestLargeCommitDigestUsesDeclaredWireBound(t *testing.T) {
 		t.Fatal("oversized state accepted")
 	}
 }
+
+func TestClientBoundsEachResponseByItsOperation(t *testing.T) {
+	current := SnapshotRef{ObjectID: clientFixtureObject(), Exists: true, Revision: 1}
+	state := bytes.Repeat([]byte{7}, MaximumStateBytes)
+	current.StateDigest = celld.Digest(sha256.Sum256(state))
+	currentValue, _ := refValue(current)
+	stored := celld.StoredReceipt{CommandDigest: celld.Digest(sha256.Sum256([]byte("command"))), Response: bytes.Repeat([]byte{8}, MaximumReceiptResponseBytes)}
+	for range MaximumCapabilityClaims {
+		stored.CapabilityClaims = append(stored.CapabilityClaims, celld.RawCapabilityClaims{
+			Kind: strings.Repeat("k", 256), Payload: bytes.Repeat([]byte{9}, MaximumCapabilityClaimBytes/MaximumCapabilityClaims)})
+	}
+	receipt, err := receiptValue(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unsignedBytes atomic.Int64 // when set, answer with this many unsigned bytes
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		value, _ := canonical.Decode(body, wireOptions(MaximumTransactionBytes))
+		envelope := value.(canonical.Map)
+		response.Header().Set("Content-Type", transactionType)
+		response.Header().Set("Cache-Control", "no-store")
+		if size := unsignedBytes.Load(); size > 0 {
+			response.Header().Set(keyHeader, "fixture-storage")
+			response.Header().Set(signatureHeader, strings.Repeat("0", 64))
+			_, _ = response.Write(make([]byte, size))
+			return
+		}
+		result := canonical.Map{"snapshot": currentValue, "state": canonical.Bytes(state)}
+		if envelope["operation"] == "receipt" {
+			result = canonical.Map{"snapshot": currentValue, "commandId": "command:1", "found": true, "receipt": receipt}
+		}
+		digest, _ := storageDigest("circulusd.native.storage.request", envelope)
+		id := envelope["requestId"].(string)
+		encoded, err := canonical.Encode(canonical.Map{"protocol": storageProtocol, "major": int64(1), "minor": int64(0), "schemaDigest": storageSchema,
+			"requestId": id, "requestDigest": digest, "payload": canonical.Map{"ok": true, "result": result}}, wireOptions(MaximumTransactionBytes))
+		if err != nil {
+			t.Error(err)
+		}
+		response.Header().Set(keyHeader, "fixture-storage")
+		response.Header().Set(signatureHeader, responseMAC(directionalKey(clientFixtureKey(), "response"), "fixture-storage", id, body, 200, encoded))
+		_, _ = response.Write(encoded)
+	}))
+	defer server.Close()
+	client, err := NewClient(ClientConfig{Endpoint: server.URL, KeyID: "fixture-storage", RootKey: clientFixtureKey(), Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// The largest authentic replies still fit.
+	snapshot, err := client.ReadSnapshot(context.Background(), SnapshotRequest{ObjectID: current.ObjectID})
+	if err != nil || len(snapshot.State) != MaximumStateBytes {
+		t.Fatalf("maximum snapshot: %d bytes, %v", len(snapshot.State), err)
+	}
+	found, err := client.ReadReceipt(context.Background(), ReceiptRequest{Snapshot: current, CommandID: "command:1"})
+	if err != nil || len(found.Receipt.Response) != MaximumReceiptResponseBytes || len(found.Receipt.CapabilityClaims) != MaximumCapabilityClaims {
+		t.Fatalf("maximum receipt: %v", err)
+	}
+
+	// Anything larger is refused by size, before it is read and authenticated.
+	commit := clientFixtureCommit(t)
+	for operation, call := range map[string]func() error{
+		"snapshot": func() error {
+			_, err := client.ReadSnapshot(context.Background(), SnapshotRequest{ObjectID: current.ObjectID})
+			return err
+		},
+		"receipt": func() error {
+			_, err := client.ReadReceipt(context.Background(), ReceiptRequest{Snapshot: current, CommandID: "command:1"})
+			return err
+		},
+		"commit": func() error {
+			_, err := client.CompareAndCommit(context.Background(), commit)
+			return err
+		},
+		"barrier": func() error {
+			_, err := client.ConfirmBarrier(context.Background(), BarrierRequest{Token: celld.CommitToken{ObjectID: current.ObjectID, Revision: 1}, Marker: clientFixtureMarker()})
+			return err
+		},
+	} {
+		unsignedBytes.Store(int64(responseLimit(operation)))
+		if err := call(); !errors.Is(err, ErrUnauthenticatedResponse) {
+			t.Fatalf("%s reply at the bound = %v, want %v", operation, err, ErrUnauthenticatedResponse)
+		}
+		unsignedBytes.Store(int64(responseLimit(operation)) + 1)
+		if err := call(); !errors.Is(err, ErrInvalidResponse) {
+			t.Fatalf("%s reply over the bound = %v, want %v", operation, err, ErrInvalidResponse)
+		}
+	}
+	if limit := responseLimit("commit"); limit != responseLimit("barrier") || limit >= 1<<20 {
+		t.Fatalf("commit and barrier replies may be %d bytes", limit)
+	}
+}
