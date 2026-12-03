@@ -288,6 +288,9 @@ func (starter *SessionDispatchStarter) Start(ctx context.Context, claim broker.C
 			returnUnknown = true
 		}
 	} else if executionErr == nil && execution.Stream != nil {
+		// After the first transition the loop holds the only reference to
+		// current, so later events do not validate or copy it again.
+		chained := false
 		for {
 			event, nextErr := execution.Stream.Next(ctx)
 			if nextErr != nil {
@@ -304,12 +307,16 @@ func (starter *SessionDispatchStarter) Start(ctx context.Context, claim broker.C
 				terminalStatus = effectledger.TerminalUnknown
 				break
 			}
-			applied, applyErr := starter.gateway.Apply(current, event)
+			apply := starter.gateway.Apply
+			if chained {
+				apply = starter.gateway.applyChained
+			}
+			applied, applyErr := apply(current, event)
 			if applyErr != nil {
 				terminalStatus = effectledger.TerminalUnknown
 				break
 			}
-			current = applied.Effect
+			current, chained = applied.Effect, true
 			switch event.Kind {
 			case EventResponseCompleted:
 				terminalStatus = effectledger.TerminalCommitted
