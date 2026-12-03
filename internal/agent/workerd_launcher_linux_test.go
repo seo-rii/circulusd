@@ -1209,8 +1209,9 @@ func TestWorkerdProcessLauncherFansOutReadinessTimeoutAndCleansProcessGroup(t *t
 			t.Fatalf("waiters received different error objects: %p != %p", result.err, first)
 		}
 	}
-	if signals := process.signalSnapshot(); !reflect.DeepEqual(signals, []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}) {
-		t.Fatalf("failure cleanup signals = %#v, want TERM then KILL", signals)
+	// The generation never became ready and served nothing: no grace period.
+	if signals := process.signalSnapshot(); !reflect.DeepEqual(signals, []syscall.Signal{syscall.SIGKILL}) {
+		t.Fatalf("failure cleanup signals = %#v, want KILL only", signals)
 	}
 }
 
@@ -1325,8 +1326,9 @@ func TestWorkerdProcessLauncherLastWaiterCancellationAbandonsAndCleansStart(t *t
 		t.Fatalf("last canceled waiter error = %v", result.err)
 	}
 	waitForNoPendingWorkerdLaunch(t, launcher, request)
-	if signals := firstProcess.signalSnapshot(); !reflect.DeepEqual(signals, []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}) {
-		t.Fatalf("abandoned launch cleanup signals = %#v", signals)
+	// An abandoned launch was never published: no grace period.
+	if signals := firstProcess.signalSnapshot(); !reflect.DeepEqual(signals, []syscall.Signal{syscall.SIGKILL}) {
+		t.Fatalf("abandoned launch cleanup signals = %#v, want KILL only", signals)
 	}
 
 	handle, err := launcher.Ensure(context.Background(), request)
@@ -1776,8 +1778,9 @@ func TestWorkerdProcessLauncherCloseWinsReadinessPublicationRace(t *testing.T) {
 	if err := <-closeResult; err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	if signals := process.signalSnapshot(); !reflect.DeepEqual(signals, []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}) {
-		t.Fatalf("publication-race cleanup signals = %#v", signals)
+	// Close won before the generation was published: no grace period.
+	if signals := process.signalSnapshot(); !reflect.DeepEqual(signals, []syscall.Signal{syscall.SIGKILL}) {
+		t.Fatalf("publication-race cleanup signals = %#v, want KILL only", signals)
 	}
 }
 
@@ -1831,8 +1834,9 @@ func TestWorkerdProcessLauncherCloseRacesReplacementAndHandleStopWithoutCrossSig
 	if signals := oldProcess.signalSnapshot(); !reflect.DeepEqual(signals, wantSignals) {
 		t.Fatalf("old process signals = %#v, want %#v", signals, wantSignals)
 	}
-	if signals := newProcess.signalSnapshot(); !reflect.DeepEqual(signals, wantSignals) {
-		t.Fatalf("replacement process signals = %#v, want %#v", signals, wantSignals)
+	// The replacement was never published, so it gets no grace period.
+	if signals := newProcess.signalSnapshot(); !reflect.DeepEqual(signals, []syscall.Signal{syscall.SIGKILL}) {
+		t.Fatalf("replacement process signals = %#v, want KILL only", signals)
 	}
 }
 
