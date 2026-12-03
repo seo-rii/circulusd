@@ -367,7 +367,6 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 			continue
 		}
 
-		now := manager.now()
 		candidates := make([]*shard, 0)
 		expiredStops := make([]trackedStop, 0)
 		for _, candidate := range manager.shards {
@@ -375,7 +374,7 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 				expiredStops = append(expiredStops, manager.failShardLocked(candidate, "stop exited workerd shard"))
 				continue
 			}
-			if !now.Before(candidate.spec.CreatedAt.Add(manager.limits.MaximumLifetime)) {
+			if !manager.now().Before(candidate.spec.CreatedAt.Add(manager.limits.MaximumLifetime)) {
 				candidate.draining = true
 				if len(candidate.sessions) == 0 {
 					manager.removeShardLocked(candidate)
@@ -477,7 +476,7 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 			ScopeKey:        scopeKey,
 			Profile:         request.Profile,
 			Limits:          manager.limits,
-			CreatedAt:       now,
+			CreatedAt:       manager.now(),
 		}
 		launchCtx, cancelLaunch := context.WithCancel(context.Background())
 		pending := &launchPending{
