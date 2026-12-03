@@ -467,9 +467,13 @@ function spawnCollect(
     // 'close' waits for every holder of the output pipes. A descendant that
     // left the process group (start_new_session, setsid) survives killTree and
     // can hold them for as long as it lives, so the script's own exit plus a
-    // short drain window ends the call.
+    // short drain window ends the call. A descendant still in the group would
+    // otherwise outlive the call, so the group is killed before it ends.
     child.on("exit", (exitCode, signal) => {
-      drain = setTimeout(() => finish(exitCode, signal), PYTHON_OUTPUT_DRAIN_MS);
+      drain = setTimeout(() => {
+        killTree(child);
+        finish(exitCode, signal);
+      }, PYTHON_OUTPUT_DRAIN_MS);
     });
     child.on("close", finish);
     // EPIPE when the script exits without reading stdin is not an error.

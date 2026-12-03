@@ -261,6 +261,38 @@ test("aborting a host python call ends it even when a detached descendant holds 
   }
 });
 
+test("a host python call that ends while a descendant in its group holds the output kills that descendant", pythonAvailable, async () => {
+  const host = new HostPythonExecutor(interpreter!);
+  const call = context();
+  // The grandchild stays in the script's process group and inherits stdout and stderr.
+  const code = [
+    "import subprocess",
+    "child = subprocess.Popen(['sleep', '20'])",
+    "open('descendant.pid', 'w').write(str(child.pid))",
+    "print('started', flush=True)",
+  ].join("\n");
+  try {
+    const started = Date.now();
+    const result = await host.run({ code, stdin: "", timeoutMs: 10_000, context: call });
+    const elapsed = Date.now() - started;
+    assert.equal(result.isError, false, result.text);
+    assert.match(result.text, /started/);
+    assert.ok(elapsed < 5_000, `the call returned after ${elapsed} ms`);
+    const pid = Number(await readFile(join(sessionWorkspace(call.sessionId), "descendant.pid"), "utf8"));
+    const deadline = Date.now() + 2_000;
+    let alive = true;
+    while (alive && Date.now() < deadline) {
+      // A killed descendant may stay a zombie until its new parent reaps it.
+      const state = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => null);
+      alive = state !== null && !/^\d+ \(.*\) [ZX] /s.test(state);
+      if (alive) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(alive, false, "the descendant in the script's process group outlived the call");
+  } finally {
+    await host.closeSession(call.sessionId);
+  }
+});
+
 interface AgentRequest {
   readonly sessionId: string;
   readonly turnId: string;
