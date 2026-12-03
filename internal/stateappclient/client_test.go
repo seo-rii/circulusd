@@ -1744,7 +1744,7 @@ func claimResultMap(
 func claimSuccessEnvelope(requestID string, result canonical.Value) canonical.Map {
 	return canonical.Map{
 		"protocol": "circulus.v1alpha1", "major": int64(1), "minor": int64(0),
-		"schemaDigest": "sha256:f1545d2a2d5233a78fecd0927988c80c74e3bc74fb809b269adf3b1db164d392",
+		"schemaDigest": "sha256:05a8cc35b0b725cbc3b38d815ac1a28c7c53a27e1e116766a21be490d427a08c",
 		"requestId":    requestID,
 		"payload":      canonical.Map{"ok": true, "result": result},
 	}
@@ -1798,7 +1798,7 @@ func requestIDFromBody(t *testing.T, body []byte) string {
 func baseEnvelope(requestID string, payload canonical.Map) canonical.Map {
 	return canonical.Map{
 		"protocol": "circulus.v1alpha1", "major": int64(1), "minor": int64(0),
-		"schemaDigest": "sha256:3acc897d4ebb70ddbd37e87d4ff84cc9c5ba37a9bd2068516fcf5f67ae9d57cc",
+		"schemaDigest": "sha256:f497bcbdce45eb4d895fb38f52a90056f2e3b931863f3046701533232db21eec",
 		"requestId":    requestID, "payload": payload,
 	}
 }

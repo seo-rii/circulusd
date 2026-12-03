@@ -3726,6 +3726,20 @@ async function applySessionCoreCommand(
           "dispatch start claim does not match the durable dispatch permit",
         );
       }
+      // The command fence was checked against the current generations above.
+      // The permit it claims must also have been issued under them: a rotation
+      // after dispatch revokes an unclaimed permit, as for a replayed one.
+      if (
+        lastDispatch.turnLeaseGeneration !== active.turnLeaseGeneration ||
+        lastDispatch.placementGeneration !== next.placementGeneration ||
+        lastDispatch.sandboxGeneration !== next.sandboxGeneration ||
+        lastDispatch.authorizationGeneration !== next.authorizationGeneration
+      ) {
+        sessionError(
+          "STALE_GENERATION",
+          "a dispatch permit cannot be claimed across a generation rotation",
+        );
+      }
       if (next.eventSequence === Number.MAX_SAFE_INTEGER) {
         sessionError("FAILED_PRECONDITION", "eventSequence cannot be incremented safely");
       }
