@@ -331,7 +331,7 @@ func (service *Service) UseGateway(
 		releaseLease = true
 		return GatewayResponse{}, withContextCause(ctx, fmt.Errorf("%w: %w", ErrGatewayFailed, ErrGatewayNotDispatched))
 	}
-	if dispatchErr != nil || !response.RecoveryDurable || response.Recovery != recovery {
+	if dispatchErr != nil || !response.RecoveryDurable || !sameRecoveryBinding(response.Recovery, recovery) {
 		// Only this recovery ID stays pending. Other uses proceed, and the hold
 		// stops fencing rotation once it expires; a failed hold write leaves the
 		// stricter active fence in place until RecoverGateway.
@@ -470,7 +470,7 @@ func (service *Service) UseSandbox(
 		panic(panicValue)
 	}()
 	prepared, prepareErr := service.sandbox.Prepare(ctx, dispatch, recovery)
-	if prepareErr != nil || prepared != permit {
+	if prepareErr != nil || !sameExposurePermit(prepared, permit) {
 		contained, containErr := service.containSandboxUse(
 			ctx, dispatch, permit, request.Handle.exposure, request.Handle.destroySandboxAfterUse,
 		)
@@ -549,7 +549,7 @@ func (service *Service) UseSandbox(
 	defer clear(material.Value)
 	releaseLease = false
 	receipt, useErr := service.sandbox.Use(ctx, dispatch, permit, material)
-	if useErr != nil || receipt.InvocationID != request.InvocationID || receipt.Recovery != recovery ||
+	if useErr != nil || receipt.InvocationID != request.InvocationID || !sameRecoveryBinding(receipt.Recovery, recovery) ||
 		!receipt.EnvironmentCleared ||
 		(record.Exposure == ExposureSandboxFile && !receipt.FileRemoved) ||
 		(record.DestroySandboxAfterUse && !receipt.SandboxDestroyed) {
@@ -582,7 +582,7 @@ func (service *Service) containSandboxUse(
 	cleanupContext, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), service.recoveryTimeout)
 	defer cancelCleanup()
 	recovered, cleanupErr := service.sandbox.Cleanup(cleanupContext, dispatch, permit)
-	if cleanupErr == nil && recovered.InvocationID == permit.InvocationID && recovered.Recovery == permit.Recovery &&
+	if cleanupErr == nil && recovered.InvocationID == permit.InvocationID && sameRecoveryBinding(recovered.Recovery, permit.Recovery) &&
 		recovered.EnvironmentCleared && (exposure != ExposureSandboxFile || recovered.FileRemoved) &&
 		(!destroySandboxAfterUse || recovered.SandboxDestroyed) {
 		return recovered, nil
@@ -671,7 +671,7 @@ func (service *Service) RecoverGateway(
 	recoveryContext, cancelRecovery := context.WithTimeout(ctx, service.recoveryTimeout)
 	defer cancelRecovery()
 	receipt, err := service.gateway.Recover(recoveryContext, GatewayRecoveryDispatch{Recovery: recovery})
-	if err != nil || !receipt.Durable || !receipt.SafeToRelease || receipt.Recovery != recovery {
+	if err != nil || !receipt.Durable || !receipt.SafeToRelease || !sameRecoveryBinding(receipt.Recovery, recovery) {
 		return recovery, ErrGatewayRecoveryUnconfirmed
 	}
 	if err := service.completeUseRecovery(ctx, recovery); err != nil {
@@ -984,15 +984,42 @@ func validateRecord(record Record, maximumSecretBytes int) error {
 	return nil
 }
 
+// sameRecoveryBinding compares two bindings field by field and their authority
+// deadlines as instants. A dependency that stores and reloads a binding may
+// return the same deadline in another location or with a monotonic reading;
+// struct equality would then reject its answer.
+func sameRecoveryBinding(left UseRecoveryBinding, right UseRecoveryBinding) bool {
+	if !left.AuthorityExpiresAt.Equal(right.AuthorityExpiresAt) {
+		return false
+	}
+	left.AuthorityExpiresAt, right.AuthorityExpiresAt = time.Time{}, time.Time{}
+	return left == right
+}
+
+func sameExposurePermit(left SandboxExposurePermit, right SandboxExposurePermit) bool {
+	if !sameRecoveryBinding(left.Recovery, right.Recovery) {
+		return false
+	}
+	left.Recovery, right.Recovery = UseRecoveryBinding{}, UseRecoveryBinding{}
+	return left == right
+}
+
+// canonicalInstant reports whether a time is in the canonical UTC,
+// monotonic-free form that validateAccess requires of authority deadlines.
+// Time.Equal ignores location and the monotonic reading, so it cannot check
+// this.
+func canonicalInstant(value time.Time) bool {
+	return value == value.Round(0).UTC()
+}
+
 func validateUseAdmission(permit UseAdmissionPermit, now time.Time) error {
 	if validateAccess(permit.Authorization.Access) != nil ||
 		validateSecretID(permit.Authorization.SecretID) != nil ||
 		!validExposure(permit.Authorization.Exposure) || permit.HandleExpiresAt.IsZero() ||
 		permit.IssuedAt.IsZero() || permit.ExpiresAt.IsZero() || len(permit.Proof) == 0 ||
 		len(permit.Proof) > maximumAdmissionProofBytes || !utf8.ValidString(permit.Proof) ||
-		!permit.IssuedAt.Equal(permit.IssuedAt.Round(0).UTC()) ||
-		!permit.ExpiresAt.Equal(permit.ExpiresAt.Round(0).UTC()) ||
-		!permit.HandleExpiresAt.Equal(permit.HandleExpiresAt.Round(0).UTC()) ||
+		!canonicalInstant(permit.IssuedAt) || !canonicalInstant(permit.ExpiresAt) ||
+		!canonicalInstant(permit.HandleExpiresAt) ||
 		now.Before(permit.IssuedAt) || !now.Before(permit.ExpiresAt) ||
 		!now.Before(permit.HandleExpiresAt) || !now.Before(permit.Authorization.Access.AuthorityExpiresAt) ||
 		permit.ExpiresAt.After(permit.HandleExpiresAt) ||
