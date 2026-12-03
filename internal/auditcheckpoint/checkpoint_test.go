@@ -626,7 +626,7 @@ func TestCheckpointVerificationBindsEveryIdentityAndStateField(t *testing.T) {
 }
 
 func TestImmutableReceiptCorruptionCannotBeReplaced(t *testing.T) {
-	for _, mode := range []string{"digest", "signature", "claims", "oversize", "capabilities", "unknown-field"} {
+	for _, mode := range []string{"digest", "signature", "claims", "head", "oversize", "capabilities", "unknown-field"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newFixture(t, authstate.AtomicCredentialAudit, true)
 			first, err := f.publisher.Publish(context.Background())
@@ -644,6 +644,16 @@ func TestImmutableReceiptCorruptionCannotBeReplaced(t *testing.T) {
 				case "claims":
 					c := first
 					c.Claims.SourceInstanceID += "-other"
+					_, c.SigningDigest, _ = signingPayload(c.Claims)
+					c.Signature = ed25519.Sign(f.signer.private, c.SigningDigest[:])
+					r.Response, _ = Encode(c)
+					r.CommandDigest = celld.Digest(c.SigningDigest)
+				case "head":
+					// Another head at this sequence is a diverged chain, not
+					// another identity: it must not get a second slot.
+					c := first
+					c.Claims.SourceInstanceID += "-other"
+					c.Claims.HeadDigest = c.Claims.HeadDigest[:len(c.Claims.HeadDigest)-1] + map[bool]string{true: "1", false: "0"}[strings.HasSuffix(c.Claims.HeadDigest, "0")]
 					_, c.SigningDigest, _ = signingPayload(c.Claims)
 					c.Signature = ed25519.Sign(f.signer.private, c.SigningDigest[:])
 					r.Response, _ = Encode(c)

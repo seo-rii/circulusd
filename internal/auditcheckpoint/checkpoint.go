@@ -240,8 +240,9 @@ func identityReceiptID(sequence uint64, digest [32]byte) string {
 
 // lookupCheckpoint returns the published checkpoint with exactly these claims
 // and the receipt slot a new one with these claims would use. A receipt in the
-// first slot that carries other claims belongs to another identity and is
-// left alone. A receipt that carries these claims, or any receipt in the
+// first slot for the same chain head with another source or signer identity
+// belongs to that identity and is left alone; one for another chain or head is
+// ErrCheckpointConflict. A receipt that carries these claims, or any receipt in the
 // identity slot, must be the exact verified checkpoint, else
 // ErrCheckpointConflict or ErrInvalidCheckpoint.
 func (publisher *Publisher) lookupCheckpoint(tx celld.Transaction, claims Claims, digest [32]byte) (Checkpoint, bool, string, error) {
@@ -263,6 +264,15 @@ func (publisher *Publisher) lookupCheckpoint(tx celld.Transaction, claims Claims
 	if frame.Claims == claims {
 		result, err := publisher.exactReceipt(receipt, claims)
 		return result, err == nil, "", err
+	}
+	// Only the source and signer identity may differ. A checkpoint of another
+	// chain, or of another head at this sequence, is a conflict: the chain
+	// diverged from what was checkpointed, and that must not be papered over
+	// with a second slot.
+	if frame.Claims.AuditGroup != claims.AuditGroup || frame.Claims.TenantID != claims.TenantID ||
+		frame.Claims.ObjectID != claims.ObjectID || frame.Claims.HeadSequence != claims.HeadSequence ||
+		frame.Claims.HeadDigest != claims.HeadDigest {
+		return Checkpoint{}, false, "", ErrCheckpointConflict
 	}
 	slot := identityReceiptID(claims.HeadSequence, digest)
 	receipt, exists, err = tx.LookupReceipt(slot)
