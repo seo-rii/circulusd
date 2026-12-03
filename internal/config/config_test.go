@@ -100,7 +100,7 @@ models:
       protocol: openai-compatible
       endpoint: http://127.0.0.1:8000/v1
 security:
-  turnAuthorityTtl: 15m
+  turnAuthorityTtl: 5m
   turnAuthorityRenewal: lease-bound
   maxTurnWallClock: 2h
   rotatePlacementGenerationOnShardFailure: true
@@ -692,6 +692,109 @@ func TestValidateFailsClosedOnBackendAndSecurityMisconfiguration(t *testing.T) {
 			_, err := config.Parse(strings.NewReader(test.replace(validConfiguration)))
 			if !errors.Is(err, config.ErrInvalidConfiguration) {
 				t.Fatalf("Parse() error = %v, want ErrInvalidConfiguration", err)
+			}
+		})
+	}
+}
+
+func TestParseRejectsContradictoryCrossFieldSettings(t *testing.T) {
+	withoutFirecracker := func(value string) string {
+		value = strings.Replace(value, "allowedBackends: [nsjail, docker, firecracker]", "allowedBackends: [nsjail, docker]", 1)
+		return strings.Replace(value, "firecracker:\n    enabled: true", "firecracker:\n    enabled: false", 1)
+	}
+	tests := []struct {
+		name    string
+		replace func(string) string
+	}{
+		{name: "turn authority TTL above the state app's 5 minute lease cap", replace: func(value string) string {
+			return strings.Replace(value, "turnAuthorityTtl: 5m", "turnAuthorityTtl: 30m", 1)
+		}},
+		{name: "turn authority TTL below 1 ms", replace: func(value string) string {
+			return strings.Replace(value, "turnAuthorityTtl: 5m", "turnAuthorityTtl: 500us", 1)
+		}},
+		{name: "turn authority TTL not in whole milliseconds", replace: func(value string) string {
+			return strings.Replace(value, "turnAuthorityTtl: 5m", "turnAuthorityTtl: 1500us", 1)
+		}},
+		{name: "turn wall clock above 24 hours", replace: func(value string) string {
+			return strings.Replace(value, "maxTurnWallClock: 2h", "maxTurnWallClock: 48h", 1)
+		}},
+		{name: "turn wall clock not in whole milliseconds", replace: func(value string) string {
+			return strings.Replace(value, "maxTurnWallClock: 2h", "maxTurnWallClock: 2h0.5ms", 1)
+		}},
+		{name: "command timeout outlives the turn", replace: func(value string) string {
+			return strings.Replace(value, "maxTurnWallClock: 2h", "maxTurnWallClock: 10m", 1)
+		}},
+		{name: "firecracker outer isolation with the firecracker executor disabled", replace: func(value string) string {
+			value = withoutFirecracker(value)
+			return strings.Replace(value, "processScope: shared\n    outerIsolation: none", "processScope: session\n    outerIsolation: firecracker", 1)
+		}},
+		{name: "nsjail outer isolation with the nsjail executor disabled", replace: func(value string) string {
+			value = strings.Replace(value, "allowedBackends: [nsjail, docker, firecracker]", "allowedBackends: [docker, firecracker]", 1)
+			value = strings.Replace(value, "nsjail:\n    enabled: true", "nsjail:\n    enabled: false", 1)
+			return strings.Replace(value, "outerIsolation: none", "outerIsolation: nsjail", 1)
+		}},
+		{name: "nsjail binary is the filesystem root", replace: func(value string) string {
+			return strings.Replace(value, "binary: /usr/lib/pi-platform/nsjail", "binary: /", 1)
+		}},
+		{name: "nsjail cgroup root is the filesystem root", replace: func(value string) string {
+			return strings.Replace(value, "cgroupRoot: /sys/fs/cgroup/pi-platform", "cgroupRoot: /", 1)
+		}},
+		{name: "firecracker rootfs directory is the filesystem root", replace: func(value string) string {
+			return strings.Replace(value, "rootfsDirectory: /var/lib/pi-platform/firecracker/rootfs", "rootfsDirectory: /", 1)
+		}},
+		{name: "state credential inside the data directory", replace: func(value string) string {
+			return strings.Replace(value, "readRootKeyFile: /run/credentials/pi-platform/state-read.key",
+				"readRootKeyFile: /var/lib/pi-platform/credentials/state-read.key", 1)
+		}},
+		{name: "state trust roots inside the data directory", replace: func(value string) string {
+			return strings.Replace(value, "runtimeRootsFile: /etc/pi-platform/state/runtime-roots.json",
+				"runtimeRootsFile: /var/lib/pi-platform/runtime-roots.json", 1)
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			document := test.replace(validConfiguration)
+			if document == validConfiguration {
+				t.Fatal("replacement did not change the configuration")
+			}
+			_, err := config.Parse(strings.NewReader(document))
+			if !errors.Is(err, config.ErrInvalidConfiguration) {
+				t.Fatalf("Parse() error = %v, want ErrInvalidConfiguration", err)
+			}
+		})
+	}
+}
+
+func TestParseAcceptsCrossFieldBoundaries(t *testing.T) {
+	tests := []struct {
+		name    string
+		replace func(string) string
+	}{
+		{name: "1 ms turn authority TTL", replace: func(value string) string {
+			return strings.Replace(value, "turnAuthorityTtl: 5m", "turnAuthorityTtl: 1ms", 1)
+		}},
+		{name: "24 hour turn wall clock", replace: func(value string) string {
+			return strings.Replace(value, "maxTurnWallClock: 2h", "maxTurnWallClock: 24h", 1)
+		}},
+		{name: "command timeout equal to the turn wall clock", replace: func(value string) string {
+			return strings.Replace(value, "maxTurnWallClock: 2h", "maxTurnWallClock: 30m", 1)
+		}},
+		{name: "firecracker outer isolation with the firecracker executor enabled", replace: func(value string) string {
+			return strings.Replace(value, "outerIsolation: none", "outerIsolation: firecracker", 1)
+		}},
+		{name: "state file in a sibling of the data directory", replace: func(value string) string {
+			return strings.Replace(value, "readRootKeyFile: /run/credentials/pi-platform/state-read.key",
+				"readRootKeyFile: /var/lib/pi-platform-credentials/state-read.key", 1)
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			document := test.replace(validConfiguration)
+			if document == validConfiguration {
+				t.Fatal("replacement did not change the configuration")
+			}
+			if _, err := config.Parse(strings.NewReader(document)); err != nil {
+				t.Fatalf("Parse() error = %v", err)
 			}
 		})
 	}

@@ -45,6 +45,14 @@ export class ModelProviderError extends Error {
   }
 }
 
+/**
+ * A URL as it may be shown in logs, error messages and /v1/capabilities:
+ * a `user:password@` part is removed. A URL without one is returned as written.
+ */
+export function withoutUrlCredentials(url: string): string {
+  return url.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/?#]*@/, "$1");
+}
+
 export function textOfContent(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";

@@ -327,6 +327,8 @@ func observationErrorCode(err error) string {
 		return "SNAPSHOT_CONFLICT"
 	case errors.Is(err, celldbridge.ErrUnavailable):
 		return "UNAVAILABLE"
+	case errors.Is(err, celldbridge.ErrCorruptState):
+		return "CORRUPT_STATE"
 	case errors.Is(err, celldbridge.ErrInvalidResponse):
 		return "INVALID_RESPONSE"
 	case errors.Is(err, celldbridge.ErrUnauthenticatedResponse):

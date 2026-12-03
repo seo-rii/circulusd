@@ -141,8 +141,9 @@ func jailInit(root, control, sandboxd, python, manifestJSON, workspaceSize strin
 	if err := bindMount("etc/circulusd/commands.json", "etc/circulusd/commands.json", true, true); err != nil {
 		return err
 	}
-	// Python wrapper: sandboxd runs manifest commands as inner root with an
-	// empty environment; the wrapper drops to the unprivileged inner uid.
+	// Python wrapper: sandboxd runs manifest commands as inner root with its
+	// fixed tool environment (HOME is /workspace here, as this jail has no
+	// /scratch); the wrapper drops to the unprivileged inner uid.
 	if err := writeOwned("sandbox/python3", pythonWrapperScript(python, true), 0o755, -1); err != nil {
 		return err
 	}

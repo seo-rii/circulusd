@@ -162,3 +162,36 @@ test("HTTP API: request bodies must be declared as application/json", async () =
     assert.equal(session.turns.length, 0, "no turn was started from a non-JSON body");
   });
 });
+
+test("a concrete bind address is served under the port that was actually bound", async (t) => {
+  const app = createApp({
+    provider: new MockModelProvider({ deltaDelayMs: 0 }),
+    tools: BASE_TOOL_DEFINITIONS,
+    frontendDirectory: null,
+    historyInjection: false,
+    log: () => undefined,
+  });
+  let port: number;
+  try {
+    // Port 0: the port is not known until the socket is bound.
+    ({ port } = await app.listen("127.0.0.2", 0));
+  } catch (error) {
+    t.skip(`cannot bind 127.0.0.2 on this host: ${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
+  const status = (host: string): Promise<number> => new Promise((resolveStatus, rejectStatus) => {
+    const client = request({ host: "127.0.0.2", port, path: "/v1/capabilities", headers: { host } }, (response) => {
+      response.resume();
+      response.on("end", () => resolveStatus(response.statusCode ?? 0));
+    });
+    client.on("error", rejectStatus);
+    client.end();
+  });
+  try {
+    assert.equal(await status(`127.0.0.2:${port}`), 200);
+    assert.equal(await status(`127.0.0.3:${port}`), 403);
+    assert.equal(await status("127.0.0.2:0"), 403);
+  } finally {
+    await app.close();
+  }
+});

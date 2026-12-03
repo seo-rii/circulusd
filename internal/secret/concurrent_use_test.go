@@ -559,3 +559,59 @@ func TestSandboxEnvRejectsExecutionControllingNames(t *testing.T) {
 		}
 	}
 }
+
+// A dispatch that is still running has a lease and a recovery binding. It must
+// not be offered to a reconciler: completing it would drop the rotation fence
+// under the live request.
+func TestRunningGatewayUseIsNotAPendingRecovery(t *testing.T) {
+	ctx := context.Background()
+	gateway := newGatedGateway()
+	fixture := newGatewayFixture(t, gateway, nil)
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := fixture.use(ctx, sessionAccess("A"))
+		result <- err
+	}()
+	<-gateway.entered
+	if pending := pendingRecoveries(t, fixture.service); len(pending) != 0 {
+		t.Fatalf("pending recoveries during a healthy dispatch = %d, want 0", len(pending))
+	}
+	if err := fixture.rotate(ctx); !errors.Is(err, secret.ErrStoreInUse) {
+		t.Fatalf("rotate(during dispatch) error = %v, want ErrStoreInUse", err)
+	}
+	gateway.release <- struct{}{}
+	if err := <-result; err != nil {
+		t.Fatalf("UseGateway() error = %v", err)
+	}
+	if pending := pendingRecoveries(t, fixture.service); len(pending) != 0 {
+		t.Fatalf("pending recoveries after a completed dispatch = %d, want 0", len(pending))
+	}
+	if err := fixture.rotate(ctx); err != nil {
+		t.Fatalf("rotate(after dispatch) error = %v", err)
+	}
+}
+
+// A dependency panic leaves the lease active without a hold. The use must be
+// enumerated at once, not only after its authority deadline.
+func TestGatewayPanicLeavesAnEnumerablePendingRecovery(t *testing.T) {
+	ctx := context.Background()
+	gateway := newGatedGateway()
+	gateway.dispatch = func(context.Context) error { panic("gateway adapter panic") }
+	fixture := newGatewayFixture(t, gateway, nil)
+
+	func() {
+		defer func() {
+			if recovered := recover(); recovered == nil {
+				t.Fatal("UseGateway() did not propagate the dependency panic")
+			}
+		}()
+		_, _ = fixture.use(ctx, sessionAccess("A"))
+	}()
+	if pending := pendingRecoveries(t, fixture.service); len(pending) != 1 {
+		t.Fatalf("pending recoveries after a dispatch panic = %d, want 1", len(pending))
+	}
+	if err := fixture.rotate(ctx); !errors.Is(err, secret.ErrStoreInUse) {
+		t.Fatalf("rotate(after dispatch panic) error = %v, want ErrStoreInUse", err)
+	}
+}

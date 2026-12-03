@@ -11,11 +11,15 @@ import (
 	"github.com/hancomac/circulusd/internal/identity"
 )
 
-const nativeRepositoryProtocol = "circulus.mcp-repository.v3"
+const nativeRepositoryProtocol = "circulus.mcp-repository.v4"
 
-// Exact v2 input remains readable. It predates fence write times; compaction
-// records the first observation time, which never shortens a fence's life.
-const nativeRepositoryProtocolV2 = "circulus.mcp-repository.v2"
+// Exact v2 and v3 input remains readable. v2 predates fence write times;
+// compaction records the first observation time, which never shortens a
+// fence's life. v3 predates retired invocations and starts with none.
+const (
+	nativeRepositoryProtocolV2 = "circulus.mcp-repository.v2"
+	nativeRepositoryProtocolV3 = "circulus.mcp-repository.v3"
+)
 
 var errNativeState = errors.New("mcp gateway: invalid native repository state")
 
@@ -32,6 +36,44 @@ type nativeRequestKey struct {
 // use eight bytes so native nanosecond leases never lose precision through the
 // shared CBOR safe-integer limit. Identity and credential wrappers are explicit.
 type nativeRepositoryWire struct {
+	Protocol                         string
+	ObjectID                         string
+	Effects                          map[string]Effect
+	Scopes                           map[nativeScopeKey]ValidatedAuthority
+	Active                           map[nativeScopeKey]string
+	Claims                           map[string]DispatchPermit
+	ProviderStarts                   map[string]providerStartRecord
+	CancellationClaims               map[string]CancellationPermit
+	ServerRequests                   map[nativeRequestKey]ServerRequestRecord
+	ServerRequestCounts              map[string]uint32
+	ServerRequestLimits              map[string]uint32
+	ActiveServerRequests             map[string]nativeRequestKey
+	ServerRequestReconciliations     map[string]nativeRequestKey
+	ServerRequestCancellationPermits map[nativeRequestKey]ServerRequestPermit
+	ParentCancellationRequired       map[string]nativeRequestKey
+	PendingAudits                    map[uint64]AuditEnvelope
+	AuditSequence                    uint64
+	Nonce                            uint64
+	PolicyDigest                     Digest
+	AuthorityGrants                  map[string]NativeAuthorityGrant
+	ToolPermits                      map[string]ToolAuthorizationPermit
+	DeliveredAudits                  map[uint64]AuditEvent
+	WireInvocations                  map[string]nativeWireInvocation
+	ScopeWrittenAt                   map[nativeScopeKey]int64
+	Retired                          map[string]nativeRetiredInvocation
+}
+
+// nativeRetiredInvocation is the payload-free record left behind when an
+// invocation's records are pruned. While it exists the invocation cannot be
+// provisioned again, so a replay cannot dispatch it a second time.
+type nativeRetiredInvocation struct {
+	RetiredAtUnixNano int64
+	// Unsettled is true when the records were pruned at the unsettled deadline
+	// without a settled outcome.
+	Unsettled bool
+}
+
+type nativeRepositoryWireV3 struct {
 	Protocol                         string
 	ObjectID                         string
 	Effects                          map[string]Effect
@@ -93,12 +135,14 @@ type nativeRepositoryState struct {
 	WireInvocations map[string]nativeWireInvocation
 	// ScopeWrittenAt is the native time of each turn fence's latest write.
 	ScopeWrittenAt map[scopeKey]int64
+	// Retired holds the pruned invocations that may not be provisioned again.
+	Retired map[string]nativeRetiredInvocation
 }
 
 func newNativeState(repository *MemoryRepository) *nativeRepositoryState {
 	return &nativeRepositoryState{Repository: repository, AuthorityGrants: make(map[string]NativeAuthorityGrant),
 		ToolPermits: make(map[string]ToolAuthorizationPermit), DeliveredAudits: make(map[uint64]AuditEvent), WireInvocations: make(map[string]nativeWireInvocation),
-		ScopeWrittenAt: make(map[scopeKey]int64)}
+		ScopeWrittenAt: make(map[scopeKey]int64), Retired: make(map[string]nativeRetiredInvocation)}
 }
 
 func nativeScope(key scopeKey) nativeScopeKey {
@@ -257,6 +301,28 @@ func validateNativeWire(w nativeRepositoryWire, objectID string, maximumRecords 
 			return errNativeState
 		}
 	}
+	// A retired invocation has no record that could still act for it.
+	for key, retired := range w.Retired {
+		var invocation identity.ID
+		if invocation.UnmarshalText([]byte(key)) != nil || invocation.Kind() != identity.Invocation || invocation.String() != key || retired.RetiredAtUnixNano <= 0 {
+			return errNativeState
+		}
+		if _, found := w.Effects[key]; found {
+			return errNativeState
+		}
+	}
+	if len(w.Retired) != 0 {
+		for _, grant := range w.AuthorityGrants {
+			if _, retired := w.Retired[grant.Scope.InvocationID.String()]; retired {
+				return errNativeState
+			}
+		}
+		for _, invocation := range w.WireInvocations {
+			if _, retired := w.Retired[invocation.Scope.InvocationID.String()]; retired {
+				return errNativeState
+			}
+		}
+	}
 	return nil
 }
 
@@ -272,6 +338,7 @@ func encodeNativeState(state *nativeRepositoryState, objectID string, maximumRec
 	for key, written := range state.ScopeWrittenAt {
 		w.ScopeWrittenAt[nativeScope(key)] = written
 	}
+	w.Retired = state.Retired
 	if err := validateNativeWire(w, objectID, maximumRecords); err != nil {
 		return nil, err
 	}
@@ -300,12 +367,19 @@ func decodeNativeState(encoded []byte, objectID string, maximumRecords, maximumB
 	}
 	var w nativeRepositoryWire
 	members, _ := value.(canonical.Map)
-	if protocol, _ := members["Protocol"].(canonical.Bytes); bytes.Equal(protocol, []byte(nativeRepositoryProtocolV2)) {
-		var legacy nativeRepositoryWireV2
-		if nativeDecodeValue(value, reflect.ValueOf(&legacy).Elem()) != nil {
+	protocol, _ := members["Protocol"].(canonical.Bytes)
+	var legacy reflect.Value
+	switch string(protocol) {
+	case nativeRepositoryProtocolV2:
+		legacy = reflect.New(reflect.TypeOf(nativeRepositoryWireV2{})).Elem()
+	case nativeRepositoryProtocolV3:
+		legacy = reflect.New(reflect.TypeOf(nativeRepositoryWireV3{})).Elem()
+	}
+	if legacy.IsValid() {
+		if nativeDecodeValue(value, legacy) != nil {
 			return nil, errNativeState
 		}
-		rebuiltValue, err := nativeEncodeValue(reflect.ValueOf(legacy))
+		rebuiltValue, err := nativeEncodeValue(legacy)
 		if err != nil {
 			return nil, errNativeState
 		}
@@ -313,11 +387,14 @@ func decodeNativeState(encoded []byte, objectID string, maximumRecords, maximumB
 		if err != nil || !bytes.Equal(encoded, rebuilt) {
 			return nil, errNativeState
 		}
-		from, to := reflect.ValueOf(legacy), reflect.ValueOf(&w).Elem()
-		for i := 0; i < from.NumField(); i++ {
-			to.FieldByName(from.Type().Field(i).Name).Set(from.Field(i))
+		to := reflect.ValueOf(&w).Elem()
+		for i := 0; i < legacy.NumField(); i++ {
+			to.FieldByName(legacy.Type().Field(i).Name).Set(legacy.Field(i))
 		}
-		w.Protocol, w.ScopeWrittenAt = nativeRepositoryProtocol, make(map[nativeScopeKey]int64)
+		w.Protocol, w.Retired = nativeRepositoryProtocol, make(map[string]nativeRetiredInvocation)
+		if w.ScopeWrittenAt == nil {
+			w.ScopeWrittenAt = make(map[nativeScopeKey]int64)
+		}
 		if validateNativeWire(w, objectID, maximumRecords) != nil {
 			return nil, errNativeState
 		}
@@ -336,7 +413,7 @@ func decodeNativeState(encoded []byte, objectID string, maximumRecords, maximumB
 
 func nativeStateFromWire(w nativeRepositoryWire) *nativeRepositoryState {
 	state := &nativeRepositoryState{Repository: localRepository(w), PolicyDigest: w.PolicyDigest, AuthorityGrants: w.AuthorityGrants, ToolPermits: w.ToolPermits,
-		DeliveredAudits: w.DeliveredAudits, WireInvocations: w.WireInvocations, ScopeWrittenAt: make(map[scopeKey]int64, len(w.ScopeWrittenAt))}
+		DeliveredAudits: w.DeliveredAudits, WireInvocations: w.WireInvocations, ScopeWrittenAt: make(map[scopeKey]int64, len(w.ScopeWrittenAt)), Retired: w.Retired}
 	for key, written := range w.ScopeWrittenAt {
 		state.ScopeWrittenAt[localScope(key)] = written
 	}

@@ -8,7 +8,7 @@ import type {
 
 import { PiRuntimeError } from "./errors.ts";
 import {
-  PI_EXECUTION_PROTOCOL, sameExecutionBinding, snapshotExecutionBinding,
+  PI_EXECUTION_PROTOCOL, PI_EXECUTION_STEP_BUDGET_MS, sameExecutionBinding, snapshotExecutionBinding,
   snapshotExecutionReply, snapshotExecutionRequest,
   type PiExecutionBinding, type PiExecutionReply, type PiExecutionRequest,
   type PiExecutionTransport,
@@ -18,6 +18,7 @@ import { boundedIdentifier, boundedProtocolValue, exactRecord } from "./validati
 const unavailable = () => new PiRuntimeError("ENGINE_POISONED", "Pi execution proxy is invalid or unavailable");
 const done = (): IteratorResult<AgentEvent> => ({ done: true, value: undefined });
 const maximumActiveExecutions = 64;
+const maximumStepBudgetMs = 600_000;
 
 async function checkedEvent(input: AgentEvent, predecessor: AgentCheckpoint): Promise<AgentEvent> {
   const value = input as unknown as Record<string, unknown>;
@@ -157,18 +158,27 @@ class ProxyIterator implements AsyncIterableIterator<AgentEvent> {
 /** Trusted host-side execution port. This neither authorizes broker effects nor
  * proves remote isolate termination. An ambiguous exchange requires a fresh
  * independently constructed composition; retries never advance this iterator.
+ *
+ * timeoutMs bounds a control exchange (start, resume, close, abort) and local
+ * validation. A pull spans one engine step in the worker, which has its own
+ * wall-clock budget (stepBudgetMs, by default the one the execution entrypoint
+ * uses) and ends an overdue step with a STEP_TIMEOUT boundary. A pull therefore
+ * gets stepBudgetMs + timeoutMs: the engine reports its own timeout first, and
+ * only a worker that does not answer at all poisons this proxy.
  */
 export class PiExecutionProxy implements AgentEngine {
   readonly #binding: PiExecutionBinding;
   readonly #exchange: PiExecutionTransport["exchange"];
   readonly #timeoutMs: number;
+  readonly #pullTimeoutMs: number;
   readonly #active = new Map<string, ProxyIterator>();
   readonly #pending = new Set<ReturnType<typeof Promise.withResolvers<never>>>();
   #poisoned = false;
 
-  constructor(config: { readonly binding: PiExecutionBinding; readonly transport: PiExecutionTransport; readonly timeoutMs?: number }) {
+  constructor(config: { readonly binding: PiExecutionBinding; readonly transport: PiExecutionTransport; readonly timeoutMs?: number;
+    readonly stepBudgetMs?: number }) {
     try {
-      const value = exactRecord(config, ["binding", "transport"], ["timeoutMs"], "execution.proxy", "INVALID_CONFIGURATION");
+      const value = exactRecord(config, ["binding", "transport"], ["timeoutMs", "stepBudgetMs"], "execution.proxy", "INVALID_CONFIGURATION");
       this.#binding = snapshotExecutionBinding(value.binding);
       const transport = value.transport as PiExecutionTransport;
       const exchange = transport?.exchange;
@@ -177,6 +187,9 @@ export class PiExecutionProxy implements AgentEngine {
       const timeout = value.timeoutMs ?? 5_000;
       if (typeof timeout !== "number" || !Number.isSafeInteger(timeout) || timeout < 1 || timeout > 30_000) throw unavailable();
       this.#timeoutMs = timeout;
+      const stepBudget = value.stepBudgetMs ?? PI_EXECUTION_STEP_BUDGET_MS;
+      if (typeof stepBudget !== "number" || !Number.isSafeInteger(stepBudget) || stepBudget < 1 || stepBudget > maximumStepBudgetMs) throw unavailable();
+      this.#pullTimeoutMs = stepBudget + timeout;
     } catch { throw new PiRuntimeError("INVALID_CONFIGURATION", "Pi execution proxy configuration is invalid"); }
   }
 
@@ -217,13 +230,13 @@ export class PiExecutionProxy implements AgentEngine {
           this.#active.set(initial.turnId, iterator);
         },
         release: (iterator) => { if (this.#active.get(initial.turnId) === iterator) this.#active.delete(initial.turnId); },
-        exchange: (request) => this.#request(request), validate: (work) => this.#bounded(work), fail: () => this.#poison(),
+        exchange: (request) => this.#request(request), validate: (work) => this.#bounded(this.#timeoutMs, work), fail: () => this.#poison(),
       });
     } catch { throw this.#poisoned ? unavailable() : new PiRuntimeError("INVALID_CONTEXT", "Pi execution context is invalid"); }
   }
 
   async #request(request: PiExecutionRequest): Promise<PiExecutionReply> {
-    return this.#bounded(async () => {
+    return this.#bounded(request.operation === "pull" ? this.#pullTimeoutMs : this.#timeoutMs, async () => {
       const reply = snapshotExecutionReply(await this.#exchange(snapshotExecutionRequest(request)));
       if (!sameExecutionBinding(reply.binding, request.binding) || reply.turnId !== request.turnId ||
           reply.executionId !== request.executionId || reply.operation !== request.operation || reply.sequence !== request.sequence) throw unavailable();
@@ -231,12 +244,12 @@ export class PiExecutionProxy implements AgentEngine {
     });
   }
 
-  async #bounded<T>(work: () => Promise<T>): Promise<T> {
+  async #bounded<T>(timeoutMs: number, work: () => Promise<T>): Promise<T> {
     if (this.#poisoned) throw unavailable();
     const timeout = Promise.withResolvers<never>();
     const canceled = Promise.withResolvers<never>();
     this.#pending.add(canceled);
-    const timer = setTimeout(() => timeout.reject(unavailable()), this.#timeoutMs);
+    const timer = setTimeout(() => timeout.reject(unavailable()), timeoutMs);
     try {
       return await Promise.race([Promise.resolve().then(() => {
         if (this.#poisoned) throw unavailable();

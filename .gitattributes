@@ -1,3 +1,20 @@
+# Every text file is stored and checked out with LF, on every platform.
+# Pinned digests (the workerd fixture bundle, the descriptor set, the Unicode
+# tables, golden fixtures) cover file bytes, so a CRLF checkout under
+# core.autocrlf=true would make them fail on Windows.
+* text=auto eol=lf
+api/descriptors/*.pb binary
+
+# Generated files: collapsed in diffs and left out of language statistics.
+# Regenerate them as docs/testing.md describes; do not edit them by hand.
+api/generated/** linguist-generated
+api/descriptors/** linguist-generated
+internal/canonical/unicode15_table.go linguist-generated
+packages/protocol-types/src/unicode15-table.ts linguist-generated
+packages/protocol-types/src/unicode15-stream-safe-table.ts linguist-generated
+internal/conformance/workerd/fixture/pi-worker.mjs linguist-generated
+workers/state-app/worker-configuration.d.ts linguist-generated
+
 workers/state-app/worker-configuration.d.ts -whitespace
 
 # Deployment artifacts are consumed by Linux tooling (docker build, helm,
