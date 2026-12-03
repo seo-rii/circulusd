@@ -19727,6 +19727,186 @@ function normalizePiAgentCoreSettlement(value, request) {
   };
 }
 
+// workers/pi-runtime/src/tool-schema-pattern.ts
+var MAXIMUM_TOOL_SCHEMA_PATTERN_LENGTH = 1024;
+var MAXIMUM_NESTED_REPEAT_WAYS = 1e5;
+var dataKeywords = /* @__PURE__ */ new Set(["const", "enum", "default", "examples"]);
+function unsafe(reason) {
+  throw new Error(reason);
+}
+function parseQuantifier(pattern, index3) {
+  const character = pattern[index3];
+  let max;
+  let end;
+  if (character === "*" || character === "+") {
+    max = Number.POSITIVE_INFINITY;
+    end = index3 + 1;
+  } else if (character === "?") {
+    max = 1;
+    end = index3 + 1;
+  } else if (character === "{") {
+    const match = /^\{(\d+)(,(\d*))?\}/.exec(pattern.slice(index3));
+    if (match === null) return void 0;
+    const minimum = Number(match[1]);
+    max = match[2] === void 0 ? minimum : match[3] === "" ? Number.POSITIVE_INFINITY : Number(match[3]);
+    end = index3 + match[0].length;
+  } else {
+    return void 0;
+  }
+  if (pattern[end] === "?") end += 1;
+  return { max, end };
+}
+function groupRepeat(frame) {
+  let repeat = 1;
+  for (const branch of [...frame.branches, frame.elements]) {
+    for (const element of branch) repeat = Math.max(repeat, element.repeat);
+  }
+  return repeat;
+}
+function hasDistinctLiteralHeads(frame) {
+  const first = /* @__PURE__ */ new Set();
+  for (const branch of [...frame.branches, frame.elements]) {
+    const head = branch[0];
+    if (head === void 0 || head.literal === void 0 || head.repeat !== 1) return false;
+    if (first.has(head.literal)) return false;
+    first.add(head.literal);
+  }
+  return true;
+}
+function isDelimited(frame) {
+  if (frame.branches.length > 0 || frame.elements.length === 0) return false;
+  const first = frame.elements[0];
+  const last = frame.elements[frame.elements.length - 1];
+  const delimiter = first.repeat === 1 && first.literal !== void 0 ? first.literal : last.repeat === 1 && last.literal !== void 0 ? last.literal : void 0;
+  if (delimiter === void 0) return false;
+  return frame.elements.every((element) => element.repeat === 1 || element.atom !== void 0 && !new RegExp(`^(?:${element.atom})$`, "u").test(delimiter));
+}
+function lintToolSchemaPattern(pattern) {
+  if (pattern.length > MAXIMUM_TOOL_SCHEMA_PATTERN_LENGTH) unsafe("pattern is too long");
+  try {
+    new RegExp(pattern, "u");
+  } catch {
+    unsafe("pattern is not a valid Unicode-mode regular expression");
+  }
+  const stack = [{ elements: [], branches: [] }];
+  const top = () => stack[stack.length - 1];
+  let index3 = 0;
+  while (index3 < pattern.length) {
+    const start = index3;
+    const character = pattern[index3];
+    let element;
+    if (character === "\\") {
+      const next = pattern[index3 + 1] ?? "";
+      if (/[1-9]/.test(next) || next === "k" && pattern[index3 + 2] === "<") unsafe("pattern uses a backreference");
+      if ((next === "p" || next === "P" || next === "u") && pattern[index3 + 2] === "{") {
+        index3 = pattern.indexOf("}", index3) + 1;
+      } else if (next === "u") {
+        index3 += 6;
+      } else if (next === "x") {
+        index3 += 4;
+      } else if (next === "c") {
+        index3 += 3;
+      } else {
+        index3 += 2;
+      }
+      const literal = index3 === start + 2 && !/[0-9A-Za-z]/.test(next) ? next : void 0;
+      element = { repeat: 1, atom: pattern.slice(start, index3), ...literal === void 0 ? {} : { literal } };
+    } else if (character === "[") {
+      index3 += 1;
+      while (index3 < pattern.length && pattern[index3] !== "]") index3 += pattern[index3] === "\\" ? 2 : 1;
+      index3 += 1;
+      element = { repeat: 1, atom: pattern.slice(start, index3) };
+    } else if (character === "(") {
+      if (pattern.startsWith("(?<", index3) && pattern[index3 + 3] !== "=" && pattern[index3 + 3] !== "!") {
+        index3 = pattern.indexOf(">", index3) + 1;
+      } else if (pattern[index3 + 1] === "?") {
+        index3 += pattern[index3 + 2] === "<" ? 4 : 3;
+      } else {
+        index3 += 1;
+      }
+      stack.push({ elements: [], branches: [] });
+      continue;
+    } else if (character === ")") {
+      const group = stack.pop();
+      index3 += 1;
+      element = { repeat: groupRepeat(group), group };
+    } else if (character === "|") {
+      const frame = top();
+      frame.branches.push(frame.elements.splice(0));
+      index3 += 1;
+      continue;
+    } else if (character === "^" || character === "$") {
+      index3 += 1;
+      continue;
+    } else {
+      const codePoint = pattern.codePointAt(index3);
+      index3 += codePoint > 65535 ? 2 : 1;
+      const atom = pattern.slice(start, index3);
+      element = character === "." ? { repeat: 1, atom } : { repeat: 1, atom, literal: atom };
+    }
+    const quantifier = parseQuantifier(pattern, index3);
+    if (quantifier !== void 0) {
+      index3 = quantifier.end;
+      const inner = element.repeat;
+      if (quantifier.max > 1) {
+        const group = element.group;
+        if (inner > 1 && !(group !== void 0 && isDelimited(group))) {
+          if (!Number.isFinite(inner) || !Number.isFinite(quantifier.max)) {
+            unsafe("pattern nests a repetition inside an unbounded repetition");
+          }
+          if (inner ** quantifier.max > MAXIMUM_NESTED_REPEAT_WAYS) unsafe("pattern nests repetitions too deeply");
+        }
+        if (group !== void 0 && group.branches.length > 0 && !hasDistinctLiteralHeads(group)) {
+          unsafe("pattern repeats an alternation whose branches may overlap");
+        }
+      }
+      element = { repeat: inner * Math.max(quantifier.max, 1), ...element.atom === void 0 ? {} : { atom: element.atom } };
+    }
+    top().elements.push(element);
+  }
+}
+var schemaMapKeywords = /* @__PURE__ */ new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
+function findUnsafeSchemaPattern(schema4) {
+  const pending = [
+    { value: schema4, path: "", map: false }
+  ];
+  while (pending.length > 0) {
+    const { value, path, map: map2 } = pending.pop();
+    if (value === null || typeof value !== "object") continue;
+    if (Array.isArray(value)) {
+      value.forEach((item, index3) => pending.push({ value: item, path: `${path}/${index3}`, map: false }));
+      continue;
+    }
+    for (const [key, child] of Object.entries(value)) {
+      const childPath = `${path}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`;
+      if (map2) {
+        pending.push({ value: child, path: childPath, map: false });
+        continue;
+      }
+      if (dataKeywords.has(key)) continue;
+      if (key === "pattern" && typeof child === "string") {
+        try {
+          lintToolSchemaPattern(child);
+        } catch {
+          return childPath;
+        }
+        continue;
+      }
+      if (key === "patternProperties" && child !== null && typeof child === "object" && !Array.isArray(child)) {
+        for (const property of Object.keys(child)) {
+          try {
+            lintToolSchemaPattern(property);
+          } catch {
+            return childPath;
+          }
+        }
+      }
+      pending.push({ value: child, path: childPath, map: schemaMapKeywords.has(key) });
+    }
+  }
+  return void 0;
+}
+
 // workers/pi-runtime/src/pi-agent-core-adapter.ts
 var PI_AGENT_CORE_PACKAGE_VERSION = "0.84.3";
 var PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2;
@@ -19888,6 +20068,14 @@ function createPiAgentCoreFactory(configuration) {
       throw new PiRuntimeError(
         "INVALID_CONFIGURATION",
         `piAgentCore.configuration.tools[${index3}].parameters is not JSON`
+      );
+    }
+    const unsafePattern = findUnsafeSchemaPattern(parameters);
+    if (unsafePattern !== void 0) {
+      throw new PiRuntimeError(
+        "INVALID_CONFIGURATION",
+        `piAgentCore.configuration.tools[${index3}].parameters has a pattern that can backtrack excessively`,
+        { cause: new Error(`schema location ${unsafePattern}`) }
       );
     }
     toolNames.add(toolRecord.name);
