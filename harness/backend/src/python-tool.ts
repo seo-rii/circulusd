@@ -268,6 +268,13 @@ function preparePythonSource(code: string): string {
         print('note: the code arrived on a single line with literal "\\\\n" escapes; they were converted to real newlines before running.', flush=True)
     # Tracebacks read source lines from here; an entry without an mtime is never re-read from disk.
     linecache.cache[filename] = (len(compiled), None, compiled.splitlines(True), filename)
+    # Before 3.13 the default excepthook is C code that reads source lines
+    # from the file on disk, never from linecache; the traceback module
+    # reads linecache. A hook the user code installs still replaces this one.
+    import sys
+    if sys.version_info < (3, 13) and sys.excepthook is sys.__excepthook__:
+        import traceback
+        sys.excepthook = traceback.print_exception
     # Keep the user's __main__ module and globals, without helper bindings.
     del globals()["__circulusd_prepare_python"]
     return body

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -215,6 +215,9 @@ test("a traceback from repaired one-line code quotes the user's line, not the re
   const host = new HostPythonExecutor(interpreter!);
   const call = context();
   try {
+    // A file of the same name in the working directory must not be quoted either.
+    await mkdir(sessionWorkspace(call.sessionId), { recursive: true });
+    await writeFile(join(sessionWorkspace(call.sessionId), "script.py"), "decoy line 1\ndecoy line 2\ndecoy line 3\n");
     // The third line of the wrapper is the base64 payload; the third line of the user's code raises.
     const result = await executeTool([createPythonTool(host)], "python", {
       code: String.raw`import os\n# ${"x".repeat(2_000)}\nraise ValueError("boom")\nprint(1)`,
@@ -223,7 +226,7 @@ test("a traceback from repaired one-line code quotes the user's line, not the re
     assert.match(result.text, /File "script\.py", line 3/);
     assert.match(result.text, /raise ValueError\("boom"\)/);
     assert.match(result.text, /ValueError: boom/);
-    assert.doesNotMatch(result.text, /b64decode/);
+    assert.doesNotMatch(result.text, /b64decode|decoy/);
   } finally {
     await host.closeSession(call.sessionId);
   }
