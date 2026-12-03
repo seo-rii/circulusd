@@ -58,10 +58,11 @@ func (validator *configurationSchemaValidator) Validate(value any) (err error) {
 
 type boundedSchemaRegexp struct {
 	regexp *regexp2.Regexp
+	source string
 	owner  *compiledConfigurationSchema
 }
 
-func (expression *boundedSchemaRegexp) String() string { return expression.regexp.String() }
+func (expression *boundedSchemaRegexp) String() string { return expression.source }
 
 func (expression *boundedSchemaRegexp) MatchString(value string) bool {
 	if !expression.owner.deadline.IsZero() && time.Now().After(expression.owner.deadline) {
@@ -186,12 +187,115 @@ func (compiled *compiledConfigurationSchema) compileRegexp(pattern string) (json
 			return nil, fmt.Errorf("unsupported non-ECMAScript group syntax")
 		}
 	}
-	expression, err := regexp2.Compile(pattern, regexp2.ECMAScript|regexp2.Unicode, regexp2.OptionMaxBacktrackingStackSize(200_000))
+	expression, err := regexp2.Compile(
+		portableECMAScriptPattern(pattern), regexp2.ECMAScript|regexp2.Unicode,
+		regexp2.OptionMaxBacktrackingStackSize(200_000),
+	)
 	if err != nil {
 		return nil, err
 	}
 	expression.MatchTimeout = 100 * time.Millisecond
-	return &boundedSchemaRegexp{regexp: expression, owner: compiled}, nil
+	return &boundedSchemaRegexp{regexp: expression, source: pattern, owner: compiled}, nil
+}
+
+const (
+	// ECMAScript's \w, which \b and \B test on both sides, is ASCII-only.
+	// regexp2 counts every Unicode letter as a word character for \b.
+	ecmaScriptWordBoundary    = `(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))`
+	ecmaScriptNonWordBoundary = `(?:(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_])(?![A-Za-z0-9_]))`
+	// Without the s flag, ECMAScript's . excludes all four line terminators.
+	// regexp2 excludes only \n and \r.
+	ecmaScriptDot = `[^\n\r\u2028\u2029]`
+)
+
+// portableECMAScriptPattern rewrites the constructs on which regexp2 differs
+// from ECMAScript Unicode mode (the u flag Ajv compiles patterns with), so a
+// configuration matches the same way on both sides: . outside a class and
+// outside an s modifier group, \b and \B outside a class, and a surrogate
+// pair written as two \uXXXX escapes, which ECMAScript reads as one code
+// point. The pattern has already passed the Unicode-mode syntax check, so
+// every escape is well formed and capture group numbers are unchanged.
+func portableECMAScriptPattern(pattern string) string {
+	var portable strings.Builder
+	inClass := false
+	dotAll := []bool{false}
+	for index := 0; index < len(pattern); index++ {
+		character := pattern[index]
+		if character == '\\' && index+1 < len(pattern) {
+			if high, low, found := surrogatePairEscape(pattern[index:]); found {
+				portable.WriteString(`\u{` + strconv.FormatInt(int64(utf16Decode(high, low)), 16) + `}`)
+				index += len(`\uD83D\uDE00`) - 1
+				continue
+			}
+			switch {
+			case pattern[index+1] == 'b' && !inClass:
+				portable.WriteString(ecmaScriptWordBoundary)
+			case pattern[index+1] == 'B' && !inClass:
+				portable.WriteString(ecmaScriptNonWordBoundary)
+			default:
+				portable.WriteString(pattern[index : index+2])
+			}
+			index++
+			continue
+		}
+		switch {
+		case inClass:
+			inClass = character != ']'
+		case character == '[':
+			inClass = true
+		case character == '.':
+			if !dotAll[len(dotAll)-1] {
+				portable.WriteString(ecmaScriptDot)
+				continue
+			}
+		case character == '(':
+			dotAll = append(dotAll, modifierGroupDotAll(pattern[index+1:], dotAll[len(dotAll)-1]))
+		case character == ')':
+			if len(dotAll) > 1 {
+				dotAll = dotAll[:len(dotAll)-1]
+			}
+		}
+		portable.WriteByte(character)
+	}
+	return portable.String()
+}
+
+// modifierGroupDotAll returns whether . matches line terminators inside the
+// group whose text follows its opening parenthesis.
+func modifierGroupDotAll(group string, inherited bool) bool {
+	if !strings.HasPrefix(group, "?") {
+		return inherited
+	}
+	end := strings.IndexByte(group, ':')
+	if end < 0 || strings.Trim(group[1:end], "ims-") != "" {
+		return inherited
+	}
+	enabled, disabled, _ := strings.Cut(group[1:end], "-")
+	switch {
+	case strings.ContainsRune(enabled, 's'):
+		return true
+	case strings.ContainsRune(disabled, 's'):
+		return false
+	}
+	return inherited
+}
+
+// surrogatePairEscape reports whether text starts with \uHHHH\uHHHH naming a
+// high and a low surrogate.
+func surrogatePairEscape(text string) (uint64, uint64, bool) {
+	if len(text) < 12 || text[0] != '\\' || text[1] != 'u' || text[6] != '\\' || text[7] != 'u' {
+		return 0, 0, false
+	}
+	high, highErr := strconv.ParseUint(text[2:6], 16, 16)
+	low, lowErr := strconv.ParseUint(text[8:12], 16, 16)
+	if highErr != nil || lowErr != nil || high < 0xd800 || high > 0xdbff || low < 0xdc00 || low > 0xdfff {
+		return 0, 0, false
+	}
+	return high, low, true
+}
+
+func utf16Decode(high uint64, low uint64) rune {
+	return rune((high-0xd800)<<10|(low-0xdc00)) + 0x10000
 }
 
 // checkUnicodeModeEscape allows only the escapes that ECMAScript accepts in
