@@ -286,6 +286,29 @@ func TestListenServerRefusesTheNoIDSocketGroup(t *testing.T) {
 	}
 }
 
+// TestListenServerRefusesPeerUIDsThatNameNoOnePrincipal: SO_PEERCRED reports
+// 65534 for any peer whose UID is unmapped in the server's user namespace,
+// and 4294967295 is the kernel's "no ID" value.
+func TestListenServerRefusesPeerUIDsThatNameNoOnePrincipal(t *testing.T) {
+	for _, config := range []ServerConfig{
+		{AllowedUIDs: []uint32{uint32(os.Getuid()), 65534}},
+		{AllowedUIDs: []uint32{math.MaxUint32}},
+		{PeerUIDAuthorities: []PeerUIDAuthority{{UID: 65534, Peer: v1.ProtocolPeer_PROTOCOL_PEER_PLATFORMCTL}}},
+		{PeerUIDAuthorities: []PeerUIDAuthority{{UID: math.MaxUint32, Peer: v1.ProtocolPeer_PROTOCOL_PEER_PLATFORMD}}},
+	} {
+		path := testSocketPath(t)
+		config.SocketPath = path
+		server, err := ListenServer(config)
+		if err == nil {
+			_ = server.Close()
+			t.Fatalf("ListenServer(%+v) accepted a peer UID that names no one principal", config)
+		}
+		if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
+			t.Fatalf("refused ListenServer() created the socket: %v", statErr)
+		}
+	}
+}
+
 func TestListenServerRefusesSocketGroupItCannotSet(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root may give the socket any group")

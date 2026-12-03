@@ -4662,7 +4662,9 @@ socket parent를 daemon별 디렉터리(각 daemon 소유, group/other 쓰기 �
 authority는 `(UID, ProtocolPeer)` pair로 표현한다. 기존 independent allowlist compatibility
 경로도 남아 있지만 multi-UID/multi-role Cartesian product가 생기는 구성은 거부한다. 두
 shell은 `PLATFORMD`와 `PLATFORMCTL` 권한을 각각 명시적으로 설정하고, 한 UID에 두 role을
-주는 설정은 development 편의일 뿐 service isolation 증거가 아니다.
+주는 설정은 development 편의일 뿐 service isolation 증거가 아니다. 커널의 "no ID" 값
+`4294967295`와, user namespace에 mapping이 없는 모든 peer가 `SO_PEERCRED`에서 보이는 overflow
+UID `65534`는 한 주체를 가리키지 않으므로 어떤 control server도 authority UID로 받지 않는다.
 
 handshake는 protocol 1.0, descriptor digest, 최대 1 MiB message/frame, client role과 nonce를
 검증하고, 응답의 configured server role을 nonce transcript에 결속한다. client는 endpoint별

@@ -202,6 +202,11 @@ func ListenServer(config ServerConfig) (*Server, error) {
 	if len(allowedUIDs) == 0 {
 		return nil, fmt.Errorf("controlrpc: peer authority list must not be empty")
 	}
+	for uid := range allowedUIDs {
+		if !AllowablePeerUID(uid) {
+			return nil, fmt.Errorf("controlrpc: peer UID %d cannot identify one principal", uid)
+		}
+	}
 
 	capabilities, err := cloneCapabilities(config.Capabilities)
 	if err != nil {
