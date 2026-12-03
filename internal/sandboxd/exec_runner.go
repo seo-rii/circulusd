@@ -17,7 +17,9 @@ import (
 // toolBaseEnvironment is the fixed environment every tool process starts
 // with. It matches the variables the NsJail launch plan gives sandboxd
 // (PATH, HOME on the per-sandbox scratch tmpfs, TMPDIR) plus a UTF-8 locale
-// that needs no generated locale data. Entries are sorted by name.
+// that needs no generated locale data. Entries are sorted by name. A sandbox
+// that differs from that plan overrides entries through
+// Config.ToolEnvironment; sandboxd does so for HOME when /scratch is absent.
 var toolBaseEnvironment = []string{
 	"HOME=/scratch",
 	"LANG=C.UTF-8",
