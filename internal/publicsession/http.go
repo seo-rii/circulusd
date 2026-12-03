@@ -12,6 +12,7 @@ import (
 	"path"
 	"reflect"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/identity"
@@ -173,8 +174,11 @@ func (handler *HTTPHandler) createTurn(response http.ResponseWriter, request *ht
 		)
 		return
 	}
-	mediaType, _, err := mime.ParseMediaType(contentTypes[0])
-	if err != nil || mediaType != "application/json" {
+	// application/json is UTF-8 (RFC 8259 §8.1). A charset parameter naming
+	// any other encoding is an unsupported media type, not a malformed body.
+	mediaType, parameters, err := mime.ParseMediaType(contentTypes[0])
+	charset, hasCharset := parameters["charset"]
+	if err != nil || mediaType != "application/json" || (hasCharset && !strings.EqualFold(charset, "utf-8")) {
 		writeHTTPError(
 			response, http.StatusUnsupportedMediaType, "invalid_argument", "UNSUPPORTED_MEDIA_TYPE",
 			"the request Content-Type must be application/json", false,
@@ -328,8 +332,7 @@ func (handler *HTTPHandler) replayEvents(response http.ResponseWriter, request *
 		)
 		return
 	}
-	accepts := request.Header.Values("Accept")
-	if len(accepts) != 1 || accepts[0] != "text/event-stream" {
+	if !acceptsEventStream(request.Header.Values("Accept")) {
 		writeHTTPError(
 			response, http.StatusNotAcceptable, "invalid_argument", "SSE_ACCEPT_REQUIRED",
 			"the request Accept header must be text/event-stream", false,
@@ -468,6 +471,28 @@ func WriteServiceError(response http.ResponseWriter, err error) {
 	}
 }
 
+// acceptsEventStream reports whether the Accept field lists text/event-stream
+// with a non-zero quality. Other ranges may be listed too; a wildcard alone
+// does not select the event stream.
+func acceptsEventStream(fields []string) bool {
+	for _, field := range fields {
+		for _, element := range strings.Split(field, ",") {
+			mediaType, parameters, err := mime.ParseMediaType(strings.TrimSpace(element))
+			if err != nil || mediaType != "text/event-stream" {
+				continue
+			}
+			quality, ok := parameters["q"]
+			if !ok {
+				return true
+			}
+			if value, err := strconv.ParseFloat(quality, 64); err == nil && value > 0 && value <= 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func writeHTTPError(
 	response http.ResponseWriter,
 	status int,
@@ -485,6 +510,10 @@ func writeHTTPError(
 			requestID = "req_FALLBACK"
 		}
 		response.Header().Set("X-Request-ID", requestID)
+	}
+	if status == http.StatusUnauthorized {
+		// RFC 9110 §11.6.1: a 401 names the scheme the client must use.
+		response.Header().Set("WWW-Authenticate", "Bearer")
 	}
 	writeJSON(response, status, struct {
 		APIVersion string `json:"apiVersion"`
