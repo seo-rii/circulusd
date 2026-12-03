@@ -29,6 +29,7 @@ import {
   Session,
   SessionStore,
   type DurableEvent,
+  type SessionEvent,
   type TranscriptEntry,
 } from "../src/session.ts";
 import {
@@ -209,6 +210,23 @@ test("mock provider drives the circulusd engine through model -> tool -> model -
   assert.equal(second.status, "completed");
   const secondModelStart = session.events.filter((event) => event.type === "model.started").at(-1) as DurableEvent;
   assert.equal((secondModelStart.data as { historyInjected: number }).historyInjected, 2);
+});
+
+test("a tool's output reaches the event stream once, in tool.completed", async () => {
+  const { runtime, digest } = testRuntime();
+  const session = new Session(digest);
+  const streamed: SessionEvent[] = [];
+  session.subscribe((event) => streamed.push(event));
+  await runTurn(session, session.beginTurn("12*(3+4) 계산해줘"), runtime);
+
+  const completed = streamed.find((event) => event.type === "tool.completed");
+  assert.ok(completed !== undefined);
+  const { toolCallId } = completed.data as { toolCallId: string };
+  const carryingOutput = streamed
+    .filter((event) => (event.data as { toolCallId?: string; text?: string }).toolCallId === toolCallId)
+    .filter((event) => (event.data as { text?: string }).text !== undefined)
+    .map((event) => event.type);
+  assert.deepEqual(carryingOutput, ["tool.completed"]);
 });
 
 test("fractional tool arguments reach execution and subsequent provider context as numbers", async () => {

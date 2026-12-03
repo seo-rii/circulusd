@@ -147,7 +147,7 @@ DELETE /v1/sessions/{id}                             -> 204
 ```
 
 SSE 이벤트: `turn.accepted`, `checkpoint`, `model.started`, `model.thinking`(ephemeral), `model.delta`(ephemeral), `model.settled`,
-`tool.started`, `tool.stdout`(ephemeral), `tool.completed`, `turn.completed` / `turn.failed` / `turn.aborted`.
+`tool.started`, `tool.completed`(도구 출력 전체 포함), `turn.completed` / `turn.failed` / `turn.aborted`.
 durable 이벤트에만 `id:` 가 붙고, 재접속 시 `Last-Event-ID` 이후만 다시 보냅니다.
 
 ## 알아둘 것
