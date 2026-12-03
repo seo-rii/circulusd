@@ -1147,7 +1147,7 @@ describe("SessionHost durable event driving", () => {
     expect(engine.aborts).toEqual([]);
   });
 
-  it("admits the same turn identifier concurrently on independent engines", async () => {
+  it("admits the same turn identifier concurrently in independent sessions", async () => {
     const firstEngine = new SequenceEngine([
       { type: "turn_complete", checkpoint: { sequence: 1 }, result: { engine: "first" } },
     ]);
@@ -1165,16 +1165,20 @@ describe("SessionHost durable event driving", () => {
     const options = {
       turnId: "turn-shared-local-name",
       authority: new Uint8Array([1]),
-      checkpoint: { sequence: 0 },
       ephemeralSink: new RecordingSink(),
       maximumEvents: 1,
     } as const;
 
-    const first = host.startTurn(firstEngine, { ...options, committer: firstCommit });
+    const first = host.startTurn(firstEngine, {
+      ...options,
+      checkpoint: { sessionId: "sess-first", sequence: 0 },
+      committer: firstCommit,
+    });
     await firstCommitStarted.promise;
     await expect(
       host.startTurn(secondEngine, {
         ...options,
+        checkpoint: { sessionId: "sess-second", sequence: 0 },
         committer: { commit: async () => undefined },
       }),
     ).resolves.toMatchObject({
@@ -1185,6 +1189,157 @@ describe("SessionHost durable event driving", () => {
     await expect(first).resolves.toMatchObject({
       boundary: { type: "turn_complete", result: { engine: "first" } },
     });
+  });
+
+  it("rejects a second engine driving the same session turn concurrently", async () => {
+    const firstEngine = new SequenceEngine([
+      { type: "turn_complete", checkpoint: { sequence: 1 }, result: { engine: "first" } },
+    ]);
+    // A fresh stub for the same isolate, or a reloaded composition, is a new
+    // engine object. It must not drive a turn that is already being driven.
+    const secondEngine = new SequenceEngine([
+      { type: "turn_complete", checkpoint: { sequence: 1 }, result: { engine: "second" } },
+    ]);
+    const firstCommit = new GatedCommitter();
+    const firstCommitStarted = Promise.withResolvers<void>();
+    firstCommit.started = () => firstCommitStarted.resolve();
+    const host = new SessionHost({
+      loader: new FakeLoader(),
+      verifier: new FakeVerifier(),
+      bindings: bindings("same-session-turn"),
+    });
+    const options = {
+      turnId: "turn-same-session",
+      authority: new Uint8Array([1]),
+      checkpoint: { sessionId: "sess-shared", sequence: 0 },
+      ephemeralSink: new RecordingSink(),
+      maximumEvents: 1,
+    } as const;
+
+    const first = host.startTurn(firstEngine, { ...options, committer: firstCommit });
+    await firstCommitStarted.promise;
+    await expect(
+      host.startTurn(secondEngine, { ...options, committer: { commit: async () => undefined } }),
+    ).rejects.toMatchObject({ code: "INVALID_TURN" });
+    expect(secondEngine.pulls).toBe(0);
+
+    firstCommit.release?.();
+    await expect(first).resolves.toMatchObject({
+      boundary: { type: "turn_complete", result: { engine: "first" } },
+    });
+    await expect(
+      host.startTurn(secondEngine, { ...options, committer: { commit: async () => undefined } }),
+    ).resolves.toMatchObject({ boundary: { type: "turn_complete", result: { engine: "second" } } });
+  });
+
+  it("bounds the wait for the next engine event and still aborts the turn", async () => {
+    const aborts: string[] = [];
+    const engine: AgentEngine = {
+      startTurn: () => ({
+        [Symbol.asyncIterator]: () => ({ next: () => new Promise<never>(() => {}) }),
+      }),
+      resumeTurn: () => {
+        throw new Error("unused");
+      },
+      abortTurn: async (turnId) => {
+        aborts.push(turnId);
+      },
+    };
+    const host = new SessionHost({
+      loader: new FakeLoader(),
+      verifier: new FakeVerifier(),
+      bindings: bindings("engine-event-deadline"),
+      limits: { maximumEngineEventWaitMs: 1_000 },
+    });
+    vi.useFakeTimers();
+    try {
+      const drive = host.startTurn(engine, {
+        turnId: "turn-engine-silent",
+        authority: new Uint8Array([1]),
+        checkpoint: { sequence: 0 },
+        committer: { commit: async () => undefined },
+        ephemeralSink: new RecordingSink(),
+        maximumEvents: 1,
+      });
+      let settled = false;
+      void drive.then(() => { settled = true; }, () => { settled = true; });
+      const assertion = expect(drive).rejects.toMatchObject({ code: "ENGINE_TIMEOUT" });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await assertion;
+      expect(aborts).toEqual(["turn-engine-silent"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports a failed drive and releases the turn when abortTurn never answers", async () => {
+    let abortCalls = 0;
+    const engine = new SequenceEngine([
+      { type: "turn_complete", checkpoint: { sequence: 1 }, result: {} },
+    ]);
+    engine.abortTurn = () => {
+      abortCalls += 1;
+      return new Promise<never>(() => {});
+    };
+    const host = new SessionHost({
+      loader: new FakeLoader(),
+      verifier: new FakeVerifier(),
+      bindings: bindings("abort-deadline"),
+      limits: { maximumAbortWaitMs: 500 },
+    });
+    const options = {
+      turnId: "turn-abort-silent",
+      authority: new Uint8Array([1]),
+      checkpoint: { sessionId: "sess-abort", sequence: 0 },
+      ephemeralSink: new RecordingSink(),
+      maximumEvents: 1,
+    } as const;
+    vi.useFakeTimers();
+    try {
+      const drive = host.startTurn(engine, {
+        ...options,
+        committer: {
+          commit: async () => {
+            throw new Error("durable store unavailable");
+          },
+        },
+      });
+      let settled = false;
+      void drive.then(() => { settled = true; }, () => { settled = true; });
+      const assertion = expect(drive).rejects.toMatchObject({ code: "DURABLE_COMMIT_FAILED" });
+      await vi.advanceTimersByTimeAsync(499);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await assertion;
+      expect(abortCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    // The retry is admitted: the unanswered abort did not keep the turn.
+    await expect(
+      host.startTurn(new SequenceEngine([
+        { type: "turn_complete", checkpoint: { sequence: 1 }, result: { retried: true } },
+      ]), { ...options, committer: { commit: async () => undefined } }),
+    ).resolves.toMatchObject({ boundary: { type: "turn_complete", result: { retried: true } } });
+  });
+
+  it("rejects invalid engine wait and abort deadlines", () => {
+    for (const limits of [
+      { maximumEngineEventWaitMs: 0 },
+      { maximumEngineEventWaitMs: 2_147_483_648 },
+      { maximumEngineEventWaitMs: 1.5 },
+      { maximumAbortWaitMs: -1 },
+      { maximumAbortWaitMs: Number.POSITIVE_INFINITY },
+    ]) {
+      expect(() => new SessionHost({
+        loader: new FakeLoader(),
+        verifier: new FakeVerifier(),
+        bindings: bindings("invalid-deadline"),
+        limits,
+      })).toThrow("all SessionHost limits must be positive");
+    }
   });
 
   it("snapshots the admitted turn identity before caller mutation", async () => {

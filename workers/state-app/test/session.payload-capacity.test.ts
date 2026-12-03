@@ -282,39 +282,38 @@ describe("SessionCell admitted payload capacity", () => {
     expect(restored.every((entry) => entry === 0)).toBe(true);
   });
 
-  it("refuses further effect growth before dispatch while preserving reserved abort capacity", async () => {
+  it("keeps the active turn's progress and abort capacity when the queue is full", async () => {
     const f = await fixture();
     const reservationBound = Math.floor(
       SESSION_STATE_MAX_ENCODED_ITEMS / SESSION_TURN_COMPLETION_RESERVE_ITEMS,
     ) + 1;
     const admitted = await admitUpTo(f, reservationBound);
     expect(admitted.length, "the live-turn reservation must bound pending work").toBeLessThan(reservationBound);
-    const before = await f.read();
-    const revision = f.storage.durableRevision;
+    // Queued admissions leave the active turn room for its next effect.
+    let state = await f.read();
     const request = {
       service: "model" as const, operation: "complete", replayPolicy: "safe" as const,
       payload: { prompt: "small" },
     };
-    await expect(f.execute({
-      kind: "commit_engine_step", commandId: "prepare-over-capacity",
-      expectedEventSequence: before.eventSequence, turnId: before.activeTurn!.turnId,
-      fence: f.fence(before), transactionTime: 200, consumedSettlementEffectId: null,
-      effectIdentity: { effectId: "effect-over-capacity", invocationId: "invocation-over-capacity" },
+    await f.execute({
+      kind: "commit_engine_step", commandId: "prepare-at-full-queue",
+      expectedEventSequence: state.eventSequence, turnId: state.activeTurn!.turnId,
+      fence: f.fence(state), transactionTime: 200, consumedSettlementEffectId: null,
+      effectIdentity: { effectId: "effect-at-full-queue", invocationId: "invocation-at-full-queue" },
       step: {
-        kind: "effect_request", checkpoint: await f.checkpoint(before),
+        kind: "effect_request", checkpoint: await f.checkpoint(state),
         request: { ...request, requestDigest: await effectRequestDigest(request) },
       },
-    })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
-    expect(f.storage.durableRevision).toBe(revision);
-    expect(await f.read()).toEqual(before);
+    });
+    state = await f.read();
+    expect(state.effects).toMatchObject([{ effectId: "effect-at-full-queue", phase: "prepared" }]);
     await f.execute({
-      kind: "request_abort", commandId: "abort-at-capacity", expectedEventSequence: before.eventSequence,
-      turnId: before.activeTurn!.turnId, fence: f.fence(before), transactionTime: 200, reason: "cancelled",
+      kind: "request_abort", commandId: "abort-at-capacity", expectedEventSequence: state.eventSequence,
+      turnId: state.activeTurn!.turnId, fence: f.fence(state), transactionTime: 200, reason: "cancelled",
     });
     const after = await f.read();
-    expect(after.terminalTurns[0]).toMatchObject({ turnId: admitted[0], status: "aborted" });
-    expect(after.activeTurn?.turnId).toBe(admitted[1]);
-    expect(after.effects).toEqual([]);
+    expect(after.activeTurn).toMatchObject({ turnId: admitted[0], abortRequested: true });
+    expect(after.queuedTurns).toHaveLength(admitted.length - 1);
   }, 60_000);
 
   it("covers maximum identifier and error metadata within each released recovery reservation", async () => {

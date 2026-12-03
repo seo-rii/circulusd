@@ -112,9 +112,9 @@ func openRootKeyFile(path string, expectedOwnerUID uint32) (*pinnedRootKeyFile, 
 			}
 			continue
 		}
-		if !trustedRootKeyFile(status, expectedOwnerUID) {
+		if problem := rootKeyFileProblem(status, expectedOwnerUID); problem != "" {
 			_ = unix.Close(currentDescriptor)
-			return nil, fmt.Errorf("%w: credential file type, owner, mode, link count, or size is unsafe", ErrInvalidCredentialFile)
+			return nil, fmt.Errorf("%w: %s", ErrInvalidCredentialFile, problem)
 		}
 		file := os.NewFile(uintptr(currentDescriptor), "state-app-root-key")
 		if file == nil {
@@ -146,6 +146,15 @@ func readPinnedRootKey(pinned *pinnedRootKeyFile) ([]byte, error) {
 	var after unix.Stat_t
 	if err := unix.Fstat(int(pinned.file.Fd()), &after); err != nil || !sameCredentialFileStatus(pinned.status, after) {
 		return nil, fmt.Errorf("%w: credential file changed while it was read", ErrInvalidCredentialFile)
+	}
+	// The format stays exact (no trailing newline, see
+	// docs/reference/state-app-credentials.md); these checks only say which
+	// rule a file breaks, without disclosing its contents.
+	if encoded[len(encoded)-1] == '\n' {
+		return nil, fmt.Errorf("%w: credential file ends with a newline; write the key without one (openssl rand -hex 32 | tr -d '\\n')", ErrInvalidCredentialFile)
+	}
+	if len(encoded)%2 != 0 {
+		return nil, fmt.Errorf("%w: credential has an odd number of hexadecimal digits", ErrInvalidCredentialFile)
 	}
 	for _, character := range encoded {
 		if character != byte(unicode.ToLower(rune(character))) ||
@@ -184,12 +193,25 @@ func trustedCredentialDirectory(status unix.Stat_t, expectedOwnerUID uint32) boo
 	return status.Uid == 0 && status.Mode&unix.S_ISVTX != 0
 }
 
-func trustedRootKeyFile(status unix.Stat_t, expectedOwnerUID uint32) bool {
+// rootKeyFileProblem names the first rule the opened file breaks, or returns
+// "" for a file that may hold a root key. A size one byte too large or odd is
+// left to readPinnedRootKey, which can tell a trailing newline from an odd
+// number of digits.
+func rootKeyFileProblem(status unix.Stat_t, expectedOwnerUID uint32) string {
 	permissions := status.Mode & 0o7777
-	return status.Mode&unix.S_IFMT == unix.S_IFREG && status.Nlink == 1 &&
-		status.Uid == expectedOwnerUID && (permissions == 0o400 || permissions == 0o600) &&
-		status.Size >= minimumEncodedRootKeyBytes && status.Size <= maximumEncodedRootKeyBytes &&
-		status.Size%2 == 0
+	switch {
+	case status.Mode&unix.S_IFMT != unix.S_IFREG:
+		return "credential path is not a regular file"
+	case status.Nlink != 1:
+		return "credential file has more than one hard link"
+	case status.Uid != expectedOwnerUID:
+		return "credential file is not owned by the service user"
+	case permissions != 0o400 && permissions != 0o600:
+		return fmt.Sprintf("credential file mode is %04o; it must be 0400 or 0600", permissions)
+	case status.Size < minimumEncodedRootKeyBytes || status.Size > maximumEncodedRootKeyBytes+1:
+		return fmt.Sprintf("credential file holds %d bytes; a key is %d to %d hexadecimal digits", status.Size, minimumEncodedRootKeyBytes, maximumEncodedRootKeyBytes)
+	}
+	return ""
 }
 
 func sameCredentialFileStatus(before, after unix.Stat_t) bool {

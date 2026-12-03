@@ -30,6 +30,10 @@ var (
 	ErrInvalidResponse         = errors.New("celld bridge: invalid response")
 	ErrUnauthenticatedResponse = errors.New("celld bridge: unauthenticated response")
 	ErrUnavailable             = errors.New("celld bridge: qualified native source unavailable")
+	// The native kernel read the object and found its stored records invalid.
+	// Nothing was committed, and repeating the request cannot succeed until the
+	// object is repaired, so this is never reported as ErrUnavailable.
+	ErrCorruptState = errors.New("celld bridge: native object state is corrupt")
 	// Only an authenticated, definitely not committed revision conflict may
 	// trigger another evaluation of a deterministic transaction callback.
 	ErrSnapshotConflict = errors.New("celld bridge: snapshot changed before commit")

@@ -177,7 +177,7 @@ func TestInjectedProbeFailsClosedOnInvalidProtocolEvidence(t *testing.T) {
 				t.Fatalf("BuildProbe() error = %v", err)
 			}
 			result := probe.Run(context.Background())
-			if result.Status != conformance.Fail || result.Reason != "daemon protocol evidence is invalid: platformd" {
+			if result.Status != conformance.Fail || result.Reason != "daemon protocol evidence is invalid: platformd, agentd, executord" {
 				t.Fatalf("result = %+v, want generic FAIL", result)
 			}
 			assertNoSensitiveReason(t, result.Reason)
@@ -232,7 +232,7 @@ func TestInjectedProbeClassifiesCancellationTimeoutAndQueryFailureWithoutDetails
 			query: func(context.Context, Endpoint) (*v1.GetCapabilitiesResponse, error) {
 				return nil, context.Canceled
 			},
-			wantStatus: conformance.Fail, wantReason: "daemon protocol verification failed: platformd",
+			wantStatus: conformance.Fail, wantReason: "daemon protocol verification failed: platformd, agentd, executord",
 		},
 		{
 			name: "probe timeout", ctx: context.Background, timeout: 5 * time.Millisecond,
@@ -240,28 +240,28 @@ func TestInjectedProbeClassifiesCancellationTimeoutAndQueryFailureWithoutDetails
 				<-ctx.Done()
 				return nil, ctx.Err()
 			},
-			wantStatus: conformance.Unavailable, wantReason: "daemon protocol probe timed out: platformd",
+			wantStatus: conformance.Unavailable, wantReason: "daemon protocol probe timed out: platformd, agentd, executord",
 		},
 		{
 			name: "missing endpoint", ctx: context.Background, timeout: time.Second,
 			query: func(context.Context, Endpoint) (*v1.GetCapabilitiesResponse, error) {
 				return nil, os.ErrNotExist
 			},
-			wantStatus: conformance.Unavailable, wantReason: "daemon protocol endpoint is unavailable: platformd",
+			wantStatus: conformance.Unavailable, wantReason: "daemon protocol endpoint is unavailable: platformd, agentd, executord",
 		},
 		{
 			name: "local authority contradiction", ctx: context.Background, timeout: time.Second,
 			query: func(context.Context, Endpoint) (*v1.GetCapabilitiesResponse, error) {
 				return nil, errors.New("secret socket path and peer details")
 			},
-			wantStatus: conformance.Fail, wantReason: "daemon protocol verification failed: platformd",
+			wantStatus: conformance.Fail, wantReason: "daemon protocol verification failed: platformd, agentd, executord",
 		},
 		{
 			name: "authenticated protocol mismatch", ctx: context.Background, timeout: time.Second,
 			query: func(context.Context, Endpoint) (*v1.GetCapabilitiesResponse, error) {
 				return nil, connect.NewError(connect.CodeDataLoss, errors.New("secret peer transcript"))
 			},
-			wantStatus: conformance.Fail, wantReason: "daemon protocol verification failed: platformd",
+			wantStatus: conformance.Fail, wantReason: "daemon protocol verification failed: platformd, agentd, executord",
 		},
 	}
 
@@ -336,6 +336,89 @@ func TestInjectedProbeReasonNamesTheFailingEndpoint(t *testing.T) {
 			}
 			assertNoSensitiveReason(t, result.Reason)
 		})
+	}
+}
+
+// One report must show the state of all three daemons: a failing endpoint
+// does not hide the ones after it, and a verification failure anywhere makes
+// the result FAIL even when another daemon is merely unreachable.
+func TestInjectedProbeReportsEveryFailingEndpoint(t *testing.T) {
+	tests := []struct {
+		name       string
+		failures   map[string]error
+		wantStatus conformance.Status
+		wantReason string
+	}{
+		{
+			name:       "first unreachable, last refused",
+			failures:   map[string]error{Platformd: os.ErrNotExist, Executord: connect.NewError(connect.CodePermissionDenied, errors.New("secret peer transcript"))},
+			wantStatus: conformance.Fail,
+			wantReason: "daemon protocol endpoint is unavailable: platformd; daemon protocol verification failed: executord",
+		},
+		{
+			name:       "two unreachable",
+			failures:   map[string]error{Agentd: os.ErrNotExist, Executord: os.ErrNotExist},
+			wantStatus: conformance.Unavailable,
+			wantReason: "daemon protocol endpoint is unavailable: agentd, executord",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var queried []string
+			probe, err := BuildProbe(Config{
+				Endpoints: testEndpoints(),
+				Timeout:   time.Second,
+				Query: func(_ context.Context, endpoint Endpoint) (*v1.GetCapabilitiesResponse, error) {
+					queried = append(queried, endpoint.Name)
+					if failure := test.failures[endpoint.Name]; failure != nil {
+						return nil, failure
+					}
+					return testCapabilitiesResponse(endpoint.Name), nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("BuildProbe() error = %v", err)
+			}
+			result := probe.Run(context.Background())
+			if want := []string{Platformd, Agentd, Executord}; !slices.Equal(queried, want) {
+				t.Fatalf("queried endpoints = %v, want %v", queried, want)
+			}
+			if result.Status != test.wantStatus || result.Reason != test.wantReason {
+				t.Fatalf("result = %+v, want %s/%q", result, test.wantStatus, test.wantReason)
+			}
+			assertNoSensitiveReason(t, result.Reason)
+			if len(result.Evidence.ArtifactReferences) != 0 {
+				t.Fatalf("failure evidence = %+v, want no descriptor artifacts", result.Evidence)
+			}
+		})
+	}
+}
+
+// Once the shared budget is spent the remaining daemons are reported as not
+// reached in time, without another query.
+func TestInjectedProbeStopsQueryingWhenTheSharedBudgetIsSpent(t *testing.T) {
+	var queried []string
+	probe, err := BuildProbe(Config{
+		Endpoints: testEndpoints(),
+		Timeout:   5 * time.Millisecond,
+		Query: func(ctx context.Context, endpoint Endpoint) (*v1.GetCapabilitiesResponse, error) {
+			queried = append(queried, endpoint.Name)
+			if endpoint.Name == Agentd {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return testCapabilitiesResponse(endpoint.Name), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildProbe() error = %v", err)
+	}
+	result := probe.Run(context.Background())
+	if want := []string{Platformd, Agentd}; !slices.Equal(queried, want) {
+		t.Fatalf("queried endpoints = %v, want %v", queried, want)
+	}
+	if result.Status != conformance.Unavailable || result.Reason != "daemon protocol probe timed out: agentd, executord" {
+		t.Fatalf("result = %+v", result)
 	}
 }
 

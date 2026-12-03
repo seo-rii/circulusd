@@ -43,9 +43,14 @@ type LeaseRenewer interface {
 	RenewTurnLease(context.Context, stateappbroker.RenewTurnLeaseCommand) (stateappbroker.TurnLeaseRenewal, error)
 }
 
-// Clock abstracts time so lease scheduling is testable without sleeping.
+// Clock abstracts time so lease scheduling is testable without sleeping. Now
+// is the host wall clock; it is read once per turn, to place the owner's lease
+// expiry on the host's timeline. Everything after that is scheduled on
+// Monotonic, the time since a fixed origin, which a wall-clock step (a manual
+// correction, an NTP jump) does not move.
 type Clock interface {
 	Now() time.Time
+	Monotonic() time.Duration
 	NewTimer(time.Duration) Timer
 }
 
@@ -56,7 +61,13 @@ type Timer interface {
 
 type systemClock struct{}
 
+// monotonicOrigin carries the runtime's monotonic reading, so time.Since on it
+// is unaffected by wall-clock steps.
+var monotonicOrigin = time.Now()
+
 func (systemClock) Now() time.Time { return time.Now() }
+
+func (systemClock) Monotonic() time.Duration { return time.Since(monotonicOrigin) }
 
 func (systemClock) NewTimer(delay time.Duration) Timer { return systemTimer{time.NewTimer(delay)} }
 
@@ -66,7 +77,10 @@ func (timer systemTimer) C() <-chan time.Time { return timer.timer.C }
 
 func (timer systemTimer) Stop() bool { return timer.timer.Stop() }
 
-const defaultRetryInterval = time.Second
+const (
+	defaultRetryInterval = time.Second
+	defaultRenewTimeout  = 10 * time.Second
+)
 
 type Config struct {
 	Renewer LeaseRenewer
@@ -78,6 +92,10 @@ type Config struct {
 	// RetryInterval separates attempts after a transient renewal failure. It
 	// defaults to one second and never delays a retry past the lease expiry.
 	RetryInterval time.Duration
+	// RenewTimeout bounds one renewal call. A call that takes longer is
+	// cancelled and retried with the same command, so one stalled call does
+	// not use up the rest of the lease. It defaults to ten seconds.
+	RenewTimeout time.Duration
 }
 
 // Lease is the lease an active turn executes under, as read from the owner's
@@ -96,6 +114,7 @@ type Runner struct {
 	clock         Clock
 	jitter        func(time.Duration) time.Duration
 	retryInterval time.Duration
+	renewTimeout  time.Duration
 
 	mu      sync.Mutex
 	running map[identity.ID]*runningTurn
@@ -107,10 +126,10 @@ type runningTurn struct {
 }
 
 func NewRunner(config Config) (*Runner, error) {
-	if isNil(config.Renewer) || config.RetryInterval < 0 {
+	if isNil(config.Renewer) || config.RetryInterval < 0 || config.RenewTimeout < 0 {
 		return nil, ErrInvalidConfig
 	}
-	runner := &Runner{renewer: config.Renewer, clock: config.Clock, jitter: config.Jitter, retryInterval: config.RetryInterval, running: map[identity.ID]*runningTurn{}}
+	runner := &Runner{renewer: config.Renewer, clock: config.Clock, jitter: config.Jitter, retryInterval: config.RetryInterval, renewTimeout: config.RenewTimeout, running: map[identity.ID]*runningTurn{}}
 	if isNil(runner.clock) {
 		runner.clock = systemClock{}
 	}
@@ -124,6 +143,9 @@ func NewRunner(config Config) (*Runner, error) {
 	}
 	if runner.retryInterval == 0 {
 		runner.retryInterval = defaultRetryInterval
+	}
+	if runner.renewTimeout == 0 {
+		runner.renewTimeout = defaultRenewTimeout
 	}
 	return runner, nil
 }
@@ -212,21 +234,33 @@ type renewalResult struct {
 
 // keep renews the lease until ctx ends, and calls lost once the lease can no
 // longer be kept. Only one renewal is in flight; it is awaited before return.
+//
+// The owner's lease expiry is an instant on the owner's clock. It is placed on
+// the host's monotonic timeline once, from the host wall clock at the start of
+// the turn. Every renewal then moves that local expiry by exactly as much as
+// the owner moved its own, so a later step of the host wall clock neither
+// delays a renewal past the owner's expiry nor ends a live lease early.
 func (runner *Runner) keep(ctx context.Context, lease Lease, nonce string, lost context.CancelCauseFunc) {
-	now := runner.clock.Now()
-	expiresAt := lease.ExpiresAt
+	wallStart, start := runner.clock.Now(), runner.clock.Monotonic()
+	ownerExpiresAt := lease.ExpiresAt
+	// expiry is the lease expiry as a reading of the monotonic clock.
+	expiry := start + ownerExpiresAt.Sub(wallStart)
 	var wallClockDeadline time.Time
-	expiry := runner.clock.NewTimer(expiresAt.Sub(now))
-	renew := runner.clock.NewTimer(runner.renewDelay(now, expiresAt))
-	callCtx, cancelCall := context.WithCancel(ctx)
+	expiryTimer := runner.clock.NewTimer(expiry - start)
+	renew := runner.clock.NewTimer(runner.renewDelayFor(expiry - start))
 	results := make(chan renewalResult, 1)
 	inFlight := false
+	// The renewal call in flight, bounded by its own timeout.
+	var callCtx context.Context
+	var cancelCall context.CancelFunc
 	defer func() {
-		expiry.Stop()
+		expiryTimer.Stop()
 		if renew != nil {
 			renew.Stop()
 		}
-		cancelCall()
+		if cancelCall != nil {
+			cancelCall()
+		}
 		if inFlight {
 			<-results
 		}
@@ -243,9 +277,9 @@ func (runner *Runner) keep(ctx context.Context, lease Lease, nonce string, lost 
 		select {
 		case <-ctx.Done():
 			return
-		case <-expiry.C():
+		case <-expiryTimer.C():
 			reason := broker.ErrLeaseExpired
-			if !wallClockDeadline.IsZero() && !expiresAt.Before(wallClockDeadline) {
+			if !wallClockDeadline.IsZero() && !ownerExpiresAt.Before(wallClockDeadline) {
 				reason = ErrWallClockExceeded
 			}
 			lost(fmt.Errorf("%w: %w", ErrLeaseLost, reason))
@@ -257,28 +291,39 @@ func (runner *Runner) keep(ctx context.Context, lease Lease, nonce string, lost 
 				pending = &stateappbroker.RenewTurnLeaseCommand{
 					TurnID: lease.TurnID, Generations: lease.Generations,
 					OperationKey: "turn-lease-renew:" + nonce + ":" + strconv.FormatUint(sequence, 10),
-					Now:          runner.clock.Now().Truncate(time.Millisecond),
+					// The wall clock as read at the start of the turn plus the
+					// time since: consistent with the lease placement above.
+					Now: wallStart.Add(runner.clock.Monotonic() - start).Truncate(time.Millisecond),
 				}
 			}
 			command := *pending
+			// The call timeout guards I/O, so it runs on real time whatever
+			// Clock schedules the lease.
+			call, cancel := context.WithTimeout(ctx, runner.renewTimeout)
+			callCtx, cancelCall = call, cancel
 			inFlight = true
 			go func() {
-				renewal, err := runner.renewer.RenewTurnLease(callCtx, command)
+				renewal, err := runner.renewer.RenewTurnLease(call, command)
 				results <- renewalResult{renewal: renewal, err: err}
 			}()
 		case result := <-results:
 			inFlight = false
+			// A call that ran into its own timeout says nothing about the
+			// lease: the same command is sent again.
+			callTimedOut := errors.Is(callCtx.Err(), context.DeadlineExceeded)
+			cancelCall()
+			callCtx, cancelCall = nil, nil
 			if ctx.Err() != nil {
 				return
 			}
-			now := runner.clock.Now()
+			now := runner.clock.Monotonic()
 			if result.err != nil {
-				if !retryableRenewal(result.err) {
+				if !callTimedOut && !retryableRenewal(result.err) {
 					lost(fmt.Errorf("%w: %w", ErrLeaseLost, result.err))
 					return
 				}
 				delay := runner.retryInterval
-				if remaining := expiresAt.Sub(now); delay >= remaining {
+				if remaining := expiry - now; delay >= remaining {
 					delay = remaining / 2
 				}
 				renew = runner.clock.NewTimer(delay)
@@ -286,21 +331,27 @@ func (runner *Runner) keep(ctx context.Context, lease Lease, nonce string, lost 
 			}
 			pending = nil
 			renewal := result.renewal
-			if renewal.TurnID != lease.TurnID || renewal.Generations != lease.Generations || !renewal.LeaseExpiresAt.After(now) || renewal.LeaseExpiresAt.After(renewal.WallClockDeadline) {
+			if renewal.TurnID != lease.TurnID || renewal.Generations != lease.Generations || renewal.LeaseExpiresAt.After(renewal.WallClockDeadline) {
 				lost(fmt.Errorf("%w: %w", ErrLeaseLost, broker.ErrFenceMismatch))
 				return
 			}
 			wallClockDeadline = renewal.WallClockDeadline
 			// The owner never shortens a lease; an older receipt cannot either.
-			if renewal.LeaseExpiresAt.After(expiresAt) {
-				expiresAt = renewal.LeaseExpiresAt
-				expiry.Stop()
-				expiry = runner.clock.NewTimer(expiresAt.Sub(now))
+			if extension := renewal.LeaseExpiresAt.Sub(ownerExpiresAt); extension > 0 {
+				ownerExpiresAt = renewal.LeaseExpiresAt
+				expiry += extension
+				expiryTimer.Stop()
+				expiryTimer = runner.clock.NewTimer(expiry - now)
+			}
+			if expiry <= now {
+				// The receipt leaves no live lease to execute under.
+				lost(fmt.Errorf("%w: %w", ErrLeaseLost, broker.ErrFenceMismatch))
+				return
 			}
 			// A lease at its wall-clock deadline cannot be extended; the expiry
 			// timer ends the turn there.
-			if expiresAt.Before(wallClockDeadline) {
-				renew = runner.clock.NewTimer(runner.renewDelay(now, expiresAt))
+			if ownerExpiresAt.Before(wallClockDeadline) {
+				renew = runner.clock.NewTimer(runner.renewDelayFor(expiry - now))
 			}
 		}
 	}
@@ -309,7 +360,10 @@ func (runner *Runner) keep(ctx context.Context, lease Lease, nonce string, lost 
 // renewDelay schedules a renewal when a third of the remaining lease is left,
 // brought earlier by up to a sixth of it so hosts do not renew in lockstep.
 func (runner *Runner) renewDelay(now, expiresAt time.Time) time.Duration {
-	remaining := expiresAt.Sub(now)
+	return runner.renewDelayFor(expiresAt.Sub(now))
+}
+
+func (runner *Runner) renewDelayFor(remaining time.Duration) time.Duration {
 	if remaining <= 0 {
 		return 0
 	}

@@ -280,7 +280,8 @@ async function dispatchEffect(
       signal,
       effect: { requestDigest: request.requestDigest, replayPolicy: request.replayPolicy, operation: request.operation },
     });
-    session.emit("tool.stdout", turnId, { toolCallId, name, text: execution.text });
+    // The output travels once, in tool.completed. No ephemeral tool.stdout
+    // copy: it doubled every result on the wire and the UI never showed it.
     session.commit("tool.completed", turnId, {
       ...base,
       toolCallId,

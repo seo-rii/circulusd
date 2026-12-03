@@ -5,6 +5,7 @@ import type { PiAgentCoreModelConfiguration } from "@circulusd/pi-runtime";
 import {
   ModelProviderError,
   sanitizeAssistantMessage,
+  withoutUrlCredentials,
   type ModelCompletionInput,
   type ModelProvider,
   type ModelProviderDescription,
@@ -99,7 +100,7 @@ export class PiAiModelProvider implements ModelProvider {
       modelId: this.configuration.id,
       api: this.configuration.api,
       provider: this.configuration.provider,
-      baseUrl: this.#model.baseUrl,
+      baseUrl: withoutUrlCredentials(this.#model.baseUrl),
       streaming: true,
       apiKeyEnv: this.#options.apiKeyEnv,
       apiKeyPresent: Boolean(process.env[this.#options.apiKeyEnv]),

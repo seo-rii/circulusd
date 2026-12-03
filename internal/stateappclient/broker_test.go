@@ -110,7 +110,16 @@ func TestSessionBrokerSignedTransportAndInvalidUnion(t *testing.T) {
 			} else if err != nil || value.(canonical.Map)["marker"] != "read" {
 				t.Fatalf("result=%v err=%v", value, err)
 			}
-			for _, request := range []BrokerRequest{{Scope: scope, Operation: "session.execute", Body: canonical.Map{}}, {Scope: scope, Operation: "read-turn", Body: canonical.Map{"command": true}}, {Scope: scope, Operation: "lookup-operation", Body: canonical.Map{"kind": "dispatch", "operationKey": "x", "operationDigest": int64(1 << 54)}}} {
+			// Within the 9 MiB, depth 72 ingress envelope, beyond the 8 MiB, depth
+			// 64 request the Session cell parses.
+			var deep canonical.Value = "dispatch"
+			for range 66 {
+				deep = canonical.Array{deep}
+			}
+			oversized := canonical.Map{"kind": "dispatch", "operationKey": strings.Repeat("x", 8<<20), "operationDigest": "x"}
+			tooDeep := canonical.Map{"kind": deep, "operationKey": "x", "operationDigest": "x"}
+			for _, request := range []BrokerRequest{{Scope: scope, Operation: "session.execute", Body: canonical.Map{}}, {Scope: scope, Operation: "read-turn", Body: canonical.Map{"command": true}}, {Scope: scope, Operation: "lookup-operation", Body: canonical.Map{"kind": "dispatch", "operationKey": "x", "operationDigest": int64(1 << 54)}},
+				{Scope: scope, Operation: "lookup-operation", Body: tooDeep}, {Scope: scope, Operation: "lookup-operation", Body: oversized}} {
 				if _, err := client.ExecuteSessionBroker(context.Background(), request); !errors.Is(err, ErrInvalidRequest) {
 					t.Fatalf("invalid input got %v", err)
 				}
