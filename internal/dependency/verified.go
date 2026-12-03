@@ -44,6 +44,7 @@ var (
 	ErrInvalidDescriptor         = errors.New("dependency: invalid descriptor")
 	ErrUnverifiedDependency      = errors.New("dependency: unverified production dependency")
 	ErrEvidenceExpired           = errors.New("dependency: conformance evidence is stale or expired")
+	ErrEvidenceNotYetValid       = errors.New("dependency: conformance evidence is not yet valid (issued after this host's current time)")
 	ErrRequirementMismatch       = errors.New("dependency: production requirement mismatch")
 	ErrTransactionDomainMismatch = errors.New("dependency: transaction domain mismatch")
 
@@ -286,8 +287,8 @@ func VerifyDependency[T ProductionProbe](
 	}
 	// The probe may take up to its HTTP timeout, so the evidence must still be
 	// fresh when the dependency is accepted, not only when probing started.
-	if !verifier.evidenceFresh(evidence, requirements) {
-		return Verified[T]{}, ErrEvidenceExpired
+	if err := verifier.evidenceFresh(evidence, requirements); err != nil {
+		return Verified[T]{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return Verified[T]{}, err
@@ -368,8 +369,8 @@ func (verifier *Verifier) verifyEvidence(evidence Evidence, requirements Require
 	if !trusted || !ed25519.Verify(root, []byte(digest), evidence.Signature) {
 		return "", ErrUnverifiedDependency
 	}
-	if !verifier.evidenceFresh(evidence, requirements) {
-		return "", ErrEvidenceExpired
+	if err := verifier.evidenceFresh(evidence, requirements); err != nil {
+		return "", err
 	}
 	descriptor := evidence.Descriptor
 	if descriptor.BackendKind != BackendCelld || descriptor.DurabilityClass != DurabilityCrashRPOZero || !descriptor.ProductionEligible ||
@@ -382,10 +383,16 @@ func (verifier *Verifier) verifyEvidence(evidence Evidence, requirements Require
 	return digest, nil
 }
 
-func (verifier *Verifier) evidenceFresh(evidence Evidence, requirements Requirements) bool {
+func (verifier *Verifier) evidenceFresh(evidence Evidence, requirements Requirements) error {
 	now := verifier.clock().Unix()
-	return now >= evidence.IssuedAtUnix && now < evidence.ExpiresAtUnix &&
-		time.Duration(now-evidence.IssuedAtUnix)*time.Second <= requirements.MaximumEvidenceAge
+	if now < evidence.IssuedAtUnix {
+		return ErrEvidenceNotYetValid
+	}
+	if now >= evidence.ExpiresAtUnix ||
+		time.Duration(now-evidence.IssuedAtUnix)*time.Second > requirements.MaximumEvidenceAge {
+		return ErrEvidenceExpired
+	}
+	return nil
 }
 
 func EvidenceSigningDigest(evidence Evidence) (string, error) {

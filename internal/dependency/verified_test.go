@@ -681,3 +681,24 @@ func signEvidence(t *testing.T, evidence Evidence, privateKey ed25519.PrivateKey
 func testDigest(nibble string) string {
 	return "sha256:" + strings.Repeat(nibble, 64)
 }
+
+// Evidence issued after the verifier's current time points at a clock error,
+// not at stale evidence: regenerating the evidence would not help, so it must
+// not be reported as expired.
+func TestVerificationReportsFutureEvidenceAsNotYetValid(t *testing.T) {
+	t.Parallel()
+
+	fixture := newVerificationFixture(t, "state-domain-a")
+	fixture.evidence.IssuedAtUnix = fixture.now.Add(time.Minute).Unix()
+	fixture.evidence.ExpiresAtUnix = fixture.now.Add(time.Hour).Unix()
+	fixture.evidence = signEvidence(t, fixture.evidence, fixture.conformancePrivateKey)
+	probe := &signedProbe{descriptor: fixture.descriptor, privateKey: fixture.runtimePrivateKey}
+
+	_, err := VerifyDependency(context.Background(), fixture.verifier, probe, fixture.evidence, fixture.requirements())
+	if !errors.Is(err, ErrEvidenceNotYetValid) || errors.Is(err, ErrEvidenceExpired) {
+		t.Fatalf("VerifyDependency(future evidence) error = %v, want ErrEvidenceNotYetValid only", err)
+	}
+	if probe.calls.Load() != 0 {
+		t.Fatalf("ProbeProduction() calls = %d, want rejection before the probe", probe.calls.Load())
+	}
+}
