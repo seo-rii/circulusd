@@ -519,8 +519,11 @@ native-storage-cas-observe --config PATH --output PATH
 
 - `0`: observations retained.
 - `2`: usage error, invalid configuration or credentials, or unverifiable
-  provider responses (`UNAVAILABLE`).
-- `1`: the report could not be reserved or written (`FAIL`).
+  provider responses (`UNAVAILABLE`). No report is left behind.
+- `1`: the report could not be reserved or written, or the store answered but
+  did not enforce conditional writes (a stale write accepted, a refusal other
+  than 412, or not exactly one winner among 32 contenders); the facts of such a
+  violation are retained as evidence (`FAIL`).
 
 ## celld-storage-observe
 
