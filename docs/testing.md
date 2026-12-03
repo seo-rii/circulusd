@@ -30,7 +30,7 @@ pnpm install --frozen-lockfile
 | Fuzzing | `pnpm fuzz:list`, `pnpm fuzz` | See [`fuzzing.md`](fuzzing.md). |
 | TypeScript and harness tests | `pnpm test` | Every workspace package's `test` script. |
 | TypeScript type check | `pnpm check` | `tsc -p tsconfig.json` per package. |
-| Lint | `pnpm lint` | `oxlint --deny-warnings` over `packages`, `workers` and `harness`. |
+| Lint | `pnpm lint` | `oxlint --deny-warnings` over `packages`, `workers`, `harness` and `scripts`. |
 | API contract checker | `python3 api/proto/check_contract.py` | Needs `protoc` and the Python `protobuf` package. |
 | Contract checker tests | `python3 -m unittest api.proto.check_contract_test` | Run from the repository root. |
 | Script tests (Node) | `node --test scripts/tests/prepare-native-*.test.mjs scripts/tests/private-io.test.mjs scripts/tests/update-rpc-digests.test.mjs` | Needs `pnpm install` (esbuild). |
