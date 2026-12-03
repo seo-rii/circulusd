@@ -95,6 +95,33 @@ func lifecycleLimits() Limits {
 	}
 }
 
+// managerTestClock is a Manager clock that tests move by hand.
+type managerTestClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (clock *managerTestClock) set(now time.Time) {
+	clock.mu.Lock()
+	clock.now = now
+	clock.mu.Unlock()
+}
+
+func (clock *managerTestClock) read() time.Time {
+	clock.mu.Lock()
+	defer clock.mu.Unlock()
+	return clock.now
+}
+
+// useManagerClock replaces the Manager's clock before the first Acquire.
+func useManagerClock(manager *Manager, now time.Time) *managerTestClock {
+	clock := &managerTestClock{now: now}
+	manager.mu.Lock()
+	manager.now = clock.read
+	manager.mu.Unlock()
+	return clock
+}
+
 func waitForManagerShards(t *testing.T, manager *Manager, want int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -231,6 +258,7 @@ func TestManagerSweepForceRecyclesExpiredShardAfterDrainGrace(t *testing.T) {
 	launcher := &fakeLauncher{}
 	manager := mustManager(t, launcher, lifecycleLimits())
 	now := time.Unix(2_000_010_300, 0).UTC()
+	useManagerClock(manager, now)
 	request := baseRequest(t, "tenant-a", "expiring-session", 1, now)
 	placement := mustAcquire(t, manager, request)
 
@@ -267,6 +295,7 @@ func TestManagerSweepForceRecyclesOOMObservedShard(t *testing.T) {
 	launcher := &fakeLauncher{}
 	manager := mustManager(t, launcher, lifecycleLimits())
 	now := time.Unix(2_000_010_400, 0).UTC()
+	useManagerClock(manager, now)
 	placement := mustAcquire(t, manager, baseRequest(t, "tenant-a", "oom-session", 1, now))
 	spec := launcher.launchSpecs()[0]
 	if err := manager.Observe(ShardObservation{
@@ -295,6 +324,7 @@ func TestManagerSweepStopsEmptyExpiredShardWithoutAcquire(t *testing.T) {
 	launcher := &fakeLauncher{}
 	manager := mustManager(t, launcher, lifecycleLimits())
 	now := time.Unix(2_000_010_500, 0).UTC()
+	useManagerClock(manager, now)
 	request := baseRequest(t, "tenant-a", "idle-session", 1, now)
 	placement := mustAcquire(t, manager, request)
 	if err := manager.Release(context.Background(), ReleaseRequest{SessionID: request.SessionID, PlacementGeneration: 1}); err != nil {
@@ -316,6 +346,7 @@ func TestManagerRunSweeperUsesInjectedTicks(t *testing.T) {
 	launcher := &fakeLauncher{}
 	manager := mustManager(t, launcher, lifecycleLimits())
 	now := time.Unix(2_000_010_600, 0).UTC()
+	useManagerClock(manager, now)
 	mustAcquire(t, manager, baseRequest(t, "tenant-a", "ticked-session", 1, now))
 	ticks := make(chan time.Time)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -343,6 +374,7 @@ func TestManagerExpiredStopFailureInAnotherScopeDoesNotFailAcquire(t *testing.T)
 	launcher := &scopedStopLauncher{}
 	manager := mustManager(t, launcher, lifecycleLimits())
 	now := time.Unix(2_000_010_700, 0).UTC()
+	clock := useManagerClock(manager, now)
 	tenantRequest := baseRequest(t, "tenant-a", "tenant-scope-session", 1, now)
 	tenantRequest.Profile.ProcessScope = ScopeTenant
 	tenantRequest.TrustClass = TrustTenantReviewed
@@ -356,6 +388,7 @@ func TestManagerExpiredStopFailureInAnotherScopeDoesNotFailAcquire(t *testing.T)
 	launcher.mu.Unlock()
 
 	later := now.Add(2 * time.Hour)
+	clock.set(later)
 	shared := mustAcquire(t, manager, baseRequest(t, "tenant-b", "shared-scope-session", 1, later))
 	if shared.ShardID == tenantPlacement.ShardID {
 		t.Fatal("shared session reused the tenant shard")
@@ -384,6 +417,7 @@ func TestManagerExpiredStopFailureInSameScopeStillFailsAcquire(t *testing.T) {
 	launcher := &scopedStopLauncher{}
 	manager := mustManager(t, launcher, lifecycleLimits())
 	now := time.Unix(2_000_010_800, 0).UTC()
+	clock := useManagerClock(manager, now)
 	request := baseRequest(t, "tenant-a", "same-scope-session", 1, now)
 	mustAcquire(t, manager, request)
 	if err := manager.Release(context.Background(), ReleaseRequest{SessionID: request.SessionID, PlacementGeneration: 1}); err != nil {
@@ -393,7 +427,43 @@ func TestManagerExpiredStopFailureInSameScopeStillFailsAcquire(t *testing.T) {
 	launcher.failScope = launcher.processes[0].spec.ScopeKey
 	launcher.failRemaining = 1
 	launcher.mu.Unlock()
+	clock.set(now.Add(2 * time.Hour))
 	if _, err := manager.Acquire(context.Background(), baseRequest(t, "tenant-b", "same-scope-next", 1, now.Add(2*time.Hour))); !errors.Is(err, errScopedStop) {
 		t.Fatalf("Acquire(same scope after failed expired stop) error = %v, want %v", err, errScopedStop)
+	}
+}
+
+func TestManagerRequestClockDoesNotExpireShards(t *testing.T) {
+	t.Parallel()
+	launcher := &fakeLauncher{}
+	limits := lifecycleLimits()
+	limits.MaximumSessions = 1
+	manager := mustManager(t, launcher, limits)
+	now := time.Unix(2_000_010_900, 0).UTC()
+	useManagerClock(manager, now)
+	tenantRequest := baseRequest(t, "tenant-a", "clock-tenant", 1, now)
+	tenantRequest.Profile.ProcessScope = ScopeTenant
+	tenantRequest.TrustClass = TrustTenantReviewed
+	mustAcquire(t, manager, tenantRequest)
+	mustAcquire(t, manager, baseRequest(t, "tenant-b", "clock-shared-1", 1, now))
+	mustAcquire(t, manager, baseRequest(t, "tenant-c", "clock-shared-2", 1, now))
+
+	// One caller stamps its request two hours ahead. Its admission time is
+	// its own business; it must not age the node's shards.
+	skewed := mustAcquire(t, manager, baseRequest(t, "tenant-d", "clock-skewed", 1, now.Add(2*time.Hour)))
+	if !skewed.AdmittedAt.Equal(now.Add(2 * time.Hour)) {
+		t.Fatalf("AdmittedAt = %v, want the request's own time", skewed.AdmittedAt)
+	}
+	if snapshot := manager.Snapshot(); snapshot.DrainingShards != 0 || snapshot.Shards != 4 {
+		t.Fatalf("snapshot after a skewed request = %#v, want four shards and none draining", snapshot)
+	}
+	if specs := launcher.launchSpecs(); !specs[len(specs)-1].CreatedAt.Equal(now) {
+		t.Fatalf("CreatedAt = %v, want the Manager clock %v", specs[len(specs)-1].CreatedAt, now)
+	}
+	if err := manager.Sweep(context.Background(), now.Add(time.Minute)); err != nil {
+		t.Fatalf("Sweep() error = %v", err)
+	}
+	if _, stops := launcher.counts(); len(stops) != 0 {
+		t.Fatalf("stops = %#v, want none", stops)
 	}
 }
