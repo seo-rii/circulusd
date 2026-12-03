@@ -23,6 +23,21 @@ var (
 	ErrMarkedObjectMissing = errors.New("marked object is unavailable")
 )
 
+// DanglingMarksError reports root-export marks that name no usable object: the
+// guard is missing, deleting, or deleted. It matches ErrMarkedObjectMissing.
+// Sweep returns it together with the deletions of the tenants it did sweep.
+type DanglingMarksError struct {
+	// Keys is sorted by tenant and digest.
+	Keys []Key
+}
+
+func (failure *DanglingMarksError) Error() string {
+	return fmt.Sprintf("%v: %d mark(s), first %s in tenant %s; those tenants were not swept",
+		ErrMarkedObjectMissing, len(failure.Keys), failure.Keys[0].Digest, failure.Keys[0].TenantID)
+}
+
+func (failure *DanglingMarksError) Unwrap() error { return ErrMarkedObjectMissing }
+
 var digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 type State string
@@ -259,6 +274,11 @@ func (table *GuardTable) Abandon(permitID string) error {
 	return nil
 }
 
+// Sweep applies one GC epoch. A mark that names no usable object means that
+// tenant's root export disagrees with its guards, so that tenant is left
+// untouched in this epoch and named in a *DanglingMarksError. Every other
+// tenant is swept and the epoch is consumed; the deletions are returned even
+// when that error is.
 func (table *GuardTable) Sweep(epoch uint64, rootsComplete bool, marked map[Key]struct{}, now time.Time) ([]Deletion, error) {
 	if !rootsComplete {
 		return nil, ErrIncompleteRoots
@@ -277,9 +297,14 @@ func (table *GuardTable) Sweep(epoch uint64, rootsComplete bool, marked map[Key]
 		if err := validateKey(key); err != nil {
 			return nil, err
 		}
+	}
+	var dangling []Key
+	unswept := make(map[string]struct{})
+	for key := range marked {
 		guard, found := table.guards[key]
 		if !found || guard.state == Deleting || guard.state == Deleted {
-			return nil, fmt.Errorf("mark %s: %w", key.Digest, ErrMarkedObjectMissing)
+			dangling = append(dangling, key)
+			unswept[key.TenantID] = struct{}{}
 		}
 	}
 
@@ -293,6 +318,9 @@ func (table *GuardTable) Sweep(epoch uint64, rootsComplete bool, marked map[Key]
 			continue
 		}
 		if guard.state == Deleted {
+			continue
+		}
+		if _, skipped := unswept[key.TenantID]; skipped {
 			continue
 		}
 		if _, found := marked[key]; found || len(guard.pending) > 0 {
@@ -320,6 +348,15 @@ func (table *GuardTable) Sweep(epoch uint64, rootsComplete bool, marked map[Key]
 		}
 		return deletions[left].Key.Digest < deletions[right].Key.Digest
 	})
+	if len(dangling) > 0 {
+		sort.Slice(dangling, func(left, right int) bool {
+			if dangling[left].TenantID != dangling[right].TenantID {
+				return dangling[left].TenantID < dangling[right].TenantID
+			}
+			return dangling[left].Digest < dangling[right].Digest
+		})
+		return deletions, &DanglingMarksError{Keys: dangling}
+	}
 	return deletions, nil
 }
 

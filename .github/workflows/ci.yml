@@ -131,6 +131,10 @@ jobs:
         run: python3 api/proto/check_contract.py
       - name: Script tests (Python)
         run: python3 scripts/tests/test_isolated_codex_test.py
+      - name: SPEC lint
+        run: |
+          python3 scripts/tests/spec_lint_test.py
+          python3 scripts/spec-lint.py
       - name: Native celld build tests
         run: python3 deploy/native-celld/test_build.py
       - name: Working tree is clean

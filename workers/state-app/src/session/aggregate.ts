@@ -3196,12 +3196,16 @@ async function applySessionCoreCommand(
       next.knownTurnIds.push(turnId);
       const activated = next.activeTurn === null;
       if (activated) {
+        // Under a trusted lease policy the lease is granted here from trusted
+        // time, exactly as at promotion. The command's lease is the admission
+        // record only: its caller must not choose how long the turn may run
+        // without a renewal.
         const policy = context?.turnLeasePolicy;
         const wallClockDeadline = policy === undefined ? undefined : verificationTime + policy.maxTurnWallClockMs;
         next.activeTurn = {
           ...queuedTurn,
-          ...(wallClockDeadline === undefined ? {} : {
-            leaseExpiresAt: Math.min(leaseExpiresAt, wallClockDeadline), wallClockDeadline,
+          ...(policy === undefined || wallClockDeadline === undefined ? {} : {
+            leaseExpiresAt: Math.min(verificationTime + policy.turnLeaseTTLms, wallClockDeadline), wallClockDeadline,
           }),
           status: "active",
           abortRequested: false,

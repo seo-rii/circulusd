@@ -5,9 +5,12 @@ import type { AgentEvent, StartTurnContext } from "../../session-host/src/index.
 import { createOpaqueTurnAuthority } from "../src/authority.ts";
 import { LowLevelPiAgentEngine } from "../src/engine.ts";
 import { PiExecutionProxy } from "../src/execution-proxy.ts";
+import { PiExecutionEndpoint } from "../src/execution-endpoint.ts";
 import {
+  PI_EXECUTION_STEP_BUDGET_MS,
   snapshotExecutionRequest, type PiExecutionBinding, type PiExecutionReply, type PiExecutionRequest,
 } from "../src/execution-rpc.ts";
+import { LowLevelPiSessionHostAdapter } from "../src/session-host-adapter.ts";
 import { SCOPE, REVISION } from "./genesis-fixtures.ts";
 
 const binding = (): PiExecutionBinding => ({ scope: { ...SCOPE }, runtimeRevisionDigest: REVISION,
@@ -373,8 +376,15 @@ describe("Pi execution host proxy", () => {
     vi.useFakeTimers();
     try {
       const pending = stream.next();
+      let settled = false;
+      void pending.then(() => { settled = true; }, () => { settled = true; });
       const assertion = expect(pending).rejects.toMatchObject({ code: "ENGINE_POISONED" });
-      await vi.advanceTimersByTimeAsync(1_000);
+      // A pull spans one engine step. The worker's engine ends an overdue step
+      // itself after PI_EXECUTION_STEP_BUDGET_MS, so the proxy must still be
+      // waiting then, and gives up only one control timeout later.
+      await vi.advanceTimersByTimeAsync(PI_EXECUTION_STEP_BUDGET_MS + 999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
       await assertion;
       const pull = requests.find((value) => value.operation === "pull" && value.sequence === 2);
       expect(pull).toBeDefined();
@@ -467,6 +477,55 @@ describe("Pi execution host proxy", () => {
       expect(() => new PiExecutionProxy({ binding: binding(), transport: transport(), timeoutMs })).toThrow("configuration is invalid");
     });
   }
+
+  for (const stepBudgetMs of [0, -1, 0.5, 600_001, Infinity]) {
+    it(`rejects invalid step budget ${stepBudgetMs}`, () => {
+      expect(() => new PiExecutionProxy({ binding: binding(), transport: transport(), stepBudgetMs })).toThrow("configuration is invalid");
+    });
+  }
+
+  it("bounds a pull by the configured step budget plus the control timeout", async () => {
+    const source = await fixture();
+    const proxy = new PiExecutionProxy({ binding: binding(), timeoutMs: 1_000, stepBudgetMs: 2_000, transport: { exchange: async (request) =>
+      request.operation === "pull" && request.sequence === 2 ? new Promise<never>(() => {}) :
+        reply(request, { type: "assistant_delta", delta: "first" }) } });
+    const stream = iterator(proxy, source.context);
+    await stream.next();
+    vi.useFakeTimers();
+    try {
+      const pending = stream.next();
+      let settled = false;
+      void pending.then(() => { settled = true; }, () => { settled = true; });
+      const assertion = expect(pending).rejects.toMatchObject({ code: "ENGINE_POISONED" });
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await assertion;
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("delivers the engine's own STEP_TIMEOUT boundary when a step outlasts the control timeout", async () => {
+    // The step budget (400 ms) is longer than the control timeout (300 ms), as
+    // with the defaults (30 s and 5 s). The engine must end the turn; the proxy
+    // must not give up first and poison the composition.
+    const stepBudgetMs = 400;
+    const identity = { sessionId: SCOPE.sessionId, runtimeRevisionDigest: REVISION, adapterAbiVersion: 2, checkpointSchemaVersion: 2 };
+    const hanging = () => ({ advance: () => new Promise<never>(() => {}) });
+    const endpoint = new PiExecutionEndpoint({ binding: binding(), createEngine: () => new LowLevelPiSessionHostAdapter(
+      new LowLevelPiAgentEngine(identity, hanging, { budgets: { maxWallClockMs: stepBudgetMs } })) });
+    const proxy = new PiExecutionProxy({ binding: binding(), timeoutMs: 300, stepBudgetMs,
+      transport: { exchange: async (request) => endpoint.exchange(structuredClone(request)) } });
+    const checkpoint = await new LowLevelPiAgentEngine(identity, hanging)
+      .createGenesisCheckpoint({ turnId: "turn_step_timeout", input: { prompt: "hello" }, initialCoreState: {} });
+    const stream = iterator(proxy, { turnId: "turn_step_timeout", executionId: "exec_step_timeout",
+      authority: new Uint8Array([1, 2, 3]), checkpoint });
+    const next = await stream.next();
+    expect(next).toMatchObject({ done: false, value: { type: "turn_error", error: { code: "STEP_TIMEOUT" } } });
+    await stream.return?.();
+    // The composition is still usable for the next turn.
+    expect(() => proxy.startTurn({ turnId: "turn_step_timeout", executionId: "exec_after_timeout",
+      authority: new Uint8Array([1, 2, 3]), checkpoint })).not.toThrow();
+  });
 
   it("rejects accessor, cyclic, oversized and mismatched context before transport", async () => {
     const source = await fixture();

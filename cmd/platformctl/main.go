@@ -142,7 +142,13 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 		var serverUID, socketGroup controlrpc.OptionalNumericID
 		flags.Var(&serverUID, "server-uid", "numeric UID that must own the control socket and serve it")
 		flags.Var(&socketGroup, "socket-group", "numeric GID the control socket may be shared with (mode 0660)")
-		if err := flags.Parse(arguments[1:]); err != nil || flags.NArg() != 0 {
+		if err := flags.Parse(arguments[1:]); err != nil {
+			return 2
+		}
+		if flags.NArg() != 0 {
+			if dependencies.stderr != nil {
+				fmt.Fprintln(dependencies.stderr, "platformctl capabilities: unexpected argument; this command takes only flags")
+			}
 			return 2
 		}
 		socketSet := false
@@ -188,7 +194,18 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 		})
 		cancel()
 		if err != nil {
-			fmt.Fprintf(dependencies.stderr, "platformctl: query capabilities failed (code=%s)\n", connect.CodeOf(err))
+			cause := ""
+			switch {
+			case errors.Is(err, controlrpc.ErrClientSocketNotFound):
+				cause = ": the control socket does not exist; check --socket and that the daemon is running"
+			case errors.Is(err, controlrpc.ErrClientSocketAccess):
+				cause = ": the control socket's mode or group is not accepted; a socket shared with a group needs --socket-group"
+			case errors.Is(err, controlrpc.ErrClientServerOwner):
+				cause = ": the control socket is not owned by the UID given with --server-uid"
+			case errors.Is(err, controlrpc.ErrClientSocketUntrusted):
+				cause = ": the control socket failed the path and ownership checks; see \"Control sockets\" in docs/reference/cli.md"
+			}
+			fmt.Fprintf(dependencies.stderr, "platformctl: query capabilities failed (code=%s)%s\n", connect.CodeOf(err), cause)
 			return 1
 		}
 		if response == nil || response.GetMeta() == nil || response.GetMeta().GetServerSequence() == 0 ||
@@ -326,7 +343,13 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 	flags.Var(&agentdUID, "agentd-uid", "numeric UID that must own and serve the agentd control socket")
 	flags.Var(&executordUID, "executord-uid", "numeric UID that must own and serve the executord control socket")
 	flags.Var(&controlSocketGroup, "control-socket-group", "numeric GID the daemon control sockets may be shared with (mode 0660)")
-	if err := flags.Parse(arguments[1:]); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(arguments[1:]); err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 {
+		if dependencies.stderr != nil {
+			fmt.Fprintln(dependencies.stderr, "platformctl doctor: unexpected argument; this command takes only flags")
+		}
 		return 2
 	}
 	invalidControlSocket := false

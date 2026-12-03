@@ -54,12 +54,12 @@ async function fixture(admissionPolicy: unknown = { turnLeaseTTLms: TTL }) {
     checkpointSchemaVersion: 1, placementGeneration: 4, sandboxGeneration: 5, authorizationGeneration: 6 }, (request) => cell.initializeSession(request));
   let admitted = 0;
   // Each admission carries the plan-time lease, now + TTL, exactly as planned.
-  async function admit(turnId: string) {
+  async function admit(turnId: string, leaseExpiresAt = now + TTL) {
     const turn = await read();
     admitted += 1;
     return executeRaw({ kind: "enqueue_turn", commandId: `admit-${turnId}`, expectedEventSequence: turn.eventSequence, transactionTime: now, turnId,
       input: { prompt: turnId }, inputDigest: await turnInputDigest({ prompt: turnId }), genesisCheckpoint: await checkpoint(turnId),
-      turnLeaseGeneration: 10 + admitted, leaseExpiresAt: now + TTL,
+      turnLeaseGeneration: 10 + admitted, leaseExpiresAt,
       publicAdmission: { tenantId: "tenant", actorSubjectId: "user", authorizationGeneration: 6, idempotencyKeyDigest: d(String(admitted)), requestDigest: d("5") } });
   }
   async function acquire(operationKey: string) {
@@ -132,6 +132,22 @@ describe("Session turn lease renewal", () => {
     expect((await f.state()).terminalTurns.at(-1)).toMatchObject({ turnId: "turn", status: "completed" });
   });
 
+  it("grants a directly activated turn the trusted policy's lease, whatever lease its admission names", async () => {
+    const f = await fixture({ turnLeaseTTLms: MINUTE });
+    // The admission names 100 minutes; the policy TTL is one minute.
+    await f.admit("turn", START + 100 * MINUTE);
+    expect((await f.read()).leaseExpiresAt).toBe(START + MINUTE);
+    expect((await f.state()).activeTurn).toMatchObject({ leaseExpiresAt: START + MINUTE, wallClockDeadline: START + 2 * 60 * MINUTE });
+    f.advance(40_000);
+    expect((await f.renew("renew")).leaseExpiresAt).toBe(f.now() + MINUTE);
+    f.advance(MINUTE);
+    await expect(f.acquire("after-expiry")).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    // An admission lease shorter than the TTL does not shorten the grant either.
+    const short = await fixture({ turnLeaseTTLms: TTL });
+    await short.admit("turn", START + 1);
+    expect((await short.read()).leaseExpiresAt).toBe(START + TTL);
+  });
+
   it("fails every broker operation once the lease expires without a renewal", async () => {
     const f = await fixture();
     await f.admit("turn");
@@ -192,6 +208,33 @@ describe("Session turn lease renewal", () => {
     expect((await f.read()).leaseExpiresAt).toBe(first.leaseExpiresAt);
     await expect(f.renew("renew", { ...turn.fence, sandboxGeneration: 99 })).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
     expect((await f.renew("renew-again")).leaseExpiresAt).toBe(f.now() + TTL);
+  });
+
+  it("accepts renewals that cannot extend the lease, each under its own operation key", async () => {
+    const f = await fixture();
+    await f.admit("turn");
+    f.advance(3 * MINUTE);
+    const first = await f.renew("renew-1");
+    expect(first.leaseExpiresAt).toBe(f.now() + TTL);
+    // The same trusted millisecond: the result equals the first receipt's.
+    const sameInstant = await f.renew("renew-2");
+    expect(sameInstant).toEqual(first);
+    // The owner's clock is stepped back: now + TTL stays below the stored expiry.
+    f.advance(-2 * MINUTE);
+    for (const operationKey of ["renew-3", "renew-4"]) {
+      expect(await f.renew(operationKey)).toEqual(first);
+      f.advance(10_000);
+    }
+    expect((await f.read()).leaseExpiresAt).toBe(first.leaseExpiresAt);
+    // Every key keeps its own replayable receipt, and the turn keeps working.
+    const durable = f.storage.durableRevision;
+    for (const operationKey of ["renew-1", "renew-2", "renew-3", "renew-4"]) expect(await f.renew(operationKey)).toEqual(first);
+    expect(f.storage.durableRevision).toBe(durable);
+    await f.complete("complete");
+    // Once the clock passes the stored expiry minus the TTL, a renewal extends again.
+    await f.admit("next");
+    f.advance(4 * MINUTE);
+    expect((await f.renew("renew-next")).leaseExpiresAt).toBe(f.now() + TTL);
   });
 
   it("refuses to renew a turn activated before the trusted policy recorded a wall-clock bound", async () => {

@@ -223,11 +223,16 @@ func TestMemoryStoreListsPendingRecoveriesInBoundedStablePages(t *testing.T) {
 			RecoveryID:       "op_AAAAAAAAAAAAAAAAAAAAAAAAA" + suffix,
 			ResolvedCacheKey: "sha256:" + strings.Repeat(fmt.Sprintf("%x", index+1), 64),
 		})
-		if _, _, err := store.BeginUse(ctx, BeginUseRequest{
+		_, lease, err := store.BeginUse(ctx, BeginUseRequest{
 			TenantID: record.TenantID, SecretID: record.SecretID, ExpectedVersion: 1, Recovery: recovery,
 			Admission: testUseAdmission(record, recovery),
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("BeginUse(%d) error = %v", index, err)
+		}
+		// Only uses that need reconciliation are enumerated.
+		if err := store.MarkUseForRecovery(ctx, lease, recovery); err != nil {
+			t.Fatalf("MarkUseForRecovery(%d) error = %v", index, err)
 		}
 	}
 

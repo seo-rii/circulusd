@@ -51,9 +51,12 @@ func TestPATServiceUsesCurrentRecordAndAtomicAuditOutbox(t *testing.T) {
 	if used.UseCount != 1 || used.Version != 2 || !used.LastUsedAt.Equal(now) {
 		t.Fatalf("used PAT = %+v", used)
 	}
+	// The clock steps back behind the last recorded use. The token is still
+	// valid; the use is judged at the record's high-water mark, which falls in
+	// the window of the last recorded use, so nothing is written.
 	now = issuedAt.Add(5 * time.Minute)
-	if _, err := service.Authenticate(context.Background(), plaintext, "session:write"); !errors.Is(err, ErrInvalidCredential) {
-		t.Fatalf("Authenticate(clock regression) error = %v, want ErrInvalidCredential", err)
+	if _, err := service.Authenticate(context.Background(), plaintext, "session:write"); err != nil {
+		t.Fatalf("Authenticate(clock regression) error = %v", err)
 	}
 	afterRegression, err := store.LoadPATByID(context.Background(), issued.ID)
 	if err != nil || afterRegression.Version != used.Version || afterRegression.UseCount != used.UseCount {
@@ -362,4 +365,153 @@ func (store *testPATStore) auditKinds() []PATAuditKind {
 		result[index] = event.Kind
 	}
 	return result
+}
+
+// Review 2026-11-27 B-6 / 2026-12-02: a clock that stepped back rejected every
+// PAT whose last use (or issue time) was ahead of it.
+func TestPATAuthenticationSurvivesClockRegression(t *testing.T) {
+	t.Parallel()
+
+	issuedAt := time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+	plaintext, record, err := issuePAT(
+		bytes.NewReader(bytes.Repeat([]byte{0x33}, TokenEntropyBytes)),
+		"tenant-a", "user-a", []string{"events:read"}, issuedAt, issuedAt.Add(time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("issuePAT() error = %v", err)
+	}
+	store := newTestPATStore(record)
+	now := issuedAt.Add(-30 * time.Minute) // behind the issue time
+	service, err := NewPATService(PATServiceConfig{Store: store, Now: func() time.Time { return now }, MaximumCASRetries: 4, UseAuditInterval: time.Minute})
+	if err != nil {
+		t.Fatalf("NewPATService() error = %v", err)
+	}
+	if _, err := service.Authenticate(context.Background(), plaintext, "events:read"); err != nil {
+		t.Fatalf("Authenticate(before issue time) error = %v", err)
+	}
+	first, err := store.LoadPATByID(context.Background(), record.ID)
+	if err != nil || first.UseCount != 1 || !first.LastUsedAt.Equal(issuedAt) {
+		t.Fatalf("first use = (%+v, %v), want it recorded at the issue time", first, err)
+	}
+	now = issuedAt.Add(10 * time.Minute)
+	if _, err := service.Authenticate(context.Background(), plaintext, "events:read"); err != nil {
+		t.Fatalf("Authenticate() error = %v", err)
+	}
+	now = issuedAt.Add(2 * time.Minute) // behind the last recorded use
+	for range 3 {
+		if _, err := service.Authenticate(context.Background(), plaintext, "events:read"); err != nil {
+			t.Fatalf("Authenticate(behind last use) error = %v", err)
+		}
+	}
+	current, err := store.LoadPATByID(context.Background(), record.ID)
+	if err != nil || current.UseCount != 2 || !current.LastUsedAt.Equal(issuedAt.Add(10*time.Minute)) {
+		t.Fatalf("PAT after regression = (%+v, %v): LastUsedAt must not move back", current, err)
+	}
+	// Expiry is still enforced, and a zero clock is still rejected.
+	now = record.ExpiresAt
+	if _, err := service.Authenticate(context.Background(), plaintext, "events:read"); !errors.Is(err, ErrCredentialExpired) {
+		t.Fatalf("Authenticate(expired) error = %v", err)
+	}
+	now = time.Time{}
+	if _, err := service.Authenticate(context.Background(), plaintext, "events:read"); !errors.Is(err, ErrInvalidCredential) {
+		t.Fatalf("Authenticate(zero clock) error = %v", err)
+	}
+}
+
+// Review 2026-12-02 P-3: the use-audit window ignored the scope, so one
+// recorded read hid every later write made with the same token.
+func TestPATUseAuditWindowIsPerScope(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+	plaintext, record, err := issuePAT(
+		bytes.NewReader(bytes.Repeat([]byte{0x34}, TokenEntropyBytes)),
+		"tenant-a", "user-a", []string{"events:read", "turns:create"}, now, now.Add(time.Hour),
+	)
+	if err != nil {
+		t.Fatalf("issuePAT() error = %v", err)
+	}
+	store := newTestPATStore(record)
+	var mu sync.Mutex
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	newService := func() *PATService {
+		service, err := NewPATService(PATServiceConfig{Store: store, Now: clock, MaximumCASRetries: 4, UseAuditInterval: 5 * time.Minute})
+		if err != nil {
+			t.Fatalf("NewPATService() error = %v", err)
+		}
+		return service
+	}
+	usedScopes := func() []string {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		var scopes []string
+		for _, event := range store.audits {
+			if event.Kind == PATAuditUsed {
+				scopes = append(scopes, event.Scope)
+			}
+		}
+		return scopes
+	}
+	service := newService()
+	authenticate := func(scope string) {
+		t.Helper()
+		advance(time.Second)
+		if _, err := service.Authenticate(context.Background(), plaintext, scope); err != nil {
+			t.Fatalf("Authenticate(%s) error = %v", scope, err)
+		}
+	}
+	authenticate("events:read")
+	for range 100 {
+		authenticate("turns:create")
+		authenticate("events:read")
+	}
+	// 201 seconds, all inside one interval: one row per scope, not one row.
+	if got := fmt.Sprint(usedScopes()); got != "[events:read turns:create]" {
+		t.Fatalf("recorded scopes = %s", got)
+	}
+	current, err := store.LoadPATByID(context.Background(), record.ID)
+	if err != nil || current.UseCount != 2 {
+		t.Fatalf("PAT = (%+v, %v)", current, err)
+	}
+	// Each scope is recorded again once its own last row is an interval old.
+	advance(5 * time.Minute)
+	authenticate("turns:create")
+	authenticate("events:read")
+	authenticate("turns:create")
+	if got := fmt.Sprint(usedScopes()); got != "[events:read turns:create turns:create events:read]" {
+		t.Fatalf("recorded scopes after the interval = %s", got)
+	}
+	// The memory is per process: a restarted service records each scope once.
+	service = newService()
+	authenticate("events:read")
+	authenticate("events:read")
+	if got := fmt.Sprint(usedScopes()); got != "[events:read turns:create turns:create events:read events:read]" {
+		t.Fatalf("recorded scopes after a restart = %s", got)
+	}
+}
+
+func TestPATRecordedScopeMemoryIsBounded(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+	service, err := NewPATService(PATServiceConfig{Store: newTestPATStore(), Now: func() time.Time { return now }, MaximumCASRetries: 1, UseAuditInterval: time.Minute})
+	if err != nil {
+		t.Fatalf("NewPATService() error = %v", err)
+	}
+	for index := range maximumRecordedScopes {
+		service.markScopeRecorded(fmt.Sprintf("patid_%d", index), "events:read", now)
+	}
+	// Expired entries are dropped first.
+	service.markScopeRecorded("patid_late", "events:read", now.Add(time.Minute))
+	if len(service.recorded) != 1 || !service.scopeRecorded("patid_late", "events:read", now.Add(time.Minute)) {
+		t.Fatalf("expired entries kept: %d", len(service.recorded))
+	}
+	// With nothing expired the memory is dropped, which only causes re-recording.
+	for index := range maximumRecordedScopes {
+		service.markScopeRecorded(fmt.Sprintf("patid_%d", index), "events:read", now.Add(time.Minute))
+	}
+	if len(service.recorded) > maximumRecordedScopes {
+		t.Fatalf("memory grew to %d", len(service.recorded))
+	}
 }

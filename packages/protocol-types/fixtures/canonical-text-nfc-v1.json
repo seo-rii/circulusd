@@ -66,6 +66,30 @@
       "decode": "accept"
     },
     {
+      "name": "unicode16-todhri-after-composed-segment",
+      "inputHex": "65cc81f0909792cc87",
+      "canonicalHex": "c3a9f0909792cc87",
+      "decode": "reject"
+    },
+    {
+      "name": "unicode16-todhri-before-composed-segment",
+      "inputHex": "f090979261cc87",
+      "canonicalHex": "f0909792c8a7",
+      "decode": "reject"
+    },
+    {
+      "name": "unicode16-boundary-marks-reorder-after",
+      "inputHex": "f0909792cc81cca3",
+      "canonicalHex": "f0909792cca3cc81",
+      "decode": "reject"
+    },
+    {
+      "name": "unicode16-todhri-repeated-base",
+      "inputHex": "f0909792f0909792cc87",
+      "canonicalHex": "f0909792f0909792cc87",
+      "decode": "accept"
+    },
+    {
       "name": "unicode16-arabic-mark-is-boundary",
       "inputHex": "61e0a297cca3",
       "canonicalHex": "61e0a297cca3",
