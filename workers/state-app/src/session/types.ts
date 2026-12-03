@@ -44,6 +44,13 @@ export const SESSION_CAPACITY_RESERVE_UNIT_BYTES = 16 * 1024;
 export const SESSION_CAPACITY_RESERVE_UNIT_ITEMS = 1024;
 export const SESSION_TURN_COMPLETION_RESERVE_BYTES = 2 * SESSION_CAPACITY_RESERVE_UNIT_BYTES;
 export const SESSION_TURN_COMPLETION_RESERVE_ITEMS = 2 * SESSION_CAPACITY_RESERVE_UNIT_ITEMS;
+// Headroom a queued admission leaves for the active turn's own forward
+// progress: its next engine grant (1 unit), one effect from request to
+// settlement (4 units), and the growth of the hot history windows that engine
+// steps and effects fill before compaction holds the state steady (3 units).
+// Only an admission that queues behind a live turn is charged for it, so the
+// active turn and every other transition may still use it.
+export const SESSION_ACTIVE_TURN_PROGRESS_RESERVE_UNITS = 8;
 export const SESSION_PUBLIC_EVENT_REPLAY_MAX_EVENTS = 256 as const;
 // How long after its dispatch permit deadline a claimed attempt may still reach
 // its provider. A start claim requires transactionTime < deadline, and the Go

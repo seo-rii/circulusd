@@ -703,6 +703,28 @@ func TestPermitCodecRejectsTamperingAndWrongBinding(t *testing.T) {
 	}
 }
 
+func TestHostDefaultLimitsFitTheNativeStore(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		aggregate *counterAggregate
+		want      error
+	}{
+		"state":    {&counterAggregate{nextStateOverride: bytes.Repeat([]byte("x"), 16<<20+1)}, ErrStateTooLarge},
+		"response": {&counterAggregate{responseOverride: bytes.Repeat([]byte("x"), 4<<20+1)}, ErrResponseTooLarge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			storage := newMemoryStorage("default-"+name, mustJSON(t, counterState{Generation: 1}))
+			host := mustHost(t, Config{Storage: storage, Aggregate: test.aggregate, Sealer: mustPermitCodec(t)})
+			_, err := host.Execute(context.Background(), Request{ObjectID: "default-" + name, CommandID: "large", Command: mustJSON(t, counterCommand{Delta: 1, Generation: 1})})
+			if !errors.Is(err, test.want) {
+				t.Fatalf("default limit error = %v, want %v", err, test.want)
+			}
+			assertUnchanged(t, storage)
+		})
+	}
+}
+
 func mustHost(t *testing.T, config Config) *Host {
 	t.Helper()
 	host, err := NewHost(config)

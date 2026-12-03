@@ -398,3 +398,85 @@ func TestCommitReportsRelayFactsOnlyAfterHandlerStops(t *testing.T) {
 		})
 	}
 }
+
+func TestCommitExitCodeSeparatesAcknowledgedWriteFromUnavailableObservation(t *testing.T) {
+	root := bytes.Repeat([]byte{0x5a}, 32)
+	const keyID, objectID, contentType = "observer", "native-owner-object", "application/vnd.circulusd.native-storage+cbor"
+	options := canonical.Options{MaxBytes: 1 << 20, MaxDepth: 72, MaxItems: 100_000}
+	absent := canonical.Map{"objectId": objectID, "exists": false, "revision": int64(0), "stateDigest": fmt.Sprintf("sha256:%x", sha256.Sum256(nil))}
+	upstreamFor := func(acknowledge bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			value, err := canonical.Decode(body, options)
+			request, ok := value.(canonical.Map)
+			if err != nil || !ok {
+				t.Error("invalid native storage request")
+				return
+			}
+			result := canonical.Map{"snapshot": absent, "state": canonical.Bytes{}}
+			if request["operation"] == "commit" {
+				if !acknowledge {
+					http.Error(w, "prior owner fenced", http.StatusServiceUnavailable)
+					return
+				}
+				commitBody := request["body"].(canonical.Map)
+				result = canonical.Map{"snapshot": canonical.Map{"objectId": objectID, "exists": true, "revision": int64(1),
+					"stateDigest": fmt.Sprintf("sha256:%x", sha256.Sum256(commitBody["state"].(canonical.Bytes)))},
+					"token": canonical.Map{"objectId": objectID, "revision": int64(1)}, "requestDigest": commitBody["requestDigest"]}
+			}
+			framed, _ := canonical.Encode(canonical.Array{"circulusd.hash", int64(1), "circulusd.native.storage.request", int64(1), request}, options)
+			response, _ := canonical.Encode(canonical.Map{"protocol": request["protocol"], "major": int64(1), "minor": int64(0), "schemaDigest": request["schemaDigest"],
+				"requestId": request["requestId"], "requestDigest": fmt.Sprintf("sha256:%x", sha256.Sum256(framed)), "payload": canonical.Map{"ok": true, "result": result}}, options)
+			requestSum, responseSum := sha256.Sum256(body), sha256.Sum256(response)
+			w.Header().Set("Content-Type", contentType)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Circulus-Storage-Key-Id", keyID)
+			w.Header().Set("X-Circulus-Storage-Signature", nativeStorageResponseMAC(root, []byte("circulusd.native-storage.response.v1"), []byte(keyID),
+				[]byte(request["requestId"].(string)), requestSum[:], []byte("200"), []byte(contentType), responseSum[:]))
+			_, _ = w.Write(response)
+		}))
+	}
+	rejecting, acknowledging, closed := upstreamFor(false), upstreamFor(true), upstreamFor(false)
+	defer rejecting.Close()
+	defer acknowledging.Close()
+	closed.Close()
+	for name, test := range map[string]struct {
+		endpoint string
+		code     int
+		stderr   string
+		acked    bool
+	}{
+		"rejected write":     {rejecting.URL, 0, "", false},
+		"acknowledged write": {acknowledging.URL, 1, "FAIL:", true},
+		"unreachable store":  {closed.URL, 2, "UNAVAILABLE:", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			encoded, _ := json.Marshal(config{SchemaVersion: 1, RequestTimeoutMillis: 1000, Endpoint: test.endpoint, KeyID: keyID, RootKeyHex: hex.EncodeToString(root), ObjectID: objectID})
+			configPath, output := filepath.Join(dir, "config.json"), filepath.Join(dir, "facts.json")
+			if err := os.WriteFile(configPath, encoded, 0600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), []string{"--config", configPath, "--mode", "commit", "--output", output}, &stdout, &stderr)
+			if code != test.code || !strings.HasPrefix(stderr.String(), test.stderr) || (test.stderr == "" && stderr.Len() != 0) {
+				t.Fatalf("exit %d, stderr %q; want %d, %q", code, stderr.String(), test.code, test.stderr)
+			}
+			recorded, err := os.ReadFile(output)
+			var facts commitFacts
+			if err != nil || json.Unmarshal(recorded, &facts) != nil || facts.Acknowledged != test.acked || facts.ObjectID != objectID {
+				t.Fatalf("facts %s, %v", recorded, err)
+			}
+		})
+	}
+	dir := t.TempDir()
+	for _, args := range [][]string{{}, {"--mode", "commit"}, {"--config", filepath.Join(dir, "missing.json"), "--mode", "commit"}, {"--config", "x", "stray"}} {
+		var stdout, stderr bytes.Buffer
+		if code := run(context.Background(), args, &stdout, &stderr); code != 2 {
+			t.Fatalf("%q: exit %d, want 2 for a usage or configuration error", args, code)
+		}
+	}
+}

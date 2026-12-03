@@ -70,7 +70,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 	outputPath := flags.String("output", "", "new private JSON report path")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || *configPath == "" || *outputPath == "" {
 		fmt.Fprintln(stderr, "object-store qualification: --config and --output are required")
-		return 1
+		return 2
 	}
 	// Reserve a new 0600 report before performing any provider write. O_EXCL
 	// refuses existing files and symlinks instead of clobbering other evidence.

@@ -67,15 +67,19 @@ type Config struct {
 func (Config) String() string   { return "qualified-public-config<redacted>" }
 func (Config) GoString() string { return "qualified-public-config<redacted>" }
 
-// Graph retains the supplied sources for its lifetime. Closing it prevents
-// further HTTP work and cancels active requests; callers own the sources and
-// must close them after the public graph. No readiness flag is minted here.
+// Graph retains the supplied sources for its lifetime. Close prevents further
+// HTTP work, cancels active requests and returns once every request that had
+// entered ServeHTTP has returned, so callers, who own the sources, can close
+// them right after Close. No readiness flag is minted here.
 type Graph struct {
 	handler        http.Handler
 	ctx            context.Context
 	cancel         context.CancelFunc
 	closeOnce      sync.Once
 	requestTimeout time.Duration
+	mu             sync.Mutex
+	closed         bool
+	active         sync.WaitGroup
 }
 
 func (*Graph) String() string   { return "qualified-public-graph<redacted>" }
@@ -161,10 +165,11 @@ func New(ctx context.Context, config Config) (*Graph, error) {
 }
 
 func (graph *Graph) ServeHTTP(response http.ResponseWriter, request *http.Request) {
-	if graph == nil || graph.handler == nil || graph.ctx == nil || graph.ctx.Err() != nil {
+	if graph == nil || graph.handler == nil || graph.ctx == nil || !graph.enter() {
 		http.Error(response, "public service unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	defer graph.active.Done()
 	ctx, cancel := context.WithTimeout(request.Context(), graph.requestTimeout)
 	stop := context.AfterFunc(graph.ctx, cancel)
 	defer stop()
@@ -204,10 +209,30 @@ func (graph *Graph) ServeHTTP(response http.ResponseWriter, request *http.Reques
 	graph.handler.ServeHTTP(response, request.WithContext(ctx))
 }
 
-func (graph *Graph) Close() {
-	if graph != nil && graph.cancel != nil {
-		graph.closeOnce.Do(graph.cancel)
+// enter registers one request unless the graph is closed or its context
+// ended. Registration and Close are ordered by mu, so Close never waits for a
+// group that can still grow.
+func (graph *Graph) enter() bool {
+	graph.mu.Lock()
+	defer graph.mu.Unlock()
+	if graph.closed || graph.ctx.Err() != nil {
+		return false
 	}
+	graph.active.Add(1)
+	return true
+}
+
+// Close cancels active requests and waits until each has returned. It must
+// not be called from inside a request this graph is serving.
+func (graph *Graph) Close() {
+	if graph == nil || graph.cancel == nil {
+		return
+	}
+	graph.mu.Lock()
+	graph.closed = true
+	graph.mu.Unlock()
+	graph.closeOnce.Do(graph.cancel)
+	graph.active.Wait()
 }
 
 func nilState(state State) bool {

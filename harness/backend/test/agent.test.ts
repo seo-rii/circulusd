@@ -29,6 +29,7 @@ import {
   Session,
   SessionStore,
   type DurableEvent,
+  type SessionEvent,
   type TranscriptEntry,
 } from "../src/session.ts";
 import {
@@ -159,6 +160,52 @@ test("ollama spec resolves against the Ollama tag listing without a real server"
   assert.equal(mock.describe().kind, "mock");
 });
 
+test("credentials in a provider base URL are not shown in the description or in startup errors", async () => {
+  const baseUrl = "https://harness-user:s3cret@llm.example:8443/v1";
+  const provider = new PiAiModelProvider({
+    kind: "openai-compatible",
+    modelId: "some-model",
+    baseUrl,
+    apiKeyEnv: "OPENAI_API_KEY",
+    apiKeyRequired: false,
+  });
+  assert.equal(provider.describe().baseUrl, "https://llm.example:8443/v1");
+  // The request itself still goes to the configured URL.
+  const requested: string[] = [];
+  const tags = (async (input: string | URL | Request) => {
+    requested.push(String(input));
+    return new Response(JSON.stringify({ models: [{ name: "qwen3:8b", capabilities: ["tools"] }] }), { status: 200 });
+  }) as typeof fetch;
+  const ollama = await resolveModelProvider(`ollama:qwen3:8b@${baseUrl}`, { fetch: tags });
+  assert.deepEqual(requested, ["https://harness-user:s3cret@llm.example:8443/api/tags"]);
+  assert.equal(ollama.describe().baseUrl, "https://llm.example:8443/v1");
+
+  const failures: (typeof fetch)[] = [
+    (async (input: string | URL | Request) => {
+      throw new TypeError(`Request cannot be constructed from a URL that includes credentials: ${String(input)}`);
+    }) as typeof fetch,
+    (async () => new Response("no", { status: 503 })) as typeof fetch,
+    (async () => new Response("<html>", { status: 200 })) as typeof fetch,
+    (async () => new Response(JSON.stringify({ models: [] }), { status: 200 })) as typeof fetch,
+  ];
+  for (const failing of failures) {
+    await assert.rejects(resolveModelProvider(`ollama:qwen3:8b@${baseUrl}`, { fetch: failing }), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      const shown = `${error.message} ${String((error as { cause?: unknown }).cause ?? "")}`;
+      assert.doesNotMatch(shown, /s3cret|harness-user/);
+      assert.match(error.message, /llm\.example:8443/);
+      return true;
+    });
+  }
+  // A misspelled kind is echoed back, but without the credentials.
+  await assert.rejects(resolveModelProvider(`openai_compatible:some-model@${baseUrl}`), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.doesNotMatch(error.message, /s3cret|harness-user/);
+    assert.match(error.message, /some-model@https:\/\/llm\.example:8443\/v1/);
+    return true;
+  });
+});
+
 test("mock provider drives the circulusd engine through model -> tool -> model -> turn_complete", async () => {
   const { runtime, digest } = testRuntime();
   const session = new Session(digest);
@@ -209,6 +256,23 @@ test("mock provider drives the circulusd engine through model -> tool -> model -
   assert.equal(second.status, "completed");
   const secondModelStart = session.events.filter((event) => event.type === "model.started").at(-1) as DurableEvent;
   assert.equal((secondModelStart.data as { historyInjected: number }).historyInjected, 2);
+});
+
+test("a tool's output reaches the event stream once, in tool.completed", async () => {
+  const { runtime, digest } = testRuntime();
+  const session = new Session(digest);
+  const streamed: SessionEvent[] = [];
+  session.subscribe((event) => streamed.push(event));
+  await runTurn(session, session.beginTurn("12*(3+4) 계산해줘"), runtime);
+
+  const completed = streamed.find((event) => event.type === "tool.completed");
+  assert.ok(completed !== undefined);
+  const { toolCallId } = completed.data as { toolCallId: string };
+  const carryingOutput = streamed
+    .filter((event) => (event.data as { toolCallId?: string; text?: string }).toolCallId === toolCallId)
+    .filter((event) => (event.data as { text?: string }).text !== undefined)
+    .map((event) => event.type);
+  assert.deepEqual(carryingOutput, ["tool.completed"]);
 });
 
 test("fractional tool arguments reach execution and subsequent provider context as numbers", async () => {

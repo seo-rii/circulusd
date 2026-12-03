@@ -20,7 +20,8 @@ export type SessionHostErrorCode =
   | "INVALID_AGENT_EVENT"
   | "DURABLE_COMMIT_FAILED"
   | "EVENT_BUDGET_EXCEEDED"
-  | "ENGINE_ENDED_WITHOUT_BOUNDARY";
+  | "ENGINE_ENDED_WITHOUT_BOUNDARY"
+  | "ENGINE_TIMEOUT";
 
 export class SessionHostError extends Error {
   readonly code: SessionHostErrorCode;
@@ -96,6 +97,13 @@ export interface SessionHostLimits {
   readonly maximumEventBytes: number;
   // A stalled ephemeral consumer must not prevent the next durable commit.
   readonly maximumEphemeralDeliveryMs: number;
+  // The engine runs in an untrusted isolate. The host bounds each wait for its
+  // next event itself instead of relying on the isolate's own step timer. The
+  // default leaves room for the engine to report its own STEP_TIMEOUT first.
+  readonly maximumEngineEventWaitMs: number;
+  // abortTurn is a best-effort interrupt. A drive that already failed must
+  // report its failure and release the turn even if the isolate never answers.
+  readonly maximumAbortWaitMs: number;
   // Externalized payloads have their own protocol-bounded budget. Hydrating a
   // large input must not implicitly enlarge the outbound AgentEvent budget.
   readonly maximumCheckpointPayloadBytes: number;
@@ -193,6 +201,9 @@ export interface DriveTurnResult {
     { readonly type: "model_request" | "tool_request" | "turn_complete" | "turn_error" }
   >;
   readonly eventsObserved: number;
+  /** Ephemeral deltas not handed to the sink: while an earlier delivery was
+   * still in flight past maximumEphemeralDeliveryMs, or after the sink failed. */
+  readonly ephemeralDeltasDropped: number;
 }
 
 interface ValidatedDriveTurnOptions {
@@ -212,6 +223,8 @@ const DEFAULT_LIMITS: SessionHostLimits = {
   maximumAuthorityBytes: 64 << 10,
   maximumEventBytes: 1 << 20,
   maximumEphemeralDeliveryMs: 1_000,
+  maximumEngineEventWaitMs: 60_000,
+  maximumAbortWaitMs: 5_000,
   maximumCheckpointPayloadBytes: 4 << 20,
 };
 
@@ -229,6 +242,41 @@ const RUNTIME_FIELDS = [
 ] as const;
 
 const textEncoder = new TextEncoder();
+
+const MAXIMUM_TIMER_MS = 2_147_483_647;
+
+/** Resolves with the operation's outcome, or with onTimeout() once timeoutMs
+ * has passed. The operation keeps running; its late outcome is ignored. */
+async function withinDeadline<T>(
+  operation: () => T | PromiseLike<T>,
+  timeoutMs: number,
+  onTimeout: () => T,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      try {
+        resolve(onTimeout());
+      } catch (error) {
+        reject(error);
+      }
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([Promise.resolve().then(operation), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Key of the turn-admission guard. A checkpoint names its session; a turn is
+ * admitted once per (sessionId, turnId) across every engine of this host, so a
+ * second engine object (a new stub for the same isolate, or a reloaded
+ * composition) cannot drive the same turn concurrently. */
+function turnAdmissionKey(checkpoint: object, turnId: string): string {
+  const sessionId = Object.getOwnPropertyDescriptor(checkpoint, "sessionId")?.value;
+  return `${typeof sessionId === "string" ? sessionId : ""}\u0000${turnId}`;
+}
 
 function validatedExactKeys(
   value: unknown,
@@ -491,7 +539,7 @@ export class SessionHost {
   readonly #bindings: BrokerBindings;
   readonly #limits: SessionHostLimits;
   readonly #checkpointBlobs: CheckpointBlobReader | undefined;
-  readonly #activeTurns = new WeakMap<AgentEngine, Set<string>>();
+  readonly #activeTurns = new Set<string>();
 
   constructor(config: {
     readonly loader: WorkerLoader;
@@ -517,7 +565,13 @@ export class SessionHost {
       limits.maximumEventBytes <= 0 ||
       !Number.isSafeInteger(limits.maximumEphemeralDeliveryMs) ||
       limits.maximumEphemeralDeliveryMs <= 0 ||
-      limits.maximumEphemeralDeliveryMs > 2_147_483_647 ||
+      limits.maximumEphemeralDeliveryMs > MAXIMUM_TIMER_MS ||
+      !Number.isSafeInteger(limits.maximumEngineEventWaitMs) ||
+      limits.maximumEngineEventWaitMs <= 0 ||
+      limits.maximumEngineEventWaitMs > MAXIMUM_TIMER_MS ||
+      !Number.isSafeInteger(limits.maximumAbortWaitMs) ||
+      limits.maximumAbortWaitMs <= 0 ||
+      limits.maximumAbortWaitMs > MAXIMUM_TIMER_MS ||
       !Number.isSafeInteger(limits.maximumCheckpointPayloadBytes) ||
       limits.maximumCheckpointPayloadBytes <= 0 ||
       limits.maximumCheckpointPayloadBytes > (4 << 20)
@@ -881,6 +935,7 @@ export class SessionHost {
     return this.#beginDriving(
       engine,
       validated,
+      turnAdmissionKey(checkpoint, validated.turnId),
       async () =>
         engine.startTurn({
           turnId: validated.turnId,
@@ -918,6 +973,7 @@ export class SessionHost {
     return this.#beginDriving(
       engine,
       validated,
+      turnAdmissionKey(checkpoint, validated.turnId),
       async () =>
         engine.resumeTurn({
           turnId: validated.turnId,
@@ -934,39 +990,45 @@ export class SessionHost {
   async #beginDriving(
     engine: AgentEngine,
     options: ValidatedDriveTurnOptions,
+    admissionKey: string,
     begin: () => AsyncIterable<AgentEvent> | Promise<AsyncIterable<AgentEvent>>,
   ): Promise<DriveTurnResult> {
     const abortTurn = engine.abortTurn.bind(engine);
-    let engineTurns = this.#activeTurns.get(engine);
-    if (engineTurns === undefined) {
-      engineTurns = new Set<string>();
-      this.#activeTurns.set(engine, engineTurns);
-    }
-    if (engineTurns.has(options.turnId)) {
+    if (this.#activeTurns.has(admissionKey)) {
       throw new SessionHostError("INVALID_TURN", "turn already has an admitted execution");
     }
-    engineTurns.add(options.turnId);
+    this.#activeTurns.add(admissionKey);
     try {
       try {
         const events = await begin();
         return await this.#driveEvents(abortTurn, events, options);
       } catch (error) {
         if (error instanceof SessionHostError) throw error;
-        try {
-          await abortTurn(options.turnId, options.executionId);
-        } catch {
-          // Session state remains the durable failure authority when an isolate
-          // cannot acknowledge the best-effort execution interrupt.
-        }
+        // Session state remains the durable failure authority when an isolate
+        // cannot acknowledge the best-effort execution interrupt.
+        await this.#abortBestEffort(abortTurn, options);
         throw new SessionHostError("INVALID_AGENT_EVENT", "AgentEngine failed to start", {
           cause: error,
         });
       }
     } finally {
-      engineTurns.delete(options.turnId);
-      if (engineTurns.size === 0) {
-        this.#activeTurns.delete(engine);
-      }
+      this.#activeTurns.delete(admissionKey);
+    }
+  }
+
+  async #abortBestEffort(
+    abortTurn: (turnId: string, executionId?: string) => Promise<void>,
+    options: ValidatedDriveTurnOptions,
+  ): Promise<void> {
+    try {
+      await withinDeadline(
+        () => abortTurn(options.turnId, options.executionId),
+        this.#limits.maximumAbortWaitMs,
+        () => undefined,
+      );
+    } catch {
+      // abortTurn is an execution interrupt. Its failure cannot replace the
+      // drive failure that is being reported.
     }
   }
 
@@ -1130,15 +1192,29 @@ export class SessionHost {
     events: AsyncIterable<AgentEvent>,
     options: ValidatedDriveTurnOptions,
   ): Promise<DriveTurnResult> {
-    const turnId = options.turnId;
     let iterator: AsyncIterator<AgentEvent> | undefined;
     let iteratorClosed = false;
     let eventsObserved = 0;
-    let ephemeralSinkAvailable = true;
+    // A delivery that failed disables the sink for the rest of the drive. A
+    // delivery that outlives its deadline only pauses it: later deltas are
+    // dropped instead of queued behind it, and delivery resumes once it settles.
+    let ephemeralSinkFailed = false;
+    let lateDelivery: Promise<boolean> | undefined;
+    let ephemeralDeltasDropped = 0;
     try {
       iterator = events[Symbol.asyncIterator]();
       while (true) {
-        const next = await iterator.next();
+        const pending = iterator;
+        const next = await withinDeadline(
+          () => pending.next(),
+          this.#limits.maximumEngineEventWaitMs,
+          () => {
+            throw new SessionHostError(
+              "ENGINE_TIMEOUT",
+              `AgentEngine produced no event within ${this.#limits.maximumEngineEventWaitMs} ms`,
+            );
+          },
+        );
         if (next.done) {
           throw new SessionHostError(
             "ENGINE_ENDED_WITHOUT_BOUNDARY",
@@ -1212,25 +1288,33 @@ export class SessionHost {
           });
         }
         if (cloned.type === "assistant_delta") {
-          if (ephemeralSinkAvailable) {
-            const expired = Promise.withResolvers<false>();
-            const timer = setTimeout(
-              () => expired.resolve(false),
-              this.#limits.maximumEphemeralDeliveryMs,
-            );
-            try {
-              ephemeralSinkAvailable = await Promise.race([
-                Promise.resolve().then(() => options.emit(cloned as EphemeralAgentEvent)).then(
-                  () => true,
-                  () => false,
-                ),
-                expired.promise,
-              ]);
-            } finally {
-              clearTimeout(timer);
-            }
-            // Stop using a stalled or failed sink so later deltas do not queue
-            // behind an unresolved delivery. Durable commits remain awaited.
+          if (ephemeralSinkFailed || lateDelivery !== undefined) {
+            ephemeralDeltasDropped += 1;
+            continue;
+          }
+          const delivery = Promise.resolve().then(() => options.emit(cloned as EphemeralAgentEvent)).then(
+            () => true,
+            () => false,
+          );
+          const expired = Promise.withResolvers<undefined>();
+          const timer = setTimeout(
+            () => expired.resolve(undefined),
+            this.#limits.maximumEphemeralDeliveryMs,
+          );
+          let delivered: boolean | undefined;
+          try {
+            delivered = await Promise.race([delivery, expired.promise]);
+          } finally {
+            clearTimeout(timer);
+          }
+          if (delivered === false) {
+            ephemeralSinkFailed = true;
+          } else if (delivered === undefined) {
+            lateDelivery = delivery;
+            void delivery.then((settled) => {
+              if (!settled) ephemeralSinkFailed = true;
+              if (lateDelivery === delivery) lateDelivery = undefined;
+            });
           }
           continue;
         }
@@ -1262,16 +1346,14 @@ export class SessionHost {
           return {
             boundary: cloned as DriveTurnResult["boundary"],
             eventsObserved,
+            ephemeralDeltasDropped,
           };
         }
       }
     } catch (error) {
-      try {
-        await abortTurn(turnId, options.executionId);
-      } catch {
-        // abortTurn is an execution interrupt. Session state remains the
-        // durable abort/failure authority even if the isolate cannot respond.
-      }
+      // abortTurn is an execution interrupt. Session state remains the durable
+      // abort/failure authority even if the isolate cannot respond.
+      await this.#abortBestEffort(abortTurn, options);
       if (!iteratorClosed && iterator !== undefined) {
         try {
           const returnIterator = iterator.return;

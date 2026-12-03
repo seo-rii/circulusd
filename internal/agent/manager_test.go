@@ -943,7 +943,9 @@ func TestManagerNeverAdmitsIntoAnExpiredLifetimeShard(t *testing.T) {
 	launcher := &fakeLauncher{}
 	manager := mustManager(t, launcher, Limits{MaximumSessions: 4, MemoryLimitBytes: 1_000, AdmissionMemoryWatermarkBytes: 800, MaximumLifetime: time.Minute, DrainGracePeriod: time.Minute})
 	now := time.Unix(2_000_000_150, 0).UTC()
+	clock := useManagerClock(manager, now)
 	first := mustAcquire(t, manager, baseRequest(t, "tenant-a", "session-old", 1, now))
+	clock.set(now.Add(time.Minute))
 	second := mustAcquire(t, manager, baseRequest(t, "tenant-b", "session-new", 1, now.Add(time.Minute)))
 	if second.ShardID == first.ShardID {
 		t.Fatal("maximum-lifetime shard accepted a new resident session")

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -213,5 +214,12 @@ func TestObservationErrorsRedactTransportDetails(t *testing.T) {
 	err := observeError(&report, "snapshot", errors.New("super-secret root key"))
 	if err.Error() != "snapshot:ERROR" || strings.Contains(strings.Join(report.Errors, ","), "secret") {
 		t.Fatal("transport details exposed")
+	}
+	// A corrupt object is a definite fact about the store, not an outage.
+	if got := observationErrorCode(fmt.Errorf("receipt: %w", celldbridge.ErrCorruptState)); got != "CORRUPT_STATE" {
+		t.Fatalf("corrupt state reported as %s", got)
+	}
+	if got := observationErrorCode(celldbridge.ErrUnavailable); got != "UNAVAILABLE" {
+		t.Fatalf("unavailable reported as %s", got)
 	}
 }

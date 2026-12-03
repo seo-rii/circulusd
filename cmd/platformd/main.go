@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -35,7 +36,7 @@ const (
 	maximumAllowedUIDs           = 64
 )
 
-var errProductionGraphIncomplete = fmt.Errorf("production graph is incomplete")
+var errProductionGraphIncomplete = errors.New("production graph is incomplete")
 
 type stateRuntime interface {
 	Close()
@@ -89,9 +90,18 @@ func (values *uidValues) Set(raw string) error {
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := shutdownContext()
 	defer stop()
 	os.Exit(execute(ctx, os.Args[1:], defaultDependencies()))
+}
+
+// shutdownContext is cancelled by the first SIGINT or SIGTERM. That signal
+// starts an orderly shutdown; the handler is then removed, so a second signal
+// has its default effect and ends a shutdown that hangs.
+func shutdownContext() (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	return ctx, stop
 }
 
 func execute(ctx context.Context, arguments []string, dependencies daemonDependencies) int {
@@ -105,7 +115,16 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 	flags.Var(&allowedUIDs, "allow-uid", "peer UID allowed to use the control socket; may be repeated")
 	var socketGroup controlrpc.OptionalNumericID
 	flags.Var(&socketGroup, "socket-group", "numeric GID to share the control socket with (mode 0660); peers are still admitted only by UID")
-	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(arguments); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 {
+		if dependencies.stderr != nil {
+			fmt.Fprintf(dependencies.stderr, "platformd: unexpected argument %q\n", flags.Arg(0))
+		}
 		return 2
 	}
 	paths := []string{*socketPath, *configurationPath, *releaseManifestPath, *releaseTrustRootsPath}
@@ -166,7 +185,12 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		if ctx.Err() != nil {
 			return 0
 		}
-		fmt.Fprintln(dependencies.stderr, "platformd: production graph is unavailable")
+		if errors.Is(err, errProductionGraphIncomplete) {
+			// The expected state of this release, not a failure.
+			fmt.Fprintln(dependencies.stderr, "platformd: production state loaded; the production graph is not composed yet, serving the control socket only")
+		} else {
+			fmt.Fprintln(dependencies.stderr, "platformd: production graph is unavailable")
+		}
 	}
 	if ctx.Err() != nil {
 		if runtimeReady {

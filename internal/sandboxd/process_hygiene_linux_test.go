@@ -192,6 +192,72 @@ exit 3`, pidFile))
 	assertNoProcessCgroups(t, root)
 }
 
+// A tool that shares sandboxd's UID can create cgroups below its own. They
+// must not keep its cgroup alive or delay its result (review 2026-12-02, X-3).
+func TestCgroupExecRunnerRemovesCgroupsCreatedByTheTool(t *testing.T) {
+	t.Parallel()
+
+	root := delegatedCgroupRoot(t)
+	runner, err := sandboxd.NewCgroupExecRunner(root)
+	if err != nil {
+		t.Fatalf("NewCgroupExecRunner() error = %v", err)
+	}
+	supervisor := newShellSupervisor(t, "cgroup-nested-test", runner)
+	pidFile := filepath.Join(t.TempDir(), "descendant.pid")
+	started := time.Now()
+	created, err := supervisor.Spawn(context.Background(), shellRequest(t, "cgroup-nested",
+		`own="$1/$(/usr/bin/basename "$(/bin/sed -n 's/^0:://p' /proc/self/cgroup)")"
+/bin/mkdir "$own/nested" "$own/nested/deeper" || exit 9
+/bin/sleep 60 </dev/null >/dev/null 2>&1 &
+echo $! > "$own/nested/deeper/cgroup.procs" || exit 10
+echo $! > "$2"
+exit 0`, root, pidFile))
+	if err != nil {
+		t.Fatalf("Spawn() error = %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, err := supervisor.Wait(ctx, created.Handle)
+	if err != nil {
+		t.Fatalf("Wait() error = %v", err)
+	}
+	elapsed := time.Since(started)
+	pid := waitForPIDFile(t, pidFile)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if result.Reason != sandboxd.ExitReasonExited || result.ExitCode != 0 {
+		t.Fatalf("Wait() = %#v, want a clean exit", result)
+	}
+	if processAlive(pid) {
+		t.Fatalf("descendant %d in a nested cgroup outlived its finished process", pid)
+	}
+	assertNoProcessCgroups(t, root)
+	if elapsed >= time.Second {
+		t.Fatalf("result took %s, want it without waiting out the cgroup release timeout", elapsed)
+	}
+}
+
+func TestExecRunnersReportTheirProcessContainment(t *testing.T) {
+	t.Parallel()
+
+	type reporter interface {
+		ProcessContainment() sandboxd.ProcessContainment
+	}
+	if got := sandboxd.NewDevelopmentExecRunner().(reporter).ProcessContainment(); got != sandboxd.ProcessContainmentProcessGroup {
+		t.Fatalf("development runner containment = %q, want %q", got, sandboxd.ProcessContainmentProcessGroup)
+	}
+	runner, err := sandboxd.NewCgroupExecRunner(delegatedCgroupRoot(t))
+	if err != nil {
+		t.Fatalf("NewCgroupExecRunner() error = %v", err)
+	}
+	if got := runner.(reporter).ProcessContainment(); got != sandboxd.ProcessContainmentCgroup {
+		t.Fatalf("cgroup runner containment = %q, want %q", got, sandboxd.ProcessContainmentCgroup)
+	}
+	supervisor := newShellSupervisor(t, "containment-report", runner)
+	if got := supervisor.ProcessContainment(); got != sandboxd.ProcessContainmentCgroup {
+		t.Fatalf("supervisor containment = %q, want %q", got, sandboxd.ProcessContainmentCgroup)
+	}
+}
+
 func TestNewCgroupExecRunnerFailsClosedWithoutDelegatedCgroup(t *testing.T) {
 	t.Parallel()
 
@@ -300,14 +366,8 @@ func delegatedCgroupRoot(t *testing.T) string {
 		t.Skipf("cgroup v2 is not delegated to the test process: %v", err)
 	}
 	t.Cleanup(func() {
-		entries, _ := os.ReadDir(root)
-		for _, entry := range entries {
-			if entry.IsDir() {
-				_ = os.WriteFile(filepath.Join(root, entry.Name(), "cgroup.kill"), []byte("1"), 0)
-				_ = os.Remove(filepath.Join(root, entry.Name()))
-			}
-		}
-		for deadline := time.Now().Add(5 * time.Second); os.Remove(root) != nil && time.Now().Before(deadline); {
+		_ = os.WriteFile(filepath.Join(root, "cgroup.kill"), []byte("1"), 0)
+		for deadline := time.Now().Add(5 * time.Second); removeCgroupTree(root) != nil && time.Now().Before(deadline); {
 			time.Sleep(10 * time.Millisecond)
 		}
 	})
@@ -315,6 +375,20 @@ func delegatedCgroupRoot(t *testing.T) string {
 		t.Skipf("cgroup v2 has no cgroup.kill: %v", err)
 	}
 	return root
+}
+
+// removeCgroupTree removes a cgroup and every cgroup below it, deepest first.
+func removeCgroupTree(path string) error {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			_ = removeCgroupTree(filepath.Join(path, entry.Name()))
+		}
+	}
+	return os.Remove(path)
 }
 
 func assertNoProcessCgroups(t *testing.T, root string) {

@@ -131,6 +131,18 @@ func (chain auditChain) valid() bool {
 		(chain.retainedSequence != chain.sealedSequence || chain.retainedDigest == chain.sealedDigest)
 }
 
+// clampNow returns now, or the commit time of the chain head when the wall
+// clock reads earlier than it. A clock that stepped backwards must not stop
+// issue, use, revocation or login: rows keep a non-decreasing commit time and
+// transitions are judged against the same high-water mark. An invalid clock
+// is returned unchanged so callers still reject it.
+func (chain auditChain) clampNow(now time.Time) time.Time {
+	if validNow(now) && chain.headSequence > 0 && now.Before(chain.headCommittedAt) {
+		return chain.headCommittedAt
+	}
+	return now
+}
+
 // tailLength is the number of open rows held in state bytes.
 func (chain auditChain) tailLength() uint64 { return chain.headSequence - chain.sealedSequence }
 
