@@ -630,7 +630,12 @@ func (client *Client) performHandshake(ctx context.Context, nonce []byte) (strin
 	if err != nil {
 		return "", "", err
 	}
-	containment, validContainment := processContainmentOf(response.Msg.GetStatus())
+	// Read before the validation below, which still rejects a nil response.
+	var status *v1.CapabilityStatus
+	if response != nil {
+		status = response.Msg.GetStatus()
+	}
+	containment, validContainment := processContainmentOf(status)
 	if response == nil || response.Msg == nil || hasUnknownFields(response.Msg) ||
 		!isProtocolVersion(response.Msg.GetSelectedVersion()) || response.Msg.GetFeatureBitmap() != 0 ||
 		response.Msg.GetServerPeer() != v1.ProtocolPeer_PROTOCOL_PEER_SANDBOXD ||
