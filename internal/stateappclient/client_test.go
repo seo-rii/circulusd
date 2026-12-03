@@ -754,6 +754,35 @@ func TestReadSessionEventsRejectsUnauthenticatedOrMalformedResponses(t *testing.
 			want: ErrUnauthenticatedResponse,
 		},
 		{
+			name: "unsigned gateway error from an intermediary",
+			edit: func(response *wireResponse) {
+				response.status = http.StatusBadGateway
+				response.contentType = "text/html"
+				response.keyID = ""
+				response.signature = ""
+				response.body = []byte("<html>bad gateway</html>")
+			},
+			want: ErrTransport,
+		},
+		{
+			name: "unsigned unavailable with the ingress content type",
+			edit: func(response *wireResponse) {
+				response.status = http.StatusServiceUnavailable
+				response.keyID = ""
+				response.signature = ""
+				response.body = nil
+			},
+			want: ErrTransport,
+		},
+		{
+			name: "server error naming the key without a signature",
+			edit: func(response *wireResponse) {
+				response.status = http.StatusServiceUnavailable
+				response.signature = ""
+			},
+			want: ErrUnauthenticatedResponse,
+		},
+		{
 			name: "tampered body",
 			edit: func(response *wireResponse) {
 				response.body[len(response.body)-1] ^= 1
@@ -867,7 +896,7 @@ func TestReadSessionEventsRejectsUnauthenticatedOrMalformedResponses(t *testing.
 			}))
 			client := newTestClient(t, endpoint, rootKey, func() (string, error) { return validID("req", 1), nil }, time.Second)
 			_, err := client.ReadSessionEvents(context.Background(), validRequest(1))
-			if !errors.Is(err, test.want) {
+			if !errors.Is(err, test.want) || test.want == ErrTransport && errors.Is(err, ErrUnauthenticatedResponse) {
 				t.Fatalf("ReadSessionEvents() error = %v, want %v", err, test.want)
 			}
 		})
