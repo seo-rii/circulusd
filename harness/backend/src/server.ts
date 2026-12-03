@@ -35,6 +35,7 @@ export interface AppOptions {
   /**
    * Host header values served besides localhost, 127.0.0.1 and [::1] on the
    * listening port, matched exactly and case-insensitively (e.g. "devbox.lan:8090").
+   * `listen` adds a concrete non-loopback bind address with the bound port itself.
    */
   readonly allowedHosts?: readonly string[];
 }
@@ -526,6 +527,9 @@ export function createApp(options: AppOptions): App {
           // A later socket-level error must not become an uncaught exception.
           server.on("error", (error) => log(`http server error: ${error.message}`));
           const address = server.address() as AddressInfo;
+          // Only now is the port known (it may have been requested as 0).
+          const bound = bindAddressHost(host, address.port);
+          if (bound !== null) allowedHosts.add(bound);
           resolveListen({ host: address.address, port: address.port });
         });
       });
@@ -541,6 +545,16 @@ export function createApp(options: AppOptions): App {
       });
     },
   };
+}
+
+/**
+ * The Host header value under which a backend bound to a concrete,
+ * non-loopback address is reached, or null for loopback and wildcard binds
+ * (loopback names are always served; a wildcard names no host).
+ */
+export function bindAddressHost(host: string, port: number): string | null {
+  if (["127.0.0.1", "::1", "localhost", "0.0.0.0", "::", ""].includes(host)) return null;
+  return `${host.includes(":") ? `[${host}]` : host}:${port}`.toLowerCase();
 }
 
 function extractPrompt(body: unknown): string | null {

@@ -54,12 +54,12 @@ async function fixture(admissionPolicy: unknown = { turnLeaseTTLms: TTL }) {
     checkpointSchemaVersion: 1, placementGeneration: 4, sandboxGeneration: 5, authorizationGeneration: 6 }, (request) => cell.initializeSession(request));
   let admitted = 0;
   // Each admission carries the plan-time lease, now + TTL, exactly as planned.
-  async function admit(turnId: string) {
+  async function admit(turnId: string, leaseExpiresAt = now + TTL) {
     const turn = await read();
     admitted += 1;
     return executeRaw({ kind: "enqueue_turn", commandId: `admit-${turnId}`, expectedEventSequence: turn.eventSequence, transactionTime: now, turnId,
       input: { prompt: turnId }, inputDigest: await turnInputDigest({ prompt: turnId }), genesisCheckpoint: await checkpoint(turnId),
-      turnLeaseGeneration: 10 + admitted, leaseExpiresAt: now + TTL,
+      turnLeaseGeneration: 10 + admitted, leaseExpiresAt,
       publicAdmission: { tenantId: "tenant", actorSubjectId: "user", authorizationGeneration: 6, idempotencyKeyDigest: await digestBytes(encodeCanonicalCbor(`key-${admitted}`)), requestDigest: d("5") } });
   }
   async function acquire(operationKey: string) {
@@ -132,6 +132,22 @@ describe("Session turn lease renewal", () => {
     expect((await f.state()).terminalTurns.at(-1)).toMatchObject({ turnId: "turn", status: "completed" });
   });
 
+  it("grants a directly activated turn the trusted policy's lease, whatever lease its admission names", async () => {
+    const f = await fixture({ turnLeaseTTLms: MINUTE });
+    // The admission names 100 minutes; the policy TTL is one minute.
+    await f.admit("turn", START + 100 * MINUTE);
+    expect((await f.read()).leaseExpiresAt).toBe(START + MINUTE);
+    expect((await f.state()).activeTurn).toMatchObject({ leaseExpiresAt: START + MINUTE, wallClockDeadline: START + 2 * 60 * MINUTE });
+    f.advance(40_000);
+    expect((await f.renew("renew")).leaseExpiresAt).toBe(f.now() + MINUTE);
+    f.advance(MINUTE);
+    await expect(f.acquire("after-expiry")).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    // An admission lease shorter than the TTL does not shorten the grant either.
+    const short = await fixture({ turnLeaseTTLms: TTL });
+    await short.admit("turn", START + 1);
+    expect((await short.read()).leaseExpiresAt).toBe(START + TTL);
+  });
+
   it("fails every broker operation once the lease expires without a renewal", async () => {
     const f = await fixture();
     await f.admit("turn");
@@ -192,6 +208,33 @@ describe("Session turn lease renewal", () => {
     expect((await f.read()).leaseExpiresAt).toBe(first.leaseExpiresAt);
     await expect(f.renew("renew", { ...turn.fence, sandboxGeneration: 99 })).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
     expect((await f.renew("renew-again")).leaseExpiresAt).toBe(f.now() + TTL);
+  });
+
+  it("accepts renewals that cannot extend the lease, each under its own operation key", async () => {
+    const f = await fixture();
+    await f.admit("turn");
+    f.advance(3 * MINUTE);
+    const first = await f.renew("renew-1");
+    expect(first.leaseExpiresAt).toBe(f.now() + TTL);
+    // The same trusted millisecond: the result equals the first receipt's.
+    const sameInstant = await f.renew("renew-2");
+    expect(sameInstant).toEqual(first);
+    // The owner's clock is stepped back: now + TTL stays below the stored expiry.
+    f.advance(-2 * MINUTE);
+    for (const operationKey of ["renew-3", "renew-4"]) {
+      expect(await f.renew(operationKey)).toEqual(first);
+      f.advance(10_000);
+    }
+    expect((await f.read()).leaseExpiresAt).toBe(first.leaseExpiresAt);
+    // Every key keeps its own replayable receipt, and the turn keeps working.
+    const durable = f.storage.durableRevision;
+    for (const operationKey of ["renew-1", "renew-2", "renew-3", "renew-4"]) expect(await f.renew(operationKey)).toEqual(first);
+    expect(f.storage.durableRevision).toBe(durable);
+    await f.complete("complete");
+    // Once the clock passes the stored expiry minus the TTL, a renewal extends again.
+    await f.admit("next");
+    f.advance(4 * MINUTE);
+    expect((await f.renew("renew-next")).leaseExpiresAt).toBe(f.now() + TTL);
   });
 
   it("refuses to renew a turn activated before the trusted policy recorded a wall-clock bound", async () => {
@@ -261,6 +304,68 @@ describe("queued turn lease and cancellation", () => {
     expect(state.publicEvents.filter((event) => event.turnId === "second").map((event) => event.type)).toEqual(["turn.accepted", "turn.aborted"]);
   });
 });
+
+describe("queue commands and the active turn's grants", () => {
+  it("keeps the active turn's engine grant when another turn is queued or a queued turn is cancelled", async () => {
+    const f = await fixture();
+    await f.admit("active");
+    const first = await f.acquire("step-1");
+    await f.admit("queued");
+    await f.commit(first, { kind: "checkpoint", checkpoint: await f.checkpoint("active", await f.read()) }, "commit-1");
+    const second = await f.acquire("step-2");
+    expect((await f.abort("queued", "cancel-queued")).status).toBe("queued");
+    await f.commit(second, { kind: "checkpoint", checkpoint: await f.checkpoint("active", await f.read()) }, "commit-2");
+    expect((await f.read()).checkpoint!.checkpointSequence).toBe(2);
+    // A change to the active turn itself still ends its grant.
+    const third = await f.acquire("step-3");
+    const turn = await f.read();
+    await f.executeRaw({ kind: "rotate_turn_lease", commandId: "rotate", expectedEventSequence: turn.eventSequence, turnId: "active",
+      fence: turn.fence, transactionTime: f.now(), nextTurnLeaseGeneration: turn.fence.turnLeaseGeneration + 1, nextLeaseExpiresAt: f.now() + TTL });
+    await expect(f.commit(third, { kind: "checkpoint", checkpoint: await f.checkpoint("active", await f.read()) }, "commit-3"))
+      .rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+  });
+
+  it("dispatches a reserved retry after a queue command and replaces a reservation another command superseded", async () => {
+    const f = await fixture();
+    await f.admit("turn");
+    const prepared = await f.prepare("safe");
+    const effect = (await f.read()).activeEffect!;
+    const key = { turnId: "turn", effectId: effect.effectId, invocationId: effect.invocationId, requestDigest: effect.requestDigest };
+    const dispatch = await f.call<SessionBrokerDispatchPermit>({ operation: "dispatch", body: { snapshot: f.snapshot(await f.read()), key,
+      operationKey: "dispatch", operationDigest: d("7"), preparationOpaque: prepared.preparation!.opaque, providerRequestId: null,
+      providerRouteDigest: d("8"), nowUnixMs: f.now(), deadlineUnixMs: prepared.preparation!.deadline } });
+    await f.call({ operation: "claim-start", body: { snapshot: f.snapshot(await f.read()), key, dispatchOpaque: dispatch.opaque,
+      commandDigest: d("9"), nowUnixMs: f.now() } });
+    for (let renewal = 0; f.now() < dispatch.deadline + SESSION_DISPATCH_START_GRACE_MS; renewal += 1) {
+      f.advance(4 * MINUTE);
+      await f.renew(`renew-${renewal}`);
+    }
+    const reserve = async (operationKey: string) => {
+      const source = await f.read();
+      return { source, permit: await f.call<SessionBrokerPreparationPermit>({ operation: "prepare-retry", body: { snapshot: f.snapshot(source), key,
+        operationKey, operationDigest: d("a"), nowUnixMs: f.now(), deadlineUnixMs: f.now() + 4 * MINUTE, userConfirmed: false } }) };
+    };
+    const redispatch = (operationKey: string, reserved: Awaited<ReturnType<typeof reserve>>) =>
+      f.call<SessionBrokerDispatchPermit>({ operation: "dispatch", body: { snapshot: f.snapshot(reserved.source), key, operationKey,
+        operationDigest: d("b"), preparationOpaque: reserved.permit.opaque, providerRequestId: null, providerRouteDigest: d("8"),
+        nowUnixMs: f.now(), deadlineUnixMs: reserved.permit.deadline } });
+    // Another command that is not a queue command supersedes the reservation.
+    const superseded = await reserve("retry-1");
+    await f.executeRaw({ kind: "stage_runtime_revision", commandId: "stage", expectedEventSequence: (await f.read()).eventSequence, candidateRevision: d("c") });
+    await expect(redispatch("dispatch-superseded", superseded)).rejects.toMatchObject({ code: "CONFLICT" });
+    // It is replaced at once, long before its four-minute deadline.
+    await f.executeRaw({ kind: "discard_runtime_candidate", commandId: "discard", expectedEventSequence: (await f.read()).eventSequence,
+      expectedCandidateRevision: d("c"), failureReceiptDigest: d("e") });
+    const reserved = await reserve("retry-2");
+    expect(reserved.permit.dispatchAttempt).toBe(2);
+    // Queueing and cancelling another turn does not supersede it.
+    await f.admit("queued");
+    await f.abort("queued", "cancel-queued");
+    expect((await redispatch("dispatch-2", reserved)).dispatchAttempt).toBe(2);
+    expect((await f.read()).activeEffect).toMatchObject({ phase: "dispatched", dispatchAttempt: 2 });
+  });
+});
+
 
 describe("active turn progress with a full queue", () => {
   it("keeps the capacity the active turn needs for engine steps and effects when the queue is full", async () => {

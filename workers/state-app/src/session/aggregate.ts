@@ -3201,12 +3201,16 @@ async function applySessionCoreCommand(
       next.knownTurnIds.push(turnId);
       const activated = next.activeTurn === null;
       if (activated) {
+        // Under a trusted lease policy the lease is granted here from trusted
+        // time, exactly as at promotion. The command's lease is the admission
+        // record only: its caller must not choose how long the turn may run
+        // without a renewal.
         const policy = context?.turnLeasePolicy;
         const wallClockDeadline = policy === undefined ? undefined : verificationTime + policy.maxTurnWallClockMs;
         next.activeTurn = {
           ...queuedTurn,
-          ...(wallClockDeadline === undefined ? {} : {
-            leaseExpiresAt: Math.min(leaseExpiresAt, wallClockDeadline), wallClockDeadline,
+          ...(policy === undefined || wallClockDeadline === undefined ? {} : {
+            leaseExpiresAt: Math.min(verificationTime + policy.turnLeaseTTLms, wallClockDeadline), wallClockDeadline,
           }),
           status: "active",
           abortRequested: false,
@@ -4700,6 +4704,15 @@ async function applySessionCoreCommand(
     committedEventSequence: next.eventSequence,
     outcome: structuredClone(outcome),
   });
+  // A command that only queues or cancels a waiting turn leaves the active turn
+  // exactly where its engine grant found it. The grant is bound to the event
+  // sequence to detect a change to that turn, so it moves with this command
+  // instead of being dropped as stale.
+  const engineGrant = next.broker?.engineGrant;
+  if (engineGrant !== null && engineGrant !== undefined && engineGrant.expectedEventSequence === state.eventSequence &&
+    (outcome.kind === "queued_turn_cancelled" || (outcome.kind === "turn_enqueued" && !outcome.activated))) {
+    engineGrant.expectedEventSequence = next.eventSequence;
+  }
   reconcileSessionBrokerState(next);
   if (brokerFinalize !== undefined) await brokerFinalize(next, outcome, ingestedPayloads);
   const beforeCompactionReferences = sessionReferencedBlobDigests(next);

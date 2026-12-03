@@ -63,6 +63,9 @@ type daemonDependencies struct {
 	runner        sandboxd.Runner
 	// newCgroupRunner builds the runner used with --process-cgroup-root.
 	newCgroupRunner func(string) (sandboxd.Runner, error)
+	// isDirectory reports whether a path in the sandbox is a directory. Nil
+	// selects the file system.
+	isDirectory func(string) bool
 }
 
 type singleStringValue struct {
@@ -246,6 +249,7 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		},
 		WorkspaceRoot:     workspaceRoot,
 		Commands:          commands,
+		ToolEnvironment:   toolEnvironmentOverrides(workspaceRoot, dependencies.isDirectory),
 		Runner:            runner,
 		ReplayLimitBytes:  defaultReplayLimitBytes,
 		ReplayLimitEvents: defaultReplayLimitEvents,
@@ -285,6 +289,26 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		return 1
 	}
 	return 0
+}
+
+// toolEnvironmentOverrides adapts the fixed tool base environment to the
+// sandbox this supervisor was launched in. The base names the NsJail plan's
+// /scratch tmpfs as HOME; a launcher that mounts no such directory would
+// leave every tool with a HOME that does not exist, so those tools get the
+// workspace root, which always exists and is theirs to write.
+func toolEnvironmentOverrides(workspace string, isDirectory func(string) bool) []string {
+	if isDirectory == nil {
+		isDirectory = func(path string) bool {
+			information, err := os.Stat(path)
+			return err == nil && information.IsDir()
+		}
+	}
+	for _, entry := range sandboxd.ToolBaseEnvironment() {
+		if home, found := strings.CutPrefix(entry, "HOME="); found && !isDirectory(home) {
+			return []string{"HOME=" + workspace}
+		}
+	}
+	return nil
 }
 
 func defaultDependencies() daemonDependencies {

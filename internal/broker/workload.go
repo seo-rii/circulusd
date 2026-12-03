@@ -59,13 +59,21 @@ func (dispatcher *WorkloadDispatcher) Dispatch(
 	if dispatcher == nil || ctx == nil {
 		return DispatchStartExecution{}, ErrInvalidRequest
 	}
+	entered := dispatcher.consumer.now()
 	permit, err := dispatcher.admitter.AdmitDispatch(ctx, request.Dispatch)
 	if err != nil {
 		return DispatchStartExecution{}, err
 	}
+	// request.Now was read before admission. Carry the time admission took
+	// into the start request so the consumer's deadline check sees it; whole
+	// milliseconds keep the time encodable for the Session store.
+	elapsed := dispatcher.consumer.now().Sub(entered).Truncate(time.Millisecond)
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	return dispatcher.consumer.StartExactAttempt(ctx, DispatchStartRequest{
 		Authority:     request.Authority,
-		Now:           request.Now,
+		Now:           request.Now.Add(elapsed),
 		Dispatch:      permit,
 		CommandDigest: request.CommandDigest,
 	})

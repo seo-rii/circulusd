@@ -30,11 +30,12 @@ pnpm install --frozen-lockfile
 | Fuzzing | `pnpm fuzz:list`, `pnpm fuzz` | See [`fuzzing.md`](fuzzing.md). |
 | TypeScript and harness tests | `pnpm test` | Every workspace package's `test` script. |
 | TypeScript type check | `pnpm check` | `tsc -p tsconfig.json` per package. |
-| Lint | `pnpm lint` | `oxlint --deny-warnings` over `packages`, `workers` and `harness`. |
+| Lint | `pnpm lint` | `oxlint --deny-warnings` over `packages`, `workers`, `harness` and `scripts`. |
 | API contract checker | `python3 api/proto/check_contract.py` | Needs `protoc` and the Python `protobuf` package. |
 | Contract checker tests | `python3 -m unittest api.proto.check_contract_test` | Run from the repository root. |
-| Script tests (Node) | `node --test scripts/tests/prepare-native-*.test.mjs scripts/tests/update-rpc-digests.test.mjs` | Needs `pnpm install` (esbuild). |
+| Script tests (Node) | `node --test scripts/tests/prepare-native-*.test.mjs scripts/tests/private-io.test.mjs scripts/tests/update-rpc-digests.test.mjs` | Needs `pnpm install` (esbuild). |
 | Script tests (Python) | `python3 scripts/tests/test_isolated_codex_test.py` | Tests `scripts/test-isolated-codex.py`. |
+| SPEC lint | `python3 scripts/spec-lint.py` | Section references, heading numbering, replaced terms and `spec:` markers. Tests: `python3 scripts/tests/spec_lint_test.py`. |
 | Native celld fork | see [`deploy/native-celld/README.md`](../deploy/native-celld/README.md) | Python, Node and Rust checks. |
 | Live gates | environment variables in [Opt-in live gates](#opt-in-live-gates) | Skipped unless selected. |
 
@@ -56,11 +57,11 @@ parallel jobs. `go` runs `go build`, `go vet`, a `gofmt -l` check and
 `go test -race ./...` with the toolchain from the `go.mod` `toolchain`
 directive. `node` uses the Node.js version in `.tool-versions` and the pnpm
 version in `packageManager`, and runs `pnpm install --frozen-lockfile`,
-`pnpm check`, `pnpm lint`, `pnpm test`, `check:rpc-digests` and the four
+`pnpm check`, `pnpm lint`, `pnpm test`, `check:rpc-digests` and the five
 Node script tests. `contracts` installs Python 3.12, pinned `protobuf` and
 `jsonschema`, and protoc 3.21.12 from the protobuf release archive (checked
-against a pinned SHA-256), and runs the contract checker, its tests and the two
-Python script tests. `helm` runs `helm lint` and `helm template` for both chart
+against a pinned SHA-256), and runs the contract checker, its tests, the two
+Python script tests and the SPEC lint. `helm` runs `helm lint` and `helm template` for both chart
 profiles. The `node` and `contracts` jobs fail if a step leaves a change in
 `git status`.
 CI does not run `native-rpc-output-gate.test.mjs`, the opt-in live gates, fuzzing
@@ -114,7 +115,7 @@ The pnpm workspace (`pnpm-workspace.yaml`) contains `packages/*`, `workers/*`,
 | `@circulusd/pi-runtime` | `workers/pi-runtime` | `vitest run` | `tsc -p tsconfig.json` |
 | `@circulusd/session-host` | `workers/session-host` | `vitest run` | `tsc -p tsconfig.json` |
 | `@circulusd/state-app` | `workers/state-app` | `vitest run` | `tsc -p tsconfig.json` |
-| `@circulusd/harness-backend` | `harness/backend` | `node --test` (listed files) | `tsc -p tsconfig.json` |
+| `@circulusd/harness-backend` | `harness/backend` | `node --test test/*.test.ts` | `tsc -p tsconfig.json` |
 | `@circulusd/harness-frontend` | `harness/frontend` | `node --test test/*.test.mjs` | none |
 
 ```sh
@@ -142,8 +143,22 @@ pnpm --filter @circulusd/state-app check:worker-types
 python3 api/proto/check_contract.py
 python3 -m unittest api.proto.check_contract_test
 python3 scripts/tests/test_isolated_codex_test.py
+python3 scripts/tests/spec_lint_test.py
+python3 scripts/spec-lint.py
 python3 -m unittest discover -s deploy/native-celld -p test_build.py -v
 ```
+
+`scripts/spec-lint.py` needs only the standard library. It fails when a
+numbered `SPEC.md` heading repeats or skips a number, when a `§x.y` reference
+in `SPEC.md` or in a source or document file names no `SPEC.md` heading, when
+a term an earlier revision replaced (for example `policyGeneration`) reappears
+in the `SPEC.md` body, or when a `<!-- spec:<name>:begin -->` marker has no
+single matching end. A section sign right after an RFC number
+(`RFC 9110 §11.6.1`) cites that RFC and is not checked. It does not judge
+whether a reference names the right section. Past reviews (`docs/review-*.md`)
+are not checked, because they cite the section numbers of the revision they
+reviewed. When a `SPEC.md` section is renumbered, update the references the
+lint reports in the same change.
 
 `check_contract.py` compiles `api/proto/circulus/v1alpha/*.proto` with
 `protoc` and validates the wire-contract rules and the JSON Schemas in
@@ -159,12 +174,15 @@ schema test classes in `check_contract_test.py` are skipped.
 node --test scripts/tests/prepare-native-pi.test.mjs \
   scripts/tests/prepare-native-state-app.test.mjs \
   scripts/tests/prepare-native-storage.test.mjs \
+  scripts/tests/private-io.test.mjs \
   scripts/tests/update-rpc-digests.test.mjs
 ```
 
 The first three test the `scripts/prepare-native-*.mjs` preparation tools and
-import `esbuild` from the root dependencies. `update-rpc-digests.test.mjs`
-tests `workers/state-app/scripts/update-rpc-digests.mjs`.
+import `esbuild` from the root dependencies. `private-io.test.mjs` tests
+`scripts/lib/private-io.mjs`, the argument, private-file and output-directory
+handling those three tools share. `update-rpc-digests.test.mjs` tests
+`workers/state-app/scripts/update-rpc-digests.mjs`.
 
 `scripts/tests/native-rpc-output-gate.test.mjs` runs the celld JavaScript
 harness from a patched native celld checkout. Set
@@ -216,6 +234,19 @@ Two other generated files have their own commands:
   harness embeds the bundle.
 - `pnpm --filter @circulusd/state-app types:worker` regenerates
   `workers/state-app/worker-configuration.d.ts` from `wrangler.jsonc`.
+
+The gateway stored-state fixtures deliberately have no update switch:
+
+- `internal/mcpgateway/testdata/native-repository-v3.hex` and
+  `internal/modelgateway/testdata/native-model-admission-v3.hex` are native
+  aggregates written by a released build. `native_golden_test.go` in each
+  package checks that they still decode, and pins the policy digest of a fixed
+  configuration.
+- Both encodings are derived by reflection from Go types. If one of these tests
+  fails after a field was added, renamed or removed, deployed state would stop
+  decoding or be rejected as a policy change. Do not regenerate the fixture:
+  add a versioned decode path for the old bytes, and add a new fixture for the
+  new version next to the old one.
 
 ## Protobuf regeneration
 

@@ -3,6 +3,7 @@ package platformauth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/hancomac/circulusd/internal/auth"
 	"github.com/hancomac/circulusd/internal/identity"
+	"github.com/hancomac/circulusd/internal/publicsession"
 )
 
 type recordingPAT struct {
@@ -95,12 +97,29 @@ func TestMalformedCredentialsAndRoutesNeverReachPATStore(t *testing.T) {
 }
 
 func TestPATFailureAndInvalidPrincipalAreRedacted(t *testing.T) {
-	for _, kind := range []string{"store", "tenant", "subject", "pat"} {
+	for _, kind := range []string{"store", "contended", "unknown", "expired", "revoked", "scope", "tenant", "subject", "pat"} {
 		t.Run(kind, func(t *testing.T) {
 			a, p, base := fixture(t)
+			// Every failure is reduced to one exact sentinel with no detail.
+			// A credential that could not be checked is not an invalid one,
+			// and a valid token without the scope is a denial.
+			want := auth.ErrInvalidCredential
 			switch kind {
 			case "store":
-				p.err = errors.New("secret credential details")
+				p.err = fmt.Errorf("load PAT: %w", errors.New("secret credential details"))
+				want = publicsession.ErrRepositoryFailure
+			case "contended":
+				p.err = auth.ErrPATStoreContended
+				want = publicsession.ErrRepositoryFailure
+			case "unknown":
+				p.err = auth.ErrInvalidCredential
+			case "expired":
+				p.err = auth.ErrCredentialExpired
+			case "revoked":
+				p.err = auth.ErrCredentialRevoked
+			case "scope":
+				p.err = auth.ErrInsufficientScope
+				want = publicsession.ErrAccessDenied
 			case "tenant":
 				p.principal.TenantID = "invalid"
 			case "subject":
@@ -111,8 +130,8 @@ func TestPATFailureAndInvalidPrincipalAreRedacted(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, base+"/turns", nil)
 			r.Header.Set("Authorization", "Bearer pat_"+strings.Repeat("A", 43))
 			principal, err := a.Authenticate(r.Context(), r)
-			if err != auth.ErrInvalidCredential || principal.TenantID != "" || principal.SubjectID != "" {
-				t.Fatalf("unsafe error/principal: %v", err)
+			if err != want || principal.TenantID != "" || principal.SubjectID != "" {
+				t.Fatalf("unsafe error/principal: %v, want exactly %v", err, want)
 			}
 		})
 	}

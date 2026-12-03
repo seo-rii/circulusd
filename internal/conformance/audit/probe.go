@@ -1,6 +1,6 @@
 // Package audit defines the durable audit-sink conformance gate. It enumerates
 // the audit-record integrity properties a provisioned production audit sink must
-// prove (SPEC §48.3: a monotonic sequence is MUST, and a hash chain plus periodic
+// prove (SPEC §48.4: a monotonic sequence is MUST, and a hash chain plus periodic
 // signed checkpoint are the production integrity requirement), and produces one
 // conformance Result per property.
 //
@@ -44,13 +44,13 @@ func RequiredChecks() []Check {
 		{
 			ID:          "durable-chain",
 			Component:   "audit.durable-chain",
-			Reference:   "SPEC §48.3",
+			Reference:   "SPEC §48.4",
 			Description: "audit records form a durable, append-only, monotonic hash chain so a removed or reordered record is detectable",
 		},
 		{
 			ID:          "signed-checkpoint",
 			Component:   "audit.signed-checkpoint",
-			Reference:   "SPEC §48.3",
+			Reference:   "SPEC §48.4",
 			Description: "a periodic signed checkpoint over the audit chain is emitted and verifies against the sink signing identity",
 		},
 	}
@@ -61,7 +61,7 @@ func RequiredChecks() []Check {
 // promotable.
 type Provenance struct {
 	Version           string
-	BinaryDigest      string // canonical sha256:... or empty
+	BinaryDigest      string // canonical sha256:...; an empty digest makes a PASS reference-only
 	EnvironmentDigest string // canonical sha256:... or empty
 	Kernel            string
 	Architecture      string
@@ -122,7 +122,18 @@ func QualifyReport(ctx context.Context, probe AuditProbe) conformance.Report {
 		default:
 			result.Status = conformance.Pass
 		}
-		_ = collector.Add(result)
+		if err := collector.Add(result); err != nil {
+			// The probe's provenance does not validate (a digest that is not
+			// canonical sha256, for one). Dropping the result would leave the
+			// component missing with no cause; report it instead, without the
+			// rejected evidence.
+			_ = collector.Add(conformance.Result{
+				Component: check.Component,
+				Status:    conformance.Fail,
+				Reason:    fmt.Sprintf("check %q returned invalid evidence: %v", check.ID, err),
+				Evidence:  evidence(Provenance{Reference: provenance.Reference}),
+			})
+		}
 	}
 	return collector.Report()
 }
@@ -143,6 +154,10 @@ func evidence(provenance Provenance) conformance.Evidence {
 		result.Mock = true
 		result.BinaryDigest = ""
 		result.EnvironmentDigest = ""
+	} else if provenance.BinaryDigest == "" {
+		// External evidence is opt-in. A probe that does not identify the binary
+		// it qualified is not promotable, whatever its checks returned.
+		result.Class = conformance.EvidenceClassReferenceOnly
 	} else {
 		result.Class = conformance.EvidenceClassExternal
 	}
