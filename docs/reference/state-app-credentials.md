@@ -92,9 +92,11 @@ broker policy (see `docs/unit11-operator.md`).
 
 - **Missing policy:** turn planning (admission policy) or broker calls (broker
   policy) fail with `FAILED_PRECONDITION`. Other Session requests still work.
-- **Malformed policy:** the `SessionCell` constructor throws. Every Session
-  request then fails, not only planning or broker calls. Check the JSON before
-  deploying.
+- **Malformed policy:** only the requests that use it fail, with
+  `FAILED_PRECONDITION`. A malformed admission policy fails turn planning and
+  every Session command (any command may grant or renew a turn lease); a
+  malformed broker policy fails broker calls. Session reads keep working.
+  Check the JSON before deploying.
 
 ## Audit checkpoint signer keys
 
@@ -126,8 +128,9 @@ pinned key covers it. `CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS` pins those keys:
   for the other.
 - **Missing binding:** checkpoint and prune commands fail with
   `FAILED_PRECONDITION`. Appends and reads still work.
-- **Malformed binding:** the `AuditCell` constructor throws, and every Audit
-  request fails, as with a malformed host policy.
+- **Malformed binding:** checkpoint and prune commands fail with
+  `FAILED_PRECONDITION`, as with a missing binding. Appends and reads still
+  work.
 - **Rotating:** add the new key next to the old one, sign new checkpoints with
   it, then remove the old key once no prune still needs a checkpoint it signed.
 

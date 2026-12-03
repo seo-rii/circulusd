@@ -164,6 +164,43 @@ describe("authoritative Session admission planning", () => {
     expect(stale.payload).toMatchObject({ ok: false, error: { code: "STALE_GENERATION" } });
   });
 
+  it("confines a malformed host policy to the Session routes that use it", async () => {
+    const { storage, request } = await setup();
+    const physical = (name: string) => ({ toString: () => name, equals: (other: unknown) => String(other) === name });
+    const reopen = (policies: Record<string, unknown>) => new SessionCell(
+      { storage, id: physical(sessionCellName(id("tenant"), id("sess"))) } as never,
+      { SESSION_CELL: { idFromName: physical }, ...policies } as never, () => NOW);
+    const initialization = envelope("session.initialize", { tenantId: id("tenant"), userId: id("subject"),
+      workspaceId: id("ws"), sessionId: id("sess"), runtimeRevisionDigest: digest("a"), policySnapshotDigest: digest("b"),
+      emergencyOverlayDigest: digest("c"), engineKind: "low-level", adapterAbiVersion: 2, checkpointSchemaVersion: 2,
+      placementGeneration: 1, sandboxGeneration: 1, authorizationGeneration: 7 });
+    const good = reopen({ CIRCULUSD_STATE_ADMISSION_POLICY: { turnLeaseTTLms: 120_000 } });
+    const planned = await good.planSessionTurnAdmission(envelope("session.execute", request));
+    if (!planned.payload.ok) throw new Error("missing plan");
+    const plan = planned.payload.result as Record<string, NormalizedValue>;
+    const genesis = await engine().createGenesisCheckpoint({ turnId: request.proposedTurnId, input, initialCoreState: createPiAgentCoreInitialState() });
+    const enqueue = envelope("session.execute", { kind: "enqueue_turn", commandId: plan.commandId,
+      expectedEventSequence: plan.expectedEventSequence, transactionTime: NOW, turnId: request.proposedTurnId, input,
+      inputDigest: request.inputDigest, genesisCheckpoint: genesis, turnLeaseGeneration: plan.turnLeaseGeneration,
+      leaseExpiresAt: plan.leaseExpiresAt, publicAdmission: { tenantId: request.tenantId, actorSubjectId: request.actorSubjectId,
+        authorizationGeneration: 7, idempotencyKeyDigest: request.idempotencyKeyDigest, requestDigest: request.requestDigest } });
+
+    // A malformed admission policy: the cell still starts and initializes, but
+    // planning and every command fail with FAILED_PRECONDITION and change nothing.
+    const badAdmission = reopen({ CIRCULUSD_STATE_ADMISSION_POLICY: "{not json" });
+    expect((await badAdmission.initializeSession(initialization)).payload).toMatchObject({ ok: true, result: { replayed: true } });
+    expect((await badAdmission.planSessionTurnAdmission(envelope("session.execute", request))).payload)
+      .toMatchObject({ ok: false, error: { code: "FAILED_PRECONDITION" } });
+    expect((await badAdmission.executeSessionCommand(enqueue)).payload)
+      .toMatchObject({ ok: false, error: { code: "FAILED_PRECONDITION" } });
+
+    // A malformed broker policy does not stop Session commands (the broker route
+    // itself is covered in host.broker-ingress.test.ts).
+    const badBroker = reopen({ CIRCULUSD_STATE_ADMISSION_POLICY: { turnLeaseTTLms: 120_000 },
+      CIRCULUSD_STATE_BROKER_POLICY: { engineStepLimits: {} } });
+    expect((await badBroker.executeSessionCommand(enqueue)).payload).toMatchObject({ ok: true, result: { replayed: false } });
+  });
+
   it("lets the same Session CAS reject a plan superseded by another admission", async () => {
     const { cell, request } = await setup();
     const first = await cell.planSessionTurnAdmission(envelope("session.execute", request));

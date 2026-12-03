@@ -287,6 +287,22 @@ function trustedQueryTime(clock: () => number): number {
   return now;
 }
 
+
+/**
+ * Parses one trusted host binding. A malformed binding must not take the whole
+ * cell down: it is reported as not `ok`, and only the routes that use it fail,
+ * with FAILED_PRECONDITION.
+ */
+function parsedHostBinding<Value>(
+  parse: () => Value,
+): { readonly ok: true; readonly value: Value } | { readonly ok: false } {
+  try {
+    return { ok: true, value: parse() };
+  } catch {
+    return { ok: false };
+  }
+}
+
 function typedPayload<Payload>(value: unknown): Payload {
   return value as Payload;
 }
@@ -372,10 +388,16 @@ interface AuditEntriesQuery extends AuthorizedControlQuery {
   readonly limit: number;
 }
 
+function invalidSessionAdmissionPolicy(): never {
+  sessionError("FAILED_PRECONDITION", "trusted Session admission policy is invalid");
+}
+
 export class SessionCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
   private readonly brokerPolicy: SessionBrokerPolicy | null;
+  private readonly brokerPolicyInvalid: boolean;
   private readonly turnLeasePolicy: SessionTurnLeasePolicy | null;
+  private readonly turnLeasePolicyInvalid: boolean;
   private readonly admissionClock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     SessionAggregateState,
@@ -393,13 +415,27 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
     clock: () => number = Date.now,
   ) {
     super(state, environment);
-    const turnLeasePolicy = sessionAdmissionHostPolicy(environment.CIRCULUSD_STATE_ADMISSION_POLICY);
+    // A malformed policy fails only what uses it: the admission policy every
+    // Session command (any of which may grant or renew a turn lease) and turn
+    // planning, the broker policy the broker route. Reads keep working.
+    const admissionPolicy = parsedHostBinding(
+      () => sessionAdmissionHostPolicy(environment.CIRCULUSD_STATE_ADMISSION_POLICY),
+    );
+    const turnLeasePolicy = admissionPolicy.ok ? admissionPolicy.value : null;
     this.turnLeasePolicy = turnLeasePolicy;
+    this.turnLeasePolicyInvalid = !admissionPolicy.ok;
     this.admissionClock = clock;
-    this.brokerPolicy = sessionBrokerHostPolicy(environment.CIRCULUSD_STATE_BROKER_POLICY);
+    const brokerPolicy = parsedHostBinding(
+      () => sessionBrokerHostPolicy(environment.CIRCULUSD_STATE_BROKER_POLICY),
+    );
+    this.brokerPolicy = brokerPolicy.ok ? brokerPolicy.value : null;
+    this.brokerPolicyInvalid = !brokerPolicy.ok;
     this.kernel = new TransactionalAggregateKernel(
       state,
-      turnLeasePolicy === null ? sessionAdapter : {
+      !admissionPolicy.ok ? {
+        ...sessionAdapter,
+        apply: async () => invalidSessionAdmissionPolicy(),
+      } : turnLeasePolicy === null ? sessionAdapter : {
         ...sessionAdapter,
         // Lease grants at activation and renewals use only this trusted policy.
         apply: (current, command, context) => applySessionCommand(current, command, { ...context, turnLeasePolicy }),
@@ -421,6 +457,7 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
 
   planSessionTurnAdmission(request: unknown): Promise<HostRpcResponse<unknown>> {
     return invokeHostRpc("session.execute", request, parseSessionAdmissionPlanningRequest, async (input) => {
+      if (this.turnLeasePolicyInvalid) invalidSessionAdmissionPolicy();
       const ttl = this.turnLeasePolicy?.turnLeaseTTLms ?? null;
       if (ttl === null) sessionError("FAILED_PRECONDITION", "trusted Session admission policy is unavailable");
       return this.kernel.query(input, async (state, query, context) => {
@@ -436,6 +473,7 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
 
   brokerSession(request: unknown): Promise<HostRpcResponse<SessionBrokerTurn | SessionBrokerOperationReceipt | SessionBrokerReceiptValue>> {
     return invokeHostRpc("session.execute", request, parseTypedBrokerPayload, async (input) => {
+      if (this.brokerPolicyInvalid) sessionError("FAILED_PRECONDITION", "trusted Session broker runtime policy is invalid");
       const policy = this.brokerPolicy;
       if (policy === null) sessionError("FAILED_PRECONDITION", "trusted Session broker runtime policy is unavailable");
       if (input.operation === "read-turn" || input.operation === "lookup-operation") {
@@ -833,6 +871,7 @@ export class CapabilityGenerationCell extends DurableObject<StateHostEnvironment
 export class AuditCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
   private readonly kernel: AuditCellKernel;
+  private readonly checkpointKeysInvalid: boolean;
 
   constructor(
     state: StateHostContext,
@@ -840,12 +879,17 @@ export class AuditCell extends DurableObject<StateHostEnvironment> {
     clock: () => number = Date.now,
   ) {
     super(state, environment);
-    // A malformed key binding fails every Audit request, as a malformed
-    // Session host policy does; an absent one only disables retention.
+    // An absent key binding disables retention; a malformed one fails the
+    // checkpoint and prune commands that need it, while appends and reads,
+    // which never use a key, keep working.
+    const checkpointTrust = parsedHostBinding(
+      () => auditCheckpointTrustPolicy(environment.CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS),
+    );
+    this.checkpointKeysInvalid = !checkpointTrust.ok;
     this.kernel = new AuditCellKernel(
       state,
       cellRoute(state, environment, "AUDIT_CELL"),
-      auditCheckpointTrustPolicy(environment.CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS),
+      checkpointTrust.ok ? checkpointTrust.value : [],
       clock,
     );
   }
@@ -866,7 +910,17 @@ export class AuditCell extends DurableObject<StateHostEnvironment> {
       "audit.execute",
       request,
       typedPayload<AuditCommand>,
-      (command) => this.kernel.execute(command),
+      (command) => {
+        if (
+          this.checkpointKeysInvalid &&
+          command !== null &&
+          typeof command === "object" &&
+          (command.kind === "record_audit_checkpoint" || command.kind === "prune_audit_prefix")
+        ) {
+          controlError("FAILED_PRECONDITION", "the audit checkpoint key binding is invalid");
+        }
+        return this.kernel.execute(command);
+      },
     );
   }
 

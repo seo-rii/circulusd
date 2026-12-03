@@ -3481,12 +3481,7 @@ describe("named aggregate cells", () => {
       .rejects.toMatchObject({ code: "PERMISSION_DENIED" });
   });
 
-  it("fails every Audit request closed on a malformed checkpoint key binding", () => {
-    const route = routedCellContext(
-      new FakeTransactionalStorage(),
-      "AUDIT_CELL",
-      auditCellName("tenant-1"),
-    );
+  it("fails only Audit maintenance closed on a malformed checkpoint key binding", async () => {
     for (const checkpointKeys of [
       "not json",
       { keys: [] },
@@ -3494,10 +3489,18 @@ describe("named aggregate cells", () => {
       { keys: [{ keyId: "checkpoint-v1", publicKeyHex: `01${"00".repeat(31)}` }] },
       { keys: [{ keyId: "checkpoint-v1", publicKeyHex: "ab" }] },
     ]) {
-      expect(() => new AuditCell(route.state, {
-        ...route.environment,
-        CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS: checkpointKeys,
-      } as never)).toThrow(expect.objectContaining({ code: "FAILED_PRECONDITION" }));
+      // The cell is constructed and initialized; appends and reads need no key.
+      const harness = await auditHarness({ checkpointKeys });
+      for (let sequence = 0; sequence < 3; sequence += 1) {
+        await harness.append(sequence);
+      }
+      const [, second, third] = await harness.read(0, 10);
+      await expect(harness.checkpoint(3, third!.hash)).rejects.toMatchObject({
+        code: "FAILED_PRECONDITION",
+      });
+      await expect(harness.execute(harness.pruneCommand(3, 3, 2, second!.hash)))
+        .rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+      expect((await harness.status()).sequence).toBe(3);
     }
   });
 
