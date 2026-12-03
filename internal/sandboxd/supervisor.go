@@ -44,6 +44,10 @@ type Supervisor struct {
 	clock             func() time.Time
 	terminalRetention time.Duration
 	maximumTerminal   int
+	// maximumTerminalBytes bounds terminalBytes, the replay bytes held by
+	// the records in terminalOrder.
+	maximumTerminalBytes int
+	terminalBytes        int
 
 	nextRecordID uint64
 	processes    map[uint64]*processRecord
@@ -108,8 +112,11 @@ type processRecord struct {
 	terminal          bool
 	result            ProcessResult
 	done              chan struct{}
-	// terminalAt is guarded by Supervisor.mu.
+	// terminalAt and terminalBytes are guarded by Supervisor.mu.
 	terminalAt time.Time
+	// terminalBytes is the size of the replay buffer the finished record
+	// keeps; the exit event is the last one, so it no longer changes.
+	terminalBytes int
 }
 
 type eventSubscriber struct {
@@ -170,7 +177,7 @@ func NewSupervisor(config Config) (*Supervisor, error) {
 	if config.UnattendedOutputGrace == 0 {
 		config.UnattendedOutputGrace = DefaultUnattendedOutputGrace
 	}
-	if config.TerminalRetention < 0 || config.MaximumTerminalProcesses < 0 {
+	if config.TerminalRetention < 0 || config.MaximumTerminalProcesses < 0 || config.MaximumTerminalReplayBytes < 0 {
 		return nil, fmt.Errorf("%w: terminal process retention must not be negative", ErrInvalidConfig)
 	}
 	if config.TerminalRetention == 0 {
@@ -178,6 +185,9 @@ func NewSupervisor(config Config) (*Supervisor, error) {
 	}
 	if config.MaximumTerminalProcesses == 0 {
 		config.MaximumTerminalProcesses = DefaultMaximumTerminalProcesses
+	}
+	if config.MaximumTerminalReplayBytes == 0 {
+		config.MaximumTerminalReplayBytes = DefaultMaximumTerminalReplayBytes
 	}
 	if config.Clock == nil {
 		config.Clock = time.Now
@@ -219,6 +229,8 @@ func NewSupervisor(config Config) (*Supervisor, error) {
 		processIDs:        make(map[string]spawnIdentity),
 		inflightReq:       make(map[string]*spawnCall),
 		inflightProc:      make(map[string]*spawnCall),
+
+		maximumTerminalBytes: config.MaximumTerminalReplayBytes,
 	}, nil
 }
 
@@ -536,6 +548,7 @@ func (supervisor *Supervisor) Spawn(
 		record.terminal = true
 		result := record.result
 		supervisor.publishLocked(record, ProcessEvent{Type: EventExit, Result: result})
+		replayBytes := record.replayBytes
 		record.mu.Unlock()
 
 		// Queue for eviction before Wait returns, so a caller that observed
@@ -543,6 +556,8 @@ func (supervisor *Supervisor) Spawn(
 		// under supervisor.mu to keep terminalOrder in clock order.
 		supervisor.mu.Lock()
 		record.terminalAt = supervisor.clock()
+		record.terminalBytes = replayBytes
+		supervisor.terminalBytes += replayBytes
 		supervisor.terminalOrder = append(supervisor.terminalOrder, record)
 		supervisor.evictTerminalLocked()
 		supervisor.mu.Unlock()
@@ -863,8 +878,9 @@ func (supervisor *Supervisor) processForHandle(handle ProcessHandle) (*processRe
 }
 
 // evictTerminalLocked drops finished records whose retention has elapsed, and
-// the oldest finished records beyond the retained count, together with their
-// replay buffers and request/process ID reservations. Callers hold
+// the oldest finished records beyond the retained count or replay bytes,
+// together with their replay buffers and request/process ID reservations. The
+// newest finished record is never evicted for its size alone. Callers hold
 // supervisor.mu.
 func (supervisor *Supervisor) evictTerminalLocked() {
 	if len(supervisor.terminalOrder) == 0 {
@@ -873,10 +889,13 @@ func (supervisor *Supervisor) evictTerminalLocked() {
 	now := supervisor.clock()
 	evicted := 0
 	for _, record := range supervisor.terminalOrder {
-		if len(supervisor.terminalOrder)-evicted <= supervisor.maximumTerminal &&
+		retained := len(supervisor.terminalOrder) - evicted
+		if retained <= supervisor.maximumTerminal &&
+			(supervisor.terminalBytes <= supervisor.maximumTerminalBytes || retained == 1) &&
 			now.Before(record.terminalAt.Add(supervisor.terminalRetention)) {
 			break
 		}
+		supervisor.terminalBytes -= record.terminalBytes
 		delete(supervisor.processes, record.handle.recordID)
 		if identity, exists := supervisor.requests[record.requestID]; exists && identity.handle == record.handle {
 			delete(supervisor.requests, record.requestID)
