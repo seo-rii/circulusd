@@ -1101,8 +1101,15 @@ func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.
 		call.err = err
 		if (err == nil && rule.keepSuccess) || (err != nil && rule.keepFailure) {
 			call.expiresAt = handler.now().Add(idempotencyReceiptRetention)
-			if call.expiresAt.Before(rule.until) {
-				call.expiresAt = rule.until
+			if !rule.until.IsZero() {
+				// The permits behind until are judged by the wall clock.
+				// Without a monotonic reading the receipt expires by that
+				// clock too, so a wall-clock step cannot drop it while the
+				// permits still admit a retry.
+				call.expiresAt = call.expiresAt.Round(0)
+				if call.expiresAt.Before(rule.until) {
+					call.expiresAt = rule.until
+				}
 			}
 		} else {
 			// Joined callers still read this outcome from call.
