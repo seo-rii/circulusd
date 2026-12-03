@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -345,22 +346,65 @@ func (e *executor) execute(ctx context.Context, plan spawnPlan) (*runResult, err
 	return result, nil
 }
 
-// afterSpawn feeds stdin and collects the process; the process exists by now.
+// afterSpawn collects the process and feeds its stdin; the process exists by
+// now. The event stream is attached first and stdin is fed while it is being
+// read: a script that answers its input as it reads would otherwise write
+// with nobody attached, and sandboxd keeps only a bounded window of output
+// for a client that is not there yet.
 func (e *executor) afterSpawn(ctx context.Context, handle *v1.ProcessHandle, plan spawnPlan) (*runResult, error) {
+	feed := &stdinFeed{}
 	if plan.stdin != "" {
-		// A script that exits without draining stdin makes a later write fail
-		// (EPIPE, or "process exited"); that is the script's business, not an
-		// error of the run, so the result is still collected. sandboxd closes
-		// its end of the pipe on a failed write.
-		if err := e.feedStdin(ctx, handle, []byte(plan.stdin)); err != nil {
-			if ctx.Err() != nil {
-				e.cancel(handle, "client gone")
-				return nil, ctx.Err()
-			}
-			logf("stdin for %s not fully delivered: %v", handle.GetProcessId().GetValue(), err)
+		feed.run = func(feedCtx context.Context) error {
+			return e.feedStdin(feedCtx, handle, []byte(plan.stdin))
 		}
 	}
-	return e.collect(ctx, handle, plan.timeout)
+	result, err := e.collect(ctx, handle, plan.timeout, feed)
+	// A script that exits without draining stdin makes a later write fail
+	// (EPIPE, or "process exited"), or leaves one cut short here; that is the
+	// script's business, not an error of the run. sandboxd closes its end of
+	// the pipe on a failed write.
+	if feedErr := feed.stop(); feedErr != nil && ctx.Err() == nil {
+		logf("stdin for %s not fully delivered: %v", handle.GetProcessId().GetValue(), feedErr)
+	}
+	return result, err
+}
+
+// stdinFeed delivers a run's stdin in the background, once, after the event
+// stream is attached. stop ends a delivery still in flight and waits for it,
+// so the executor is never used by two goroutines after it returns.
+type stdinFeed struct {
+	run func(context.Context) error
+
+	once   sync.Once
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
+}
+
+func (feed *stdinFeed) start(ctx context.Context) {
+	if feed.run == nil {
+		return
+	}
+	feed.once.Do(func() {
+		feedCtx, cancel := context.WithCancel(ctx)
+		feed.cancel = cancel
+		feed.done = make(chan struct{})
+		go func() {
+			defer close(feed.done)
+			feed.err = feed.run(feedCtx)
+		}()
+	})
+}
+
+// stop returns the delivery's error, or nil when it never started.
+func (feed *stdinFeed) stop() error {
+	feed.once.Do(func() {})
+	if feed.done == nil {
+		return nil
+	}
+	feed.cancel()
+	<-feed.done
+	return feed.err
 }
 
 // feedStdin streams the data in protocol-sized chunks and closes stdin.
@@ -406,8 +450,9 @@ func (c *capture) push(chunk []byte) {
 // RPC is bounded by the protocol's maximum deadline, so a long run re-attaches
 // after the last seen sequence. It does the same when sandboxd disconnects a
 // lagging attachment or has no attachment capacity; any other stream failure
-// is fatal.
-func (e *executor) collect(ctx context.Context, handle *v1.ProcessHandle, timeout time.Duration) (*runResult, error) {
+// is fatal. feed starts once the first event shows the stream is attached, and
+// is stopped before the executor sends a cancel of its own.
+func (e *executor) collect(ctx context.Context, handle *v1.ProcessHandle, timeout time.Duration, feed *stdinFeed) (*runResult, error) {
 	var stdout, stderr capture
 	started := time.Now()
 	var after uint64
@@ -417,6 +462,7 @@ func (e *executor) collect(ctx context.Context, handle *v1.ProcessHandle, timeou
 		stream, err := e.client.attach(attachCtx, handle, after)
 		if err != nil {
 			cancel()
+			_ = feed.stop()
 			if ctx.Err() == nil {
 				e.cancel(handle, "attach failed")
 			}
@@ -426,6 +472,7 @@ func (e *executor) collect(ctx context.Context, handle *v1.ProcessHandle, timeou
 		for stream.Receive() {
 			event := stream.Msg()
 			after = event.GetSequence()
+			feed.start(ctx)
 			switch payload := event.GetEvent().(type) {
 			case *v1.ProcessEvent_Stdout:
 				stdout.push(payload.Stdout.GetData())
@@ -471,14 +518,17 @@ func (e *executor) collect(ctx context.Context, handle *v1.ProcessHandle, timeou
 			}, nil
 		}
 		if ctx.Err() != nil {
+			_ = feed.stop()
 			e.cancel(handle, "client gone")
 			return nil, ctx.Err()
 		}
 		if time.Since(started) > timeout+maximumAttachmentDuration {
+			_ = feed.stop()
 			e.cancel(handle, "no exit within deadline")
 			return nil, fmt.Errorf("sandbox process did not report an exit within its deadline (%v)", streamErr)
 		}
 		if streamErr != nil && !attachExpired && !canReattach(streamErr) {
+			_ = feed.stop()
 			e.cancel(handle, "attach stream failed")
 			return nil, fmt.Errorf("sandbox process stream failed: %w", streamErr)
 		}

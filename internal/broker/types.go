@@ -27,6 +27,10 @@ var (
 	ErrDispatchAlreadyStarted     = errors.New("broker: dispatch attempt already started")
 	ErrDispatchStartUnknown       = errors.New("broker: dispatch start outcome unknown")
 	ErrDispatchStarterUnavailable = errors.New("broker: dispatch starter unavailable")
+	// ErrDispatchStartExpired reports a fresh start claim that came back too
+	// late for its provider to be started inside the start grace. The claim is
+	// consumed and the provider was not called.
+	ErrDispatchStartExpired = errors.New("broker: dispatch start claim returned past its start window")
 )
 
 type Digest [32]byte

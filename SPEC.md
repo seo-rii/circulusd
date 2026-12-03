@@ -825,8 +825,8 @@ Pi Worker는 언제든 종료되거나 다른 `agentd`에서 다시 만들어질
 6. hook graph 결정 및 freeze
 7. versioned extension persistent state 연결
 8. Session DO에서 현재 turn/effect state 조회
-9. stale authority가 없는 새 TurnAuthority 생성
-10. 필요한 경우 AgentEngine resume
+9. Session DO가 발급한 현재 turn의 TurnAuthority 수신 (SessionHost는 authority를 만들거나 갱신하지 않는다, §9.4)
+10. 진행 중인 turn이 있으면 engine-step grant를 받아 committed checkpoint에서 다음 step 수행 (§9.2.1)
 ```
 
 cold start는 extension `shutdown()`이 이전 Worker에서 실행되었다고 가정해서는 안 된다.
@@ -1452,6 +1452,39 @@ Session DO 책임:
 - API idempotency record
 - SSE durable event cursor
 
+#### 15.2.1 Session hot state와 history archive
+
+Session DO hot state는 command마다 decode·검증하는 하나의 host record이므로 session의 수명에 따라 자라서는 안 된다. reference state app은 고정 window 밖의 record를 cell별 인증된 history archive로 옮긴다. archive는 anchor가 hot state에 포함된 authenticated index이며 state와 같은 storage transaction으로 기록한다. 어떤 record도 삭제하지 않는다. Workspace DO의 같은 규칙은 §18.3에 있다.
+
+Hot window(reference state app):
+
+<!-- spec:session-hot-windows:begin -->
+| Hot record | Window |
+|---|---|
+| command receipt | 32개 |
+| broker receipt | 32개 |
+| public(durable) event | 32개 |
+| terminal turn | 8개 |
+| effect | 8개 |
+<!-- spec:session-hot-windows:end -->
+
+- 한 command가 archive로 옮기는 record는 최대 16개다. 그보다 큰 backlog는 이후 command가 차례로 비운다.
+- effect는 그 settlement를 engine checkpoint 또는 abort가 소비한 뒤에만 archive한다. hot에 남은 public event나 dispatch start claim receipt가 가리키는 effect는 hot에 남는다.
+- terminal turn은 그 turn을 가리키는 effect와 public event가 모두 hot에서 나간 뒤에 archive하며, admission receipt도 함께 옮긴다. active turn과 queued turn은 archive하지 않는다.
+- archive된 command, broker 연산, turn admission의 재시도는 hot record와 같이 원래 receipt를 replay한다. archive된 turn ID와 종결된 attempt의 start claim(§35.7)은 계속 재사용을 막는다. history가 hot state에서 나간 뒤에는 인증된 lookup 없이 "기록 없음"으로 판정하지 않으며, lookup이 빠진 command는 `FAILED_PRECONDITION`으로 거부한다.
+- archive된 public event는 sequence 순서의 16개 단위 page로 저장한다. event replay는 cursor가 hot window보다 오래되어도 archive page와 hot record를 이어서 빠짐없이 반환한다. 한 번의 read는 최대 256개 event를 반환하고, head보다 앞선 cursor는 `INVALID_ARGUMENT`다.
+- reference state app은 public event를 경과 시간으로 제거하지 않는다. `api.durableEventRetention`(§45)은 parser가 검증하지만 현재 이 값을 읽는 component는 없다.
+
+크기 한도(reference state app):
+
+| 항목 | 한도 |
+|---|---|
+| Session hot state | canonical CBOR 3 MiB, 99,936 item |
+| command 하나 | canonical CBOR 8 MiB |
+| protocol value 하나(turn 입력, checkpoint payload, effect request·result 등) | canonical CBOR 1 MiB. payload body는 hot state 밖의 blob으로 externalize하며 같은 한도를 따른다 |
+
+state app은 아직 끝나지 않은 일을 기록할 용량을 예약한다. pending turn은 abort 요청과 terminal 완료를, 진행 중인 effect는 dispatch·start claim·external commit·settlement를, 발급된 engine-step grant와 재시도 preparation은 그 다음 전이를 위해 단위(16 KiB, 1,024 item)를 예약한다. command를 적용한 state가 모든 미결 예약과 함께 hot state 한도 안에 들어가지 않으면 그 command를 `FAILED_PRECONDITION`으로 거부한다. 따라서 일반 admission이 한도에 닿아도 abort, claim, settlement는 commit할 수 있다.
+
 ### 15.3 Turn State
 
 Turn status와 effect state는 서로 독립된 축이다([ADR-003]). turn status는 turn의 admission과 종결만 나타내고, turn 안의 진행 위치는 committed checkpoint(§9.2.2)와 active effect의 state(§15.4)로 나타낸다. 두 축을 섞은 단일 enum을 두지 않는다.
@@ -1493,6 +1526,8 @@ Turn status 전이:
 | `active`, `needs_confirmation` | `aborted` | abort가 요청됐고 active effect가 없거나 `settled`이며 그 settlement를 abort가 소비 |
 
 terminal status에서 다른 status로 가는 전이는 없다.
+
+reference state app은 turn record에 위 필드 외에 두 값을 둔다: trusted turn lease policy 아래에서 active가 된 turn의 wall-clock deadline(§34)과, 취소된 queued turn의 취소 reason(§34.4). 두 값은 현재 `TurnState` wire message에는 없다.
 
 TurnState 불변식:
 
@@ -1549,6 +1584,8 @@ interface EffectRecord {
 ```
 
 `unknown`과 `needs_confirmation`은 effect state가 아니다. `dispatched` 자체가 "외부 I/O가 일어났을 수도 있다"를 뜻하며, 결과를 확정할 수 없는 경우는 replay policy에 따라 재시도, `blocked`, 또는 `interrupted_unknown` settlement로 처리한다(§35.7). settlement 종류는 `success`, `error`, `interrupted_unknown`, `abandoned`다.
+
+tool effect의 settlement가 `success`가 아니면 Pi adapter는 turn을 끝내지 않는다. 해당 tool call의 결과를 `isError: true`인 tool result로 모델에 전달하고, 같은 batch에서 아직 dispatch하지 않은 tool call은 dispatch하지 않은 채 "실행되지 않음" tool result(`isError: true`)로 채운 뒤 다음 model request로 진행한다. model effect의 settlement가 `success`가 아니면 turn은 terminal error로 끝난다.
 
 Effect state 전이:
 
@@ -1748,7 +1785,7 @@ sweep 대상:
 
 GC는 active revision이나 in-flight workspace commit이 참조하는 object를 삭제해서는 안 된다.
 
-Workspace의 retained snapshot 집합은 Workspace DO hot state의 revision window(현재 revision을 포함한 최근 16개, §18.3)다. window 밖으로 archive된 revision은 mark root가 아니므로 그 object는 GC될 수 있고, 그 revision의 materialization은 `FAILED_PRECONDITION`으로 거부한다. live materialization ticket이 고정한 revision은 archive하지 않는다.
+Workspace의 retained snapshot 집합은 Workspace DO hot state의 revision window(현재 revision을 포함한 최근 최대 16개이며 크기 한도로 더 적을 수 있다, §18.3)다. window 밖으로 archive된 revision은 mark root가 아니므로 그 object는 GC될 수 있고, 그 revision의 materialization은 `FAILED_PRECONDITION`으로 거부한다. live materialization ticket이 고정한 revision은 archive하지 않는다.
 
 생성 시각 기반 grace만으로는 이 요구를 충족할 수 없다. 오래되어 현재 참조가 없는 blob을 동시에 진행 중인 Workspace commit이 dedup으로 다시 참조하면, grace는 그 blob을 보호하지 못한다. 따라서 GC는 다음 guard 모델을 사용한다([ADR-007]).
 
@@ -2014,14 +2051,9 @@ Quota 정산:
 
 ### 17.7 Experimental FUSE mode
 
-FUSE는 고급 실험 모드로 MAY 제공한다.
+**예약.** FUSE projection(`fuse-experimental`)은 설정 schema(§45)가 받지 않는 값이다. `workspace.projectionMode`와 `execution.workspaceProjection`은 `materialized-manifest`만 받으며 parser는 다른 값을 거부한다. wire enum과 `SandboxSpec`의 projection 값에는 `fuse-experimental`이 남아 있지만 reference NsJail provider는 `materialized-manifest`가 아닌 projection의 sandbox 생성을 거부한다. FUSE projection의 mount, diff, commit 규칙이 정의되기 전까지 예약으로 둔다.
 
-```yaml
-workspace:
-  projectionMode: fuse-experimental
-```
-
-기본값:
+설정에 쓸 수 있는 값:
 
 ```yaml
 workspace:
@@ -2178,7 +2210,7 @@ Workspace DO hot state는 command마다 decode·검증하는 하나의 host reco
 
 | Hot record | Window | 비고 |
 |---|---|---|
-| revision | 16개(현재 revision 포함) | retained snapshot 집합(§16.4). committed invocation의 ledger record는 그 revision과 함께 archive된다. live materialization ticket이 고정한 revision은 archive하지 않는다 |
+| revision | 최대 16개(현재 revision 포함), 그리고 ledger record를 포함해 canonical CBOR 48,000 item·2 MiB 이하 | retained snapshot 집합(§16.4). committed invocation의 ledger record는 그 revision과 함께 archive된다. live materialization ticket이 고정한 revision은 archive하지 않는다. revision은 root closure 전체와 object별 protection proof를 담으므로 개수만으로는 hot record 한도를 지킬 수 없다. 크기 한도를 넘으면 가장 오래된 revision부터 archive하며 현재 revision은 항상 hot에 남는다 |
 | commit 없이 종결된 invocation | 32개 | released, expired, canceled, timed out, admission expired, fail policy conflict receipt만 있는 invocation. active·queued invocation은 archive하지 않는다 |
 | 예약된 lease ID | 64개 | active lease와 queue가 참조하지 않는 ID |
 | 예약된 materialization ticket ID | 64개 | live ticket이 참조하지 않는 ID |
@@ -2187,6 +2219,7 @@ Workspace DO hot state는 command마다 decode·검증하는 하나의 host reco
 - commit되지 않은 archive invocation은 다음 attempt에서 hot state로 돌아온다.
 - active lease, 대기 중인 waiter, live ticket이 고정한 snapshot은 hot에 남는다. 만료된 read-only ticket은 mutation마다 trusted 시각 기준으로 제거한다.
 - hot window 밖 revision은 materialize할 수 없다(`FAILED_PRECONDITION`).
+- commit 하나의 revision과 ledger record는 revision 크기 한도의 절반(24,000 item, 1 MiB)을 넘을 수 없다. 넘는 commit은 state를 바꾸지 않고 `RESOURCE_EXHAUSTED`로 거부한다. 따라서 window에는 현재 revision과 그 parent가 항상 들어간다.
 - 한 command의 archive index 삽입은 최대 16개다. 그보다 큰 backlog(예: schema migration 직후)는 이후 command가 차례로 비운다. state schema 4는 schema 3 state를 migrate한다.
 
 ### 18.4 Cross-DO crash recovery
@@ -3750,7 +3783,7 @@ Artifact는 retention/quota/GC 정책을 가진다. Workspace blob과 artifact o
    ├── request dedup (§36.13)
    ├── turn ID와 enqueue sequence 할당
    ├── active turn이 없으면 active, 있으면 queued (§34.1)
-   ├── turn lease/generation 발급
+   ├── turn lease generation 할당. lease는 turn이 active가 될 때 발급 (queued turn은 promotion 때, §34)
    ├── platform-owned genesis checkpoint commit (§9.2.2)
    ├── turn.accepted durable event commit
    └── opaque TurnAuthority 발급 (§29.2)
@@ -3775,7 +3808,7 @@ Artifact는 retention/quota/GC 정책을 가진다. Workspace blob과 artifact o
 6. boundary = turn_complete 또는 turn_error:
    └── terminal turn status와 turn.completed 또는 turn.failed를 durable commit
 
-7. turn lease release, 다음 FIFO head를 같은 transaction에서 평가 (§34.1)
+7. turn lease release, 다음 FIFO head를 같은 transaction에서 평가하고 active가 되는 head에 lease 발급 (§34, §34.1)
 
 8. client stream에 terminal event 전달
 ```
@@ -3872,7 +3905,8 @@ Reference state app의 abort 진입점은 broker 연산이다. 세 turn 제어 �
 
 - `request-abort`는 active turn이면 abort 요청(1단계)을 기록하고, queued turn이면 `cancel_queued_turn`으로 취소를 기록한다. 취소된 queued turn은 FIFO 위치를 유지하다가 head가 될 때 `aborted`로 건너뛴다. 처음 요청한 reason만 남고, 다른 operation key의 두 번째 요청은 거부한다. 그 Session의 broker authority를 가진 caller는 누구나 abort를 요청할 수 있다.
 - `finalize-abort`는 abort가 요청된 active turn을 active effect가 없거나 안전하게 settle된 뒤 `aborted`로 종결한다(5단계).
-- 현재 구현 상태: Go `stateappbroker.Store`는 세 연산(`RenewTurnLease`, `RequestTurnAbort`, `FinalizeTurnAbort`)을 제공한다. `internal/turncontrol.Runner`는 turn 실행 동안 남은 lease 시간의 약 1/3 시점에 lease를 갱신하고, 갱신이 거부되거나 lease가 만료되거나 wall-clock deadline에 도달하면 turn을 즉시 취소한다(fail closed). `turncontrol.Abort`는 request → 로컬 실행 정지 → finalize 순서로 abort를 중계한다. 다만 production Go turn runner와 public abort route(§36.7)가 아직 없어 두 진입점의 실제 호출처는 없다.
+- 현재 구현 상태: Go `stateappbroker.Store`는 세 연산(`RenewTurnLease`, `RequestTurnAbort`, `FinalizeTurnAbort`)을 제공한다. `internal/turncontrol.Runner`는 turn 실행 동안 남은 lease 시간의 약 1/3 시점에 lease를 갱신하고, 갱신이 거부되거나 lease가 만료되거나 wall-clock deadline에 도달하면 turn을 즉시 취소한다(fail closed). `turncontrol.Abort`는 request → 로컬 실행 정지 → finalize 순서로 abort를 중계한다. 다른 operation key의 request가 거부되면 owner의 현재 turn snapshot으로 abort가 이미 기록됐는지 확인한 뒤 정지와 finalize를 이어 가므로, 먼저 기록된 abort가 정지나 finalize 단계에서 실패했더라도 새 key의 재시도로 끝낼 수 있다. finalize operation key는 요청 key가 아니라 turn에 결속하며, finalize가 거부됐을 때는 snapshot에 settle되지 않은 active effect가 있을 때에만 대기 상태로 보고한다. 다만 production Go turn runner와 public abort route(§36.7)가 아직 없어 두 진입점의 실제 호출처는 없다.
+- 현재 구현 상태: Go `stateappbroker.Store`는 세 연산(`RenewTurnLease`, `RequestTurnAbort`, `FinalizeTurnAbort`)을 제공한다. `internal/turncontrol.Runner`는 turn 실행 동안 lease의 남은 시간이 약 1/3로 줄었을 때(남은 시간의 1/2에서 2/3가 지난 시점) lease를 갱신한다. state app이 갱신을 거부하거나(stale fence, active가 아닌 turn, 만료된 lease, wall-clock deadline) 갱신 receipt가 유효하지 않거나 lease가 만료되면 turn을 즉시 취소한다(fail closed). transport 오류처럼 lease 상태를 알려 주지 않는 실패는 lease가 남아 있는 동안 같은 operation key로 다시 시도한다. `turncontrol.Abort`는 request → 로컬 실행 정지 → finalize 순서로 abort를 중계한다. 다만 production Go turn runner와 public abort route(§36.7)가 아직 없어 두 진입점의 실제 호출처는 없다.
 
 ## 35. Tool Invocation 보장
 
@@ -4057,8 +4091,8 @@ python script
 규칙(MUST):
 
 - **신뢰 시각.** T는 복구 결정을 commit하는 Session DO transaction의 시각이다. caller가 보낸 시각을 이 판정에 쓰지 않는다.
-- **시작 유예.** G는 D 이전에 소비된 start claim의 provider 시작 fact가 ledger에 나타날 수 있는 최대 지연을 덮어야 한다. v0.3은 G를 6분으로 고정한다: dispatch consumer가 claim 뒤 starter를 실행하는 최대 시간 5분에, starter의 fact 기록과 broker·Session DO 사이 시계 차이를 덮는 여유 1분을 더한 값이다. broker와 Session DO는 같은 G를 MUST 사용한다. start claim이 있고 ledger가 `absent` 또는 `unknown`이면 T가 D + G를 지나기 전에는 결정하지 않고 외부 fact를 기다린다. abort 요청도 이 대기를 줄이지 않는다.
-- **attempt별 start claim.** Session DO는 (effect, attempt)마다 start claim 기록을 하나씩 보존한다. 종결된 attempt의 기록은 history archive 뒤에도 남으며, 같은 attempt의 claim 재요청은 원래 receipt의 replay 또는 conflict로만 응답한다.
+- **시작 유예.** G는 D 이전에 소비된 start claim의 provider 시작 fact가 ledger에 나타날 수 있는 최대 지연을 덮어야 한다. v0.3은 G를 6분으로 고정한다: dispatch consumer가 claim 뒤 starter를 실행하는 최대 시간 5분에, starter의 fact 기록과 broker·Session DO 사이 시계 차이를 덮는 여유 1분을 더한 값이다. 이 5분은 dispatch consumer가 claim을 요청한 시점부터 센다: consumer는 claim 응답을 받는 데 쓴 시간을 starter 실행 시간에서 MUST 빼고, 남은 시간이 없거나 caller 요청 시각에 그 경과 시간을 더한 값이 D에 이르렀으면 starter를 호출하지 않는다. 그 attempt는 claim만 소비된 채 남아 D + G 뒤의 복구 결정으로 종결된다. broker와 Session DO는 같은 G를 MUST 사용한다. start claim이 있고 ledger가 `absent` 또는 `unknown`이면 T가 D + G를 지나기 전에는 결정하지 않고 외부 fact를 기다린다. abort 요청도 이 대기를 줄이지 않는다.
+- **attempt별 start claim.** Session DO는 (effect, attempt)마다 start claim 기록을 하나씩 보존한다. 종결된 attempt의 기록은 history archive(§15.2.1) 뒤에도 남으며, 같은 attempt의 claim 재요청은 원래 receipt의 replay 또는 conflict로만 응답한다.
 - **turn lease와의 관계.** G는 turn lease 최대 TTL(5분, §34)보다 길다. 따라서 `R`(attempt + 1 예약)은 그동안 lease를 `renew-lease`로 갱신하지 않으면 lease 만료로 실패할 수 있고, 갱신도 turn의 wall-clock deadline을 넘을 수 없다. 이 경우 effect state는 바뀌지 않고, abort를 요청하면 `I`로 종결된다.
 - **같은 attempt 재시작 금지.** `R`은 새 preparation permit, 새 dispatch permit, 새 start claim을 갖는 attempt + 1을 예약한다. 재시도 permit의 deadline은 T보다 뒤이고 turn lease 만료 시각을 넘지 않아야 한다. 예약할 수 없으면(lease 만료 등) 결정은 실패하고 effect state는 바뀌지 않는다.
 - **start claim 유지.** start claim은 복구 결정 뒤에도 같은 attempt의 중복 dispatch를 계속 막는다.
@@ -4090,6 +4124,8 @@ durability나 provider result retrieval 증거로 취급하지 않는다.
 ## 36. Public API
 
 Public API는 resource identity, idempotency, durable event replay를 일관되게 지원해야 한다.
+
+**현재 구현 상태:** 이 절의 route 가운데 reference 구현의 public handler가 제공하는 것은 `POST /v1/sessions/{sessionId}/turns`(§36.5)와 `GET /v1/sessions/{sessionId}/events`(§36.6) 둘이다. 나머지 route는 목표 상태이며, 현재 handler는 그 path에 `404 not_found`(`ROUTE_NOT_FOUND`)로 응답한다. 구현된 두 route는 header와 body를 검사하기 전에 caller를 인증하며 실패하면 `401 unauthenticated`(`AUTHENTICATION_REQUIRED`)로 응답한다. 두 route의 그 밖의 관찰 가능한 동작은 각 절의 "Reference 구현 동작"에 적는다.
 
 ### 36.1 Capabilities
 
@@ -4218,6 +4254,23 @@ Content-Type: application/json
 
 응답은 `turnId`를 즉시 반환하고 SSE/WebSocket stream을 연결할 수 있다.
 
+Reference 구현 동작:
+
+- `Content-Type` header는 정확히 하나이고 media type은 `application/json`이어야 한다. 아니면 `415 invalid_argument`(`UNSUPPORTED_MEDIA_TYPE`)다.
+- `Idempotency-Key` header는 정확히 하나여야 한다. 없거나 둘 이상이면 `400 invalid_argument`(`INVALID_IDEMPOTENCY_KEY`)다. key는 1 byte 이상 256 bytes 이하이며, 이 길이를 벗어난 key는 `INVALID_REQUEST`로 거부된다.
+- body는 유효한 UTF-8 JSON object `{"messages": [...]}` 하나이며 다른 member를 받지 않는다. 문자열의 `\u` escape가 짝이 맞지 않는 surrogate를 만들면 거부한다. 설정된 body 크기를 넘으면 `413 resource_exhausted`(`REQUEST_BODY_TOO_LARGE`)다.
+- `messages`는 1개 이상 256개 이하다. 각 message는 `role`이 `user`이고 `content`가 비어 있지 않은 canonical text(§17.4.1)여야 한다. 서버는 text를 정규화하지 않는다. NFC가 아닌 입력(예: 자모로 분해된 한글)은 고쳐 쓰지 않고 거부하므로 client가 NFC로 정규화해서 보내야 한다. 모든 `content`의 byte 합은 배포가 정한 입력 한도(최대 1 MiB) 이하여야 한다.
+- 위 body·message 규칙 위반은 `400 invalid_argument`(`INVALID_REQUEST`)이며 어느 규칙을 어겼는지는 응답에 싣지 않는다.
+- 새 turn은 `202 Accepted`, 같은 key와 같은 request의 재전송은 `200 OK`로 응답한다. 응답 body는 다음과 같고 `status`는 `active` 또는 `queued`(§34.1)다. 재전송의 응답은 `deduplicated`가 `true`다.
+
+```json
+{
+  "turnId": "turn_...",
+  "status": "active",
+  "deduplicated": false
+}
+```
+
 ### 36.6 Event stream
 
 ```http
@@ -4225,8 +4278,9 @@ GET /v1/sessions/{sessionId}/events
 Last-Event-ID: 1842
 ```
 
-event 이름은 §33.3과 같다.
+event 이름은 §33.3과 같다. 표식 주석(`spec:event-names`) 사이의 목록은 구현의 event type과 같은지 검사하는 test의 입력이므로 표식을 유지한다.
 
+<!-- spec:event-names:begin -->
 ```text
 turn.accepted              durable
 model.effect.prepared      durable
@@ -4243,10 +4297,21 @@ turn.completed             durable
 turn.failed                durable
 turn.aborted               durable
 ```
+<!-- spec:event-names:end -->
 
 tool이 만든 artifact는 별도 event가 아니라 `tool.settled`의 settlement 결과가 참조한다.
 
 SSE reconnect 시 `Last-Event-ID` 이후 durable event를 재전송하고 현재 turn snapshot을 함께 제공할 수 있다.
+
+Reference 구현 동작:
+
+- `Accept` header는 정확히 `text/event-stream` 하나여야 한다. 아니면 `406 invalid_argument`(`SSE_ACCEPT_REQUIRED`)다.
+- `Last-Event-ID`는 생략하거나(처음부터 replay) 앞에 0을 붙이지 않은 10진 정수 하나여야 한다. 형식이 다르거나 현재 head보다 앞선 cursor는 `400 invalid_argument`(`INVALID_CURSOR`)다.
+- 응답은 `retry: 1000` 다음에 `id`가 없는 `session.snapshot` event 하나를 보내고, 이어서 cursor 뒤의 durable event를 sequence 순서로 한 page까지 보낸다. durable event의 `id`는 event sequence, `event`는 위 목록의 이름이다.
+- `session.snapshot`의 `data`는 `sessionId`, `activeTurnId`, `turnStatus`, `lastEventSequence`를 가진 JSON이다. active turn이 없으면 `activeTurnId`와 `turnStatus`는 `null`이다.
+- durable event의 `data`는 `sequence`, `type`, `turnId`, `turnSequence`를 가진 JSON이며, event에 따라 `status`, `effectId`, `invocationId`, `service`, `operation`, `externalCommitId`, `resultRef`, `settlementKind`가 더 붙는다.
+- handler는 한 page를 쓴 뒤 응답을 끝낸다. client는 마지막으로 받은 `id`를 `Last-Event-ID`로 다시 연결해 이어 받는다. 마지막 `id`가 `lastEventSequence`와 같으면 그 시점의 durable event를 모두 받은 것이다.
+- ephemeral event(`model.delta`, `tool.stdout`, `tool.stderr`, `tool.lease.waiting`)는 현재 이 route로 전달되지 않는다.
 
 ### 36.7 Abort
 
@@ -4514,6 +4579,11 @@ NsJail jail, Docker container, Firecracker guest 안에서 동일한 작은 bina
 - `--protocol-version=1`과 하나 이상의 `--allow-client-uid`
 - FD 3의 one-use 32-byte named-pipe launch nonce
 
+선택 입력으로 canonical absolute `--process-cgroup-root`를 받는다. 이 값은 sandboxd에 위임된
+cgroup v2 directory다. 주어지면 sandboxd는 tool process마다 그 아래에 child cgroup을 만들어
+kill과 cancel의 범위로 쓴다(`cgroup.kill`, Linux 5.14 이상). 주어진 root를 쓸 수 없으면
+그 root 없이 실행하지 않고 시작에 실패한다.
+
 backend와 execution-environment digest는 `ServerConfig`의 launch authority로 고정된다.
 `Spawn`의 `SandboxHandle`이 sandbox ID, generation, backend 또는 environment digest 중
 하나라도 다르면 runner 호출 전에 거부하며, 이후 process operation은 그 검증된 Spawn으로
@@ -4570,8 +4640,13 @@ other 접근은 어떤 경우에도 허용하지 않는다. 파일 권한은 soc
 정하고, admission은 `SO_PEERCRED` UID-role authority가 결정하므로 allowlist에 없는 group
 member는 거부된다. client는 path의 device/inode/owner/group/mode를 dial 전후에 다시 확인하고,
 예상한 group이 설정된 경우에만 `0660`을 받으며, 설정 시 socket owner를 예상 server UID로
-고정한다. kernel `SO_PEERCRED` UID가 socket owner와 같은지도 검증한다. daemon별 UID를 쓰려면
-socket parent를 daemon별 디렉터리(각 daemon 소유, group/other 쓰기 금지)로 둔다. agentd/executord shell의 server
+고정한다. 예상 server UID를 설정하지 않으면 socket owner가 client 자신의 UID이거나 root일 때만
+받는다. 다른 UID로 도는 daemon은 예상 server UID를 명시해야 하며, 그렇지 않으면 그 socket을
+거부한다. kernel `SO_PEERCRED` UID가 socket owner와 같은지도 검증한다. client는 socket parent의
+모든 상위 디렉터리도 확인한다. 각 상위 디렉터리는 root, socket owner, client UID 중 하나의
+소유여야 하고, sticky bit 없이 group/other 쓰기가 가능하면 거부한다. daemon별 UID를 쓰려면
+socket parent를 daemon별 디렉터리(각 daemon 소유, group/other 쓰기 금지)로 두고, 그 디렉터리들을
+담는 상위 디렉터리는 root 소유로 둔다. agentd/executord shell의 server
 authority는 `(UID, ProtocolPeer)` pair로 표현한다. 기존 independent allowlist compatibility
 경로도 남아 있지만 multi-UID/multi-role Cartesian product가 생기는 구성은 거부한다. 두
 shell은 `PLATFORMD`와 `PLATFORMCTL` 권한을 각각 명시적으로 설정하고, 한 UID에 두 role을
@@ -4605,7 +4680,9 @@ v0.3 reference 인증은 오프라인에서 완결되어야 한다.
 - **MFA.** 오프라인 친화적인 TOTP를 MAY 제공한다.
 - 로그인 성공/실패, lockout, PAT 발급/사용은 §48 audit event에 포함한다.
 - PAT의 성공한 사용은 첫 사용과, 마지막으로 기록된 사용 뒤 사용 audit 간격(기본 5분, 최대 24시간)이 지난 사용만 `LastUsedAt`, `UseCount`, `used` audit row로 durable하게 기록한다. 그 밖의 사용은 현재 durable record로 검증만 하고 쓰지 않는다. 따라서 `UseCount`는 기록된 사용 window의 수이고, 기록되지 않은 사용의 scope와 시각은 audit되지 않는다.
+- 벽시계가 PAT의 발급 시각이나 마지막으로 기록된 사용 시각보다 뒤로 가도 그 PAT의 인증을 거부하지 않는다. 사용 시각은 그 두 시각보다 앞서지 않게 올려서 판정하므로 `LastUsedAt`은 뒤로 가지 않고, 만료와 revoke는 그대로 적용된다.
 - PAT revoke는 caller version을 받지 않는다. store transaction 안에서 현재 record에 적용하고 동시 수정이면 재시도한다. record를 새로 만드는 연산은 reserve를 남겨야 하므로, 발급이 capacity로 거부되어도 기존 record의 사용, revoke, login은 계속 기록된다.
+- 벽시계가 audit chain head의 commit 시각보다 뒤로 가도 발급, 사용 기록, revoke, login을 거부하지 않는다. store는 그 transaction의 현재 시각을 chain head의 commit 시각으로 올려서 row의 commit 시각이 줄어들지 않게 하고, 만료를 포함한 transition도 같은 high-water mark로 판정한다. revoke 시각은 그 PAT의 발급 시각과 마지막으로 기록된 사용 시각보다 앞서지 않는다. row의 event 시각은 호출자의 시계 값 그대로이며 row 사이의 순서를 보장하지 않는다. 따라서 시계가 역행한 동안에도 존재하는 username과 없는 username의 login 실패는 같은 결과를 낸다. revoke의 내부 재시도는 5 ms에서 시작해 두 배씩 늘어나는 backoff를 두고 최대 8회 시도한다.
 - 계정이 없는 username에 대한 login 실패는 account object와 그 audit chain에 넣지 않고, tenant별 고정 크기 record(`auth-unknown-logins:<tenantId>`)에 기록한다. 이 record는 포화하는 total, 첫·마지막 시도 시각, 최근 64건의 ring만 가지므로 traffic에 따라 커지지 않고 실제 account login과 경합하지 않는다.
 - credential·account audit chain의 보존과 checkpoint는 §48.4를 따른다.
 
@@ -5024,22 +5101,46 @@ bundle/
 
 ### 42.1 Release manifest
 
-```yaml
-release:
-  version: 0.3.0
-  architecture: x86_64
+release manifest는 bundle의 `release-manifest.json`이며 wire 형식은 `api/json-schema/v1alpha/release-manifest.schema.json`이다. 아래는 `candidate` release의 완전한 예시다. `<sha256>`은 lowercase hexadecimal 64자 digest, `<commit>`은 lowercase hexadecimal 40자 git commit, `<signature>`는 64-byte Ed25519 signature의 padded standard base64(88자)를 나타내는 자리표시자다. 표식 주석(`spec:release-manifest-example`) 사이의 블록은 자리표시자를 채운 뒤 release manifest 검증을 그대로 통과해야 하는 test 입력이므로 표식을 유지한다.
 
-  components:
-    platformd: sha256:...
-    agentd: sha256:...
-    executord: sha256:...
-    sandboxd: sha256:...
-    workerd: sha256:...
-    celld: sha256:...
-    nsjail: sha256:...
-    firecracker: sha256:...
-    jailer: sha256:...
+<!-- spec:release-manifest-example:begin -->
+```json
+{
+  "schemaVersion": 1,
+  "release": {"version": "0.3.0", "status": "candidate", "architectures": ["x86_64"]},
+  "toolchains": {"go": "1.26.9", "node": "24.1.0", "pnpm": "10.30.0", "protoc": "3.21.12", "protocGenGo": "1.36.10", "protocGenConnectGo": "1.19.1"},
+  "components": [
+    {"name": "platformd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/platformd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "platformd.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "agentd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/agentd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "agentd.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "executord", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/executord", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "executord.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "sandboxd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/sandboxd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "sandboxd.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "workerd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/workerd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "workerd.gz", "sha256": "<sha256>", "extractionRecipe": "gzip-single-file-v1", "extractedExecutableSha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "celld", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/celld", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "celld.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "session-host", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/session-host", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "session-host.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "pi-runtime", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/pi-runtime", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "pi-runtime.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "state-app", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/state-app", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "state-app.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]}
+  ],
+  "protocolCompatibility": [
+    {"pair": "platformd-agentd", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "platformd-executord", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "session-host-dynamic-worker", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "executord-sandboxd", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "state-app-schema", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"}
+  ],
+  "signatures": [{"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}]
+}
 ```
+<!-- spec:release-manifest-example:end -->
+
+규칙:
+
+- `release.status`는 `development`, `candidate`, `production` 중 하나다. `release.architectures`는 `x86_64`, `aarch64` 중 중복 없는 1개 이상이다.
+- component 이름은 `^[a-z][a-z0-9-]{0,63}$`이고 manifest 안에서 고유하다. 각 component는 `name`, `version`, `commit`, `license`, HTTPS `source`, `qualification`, `artifacts`를 가진다.
+- `candidate`와 `production` release는 다음 9개 component를 모두 포함해야 한다: `platformd`, `agentd`, `executord`, `sandboxd`, `workerd`, `celld`, `session-host`, `pi-runtime`, `state-app`. `nsjail`, `firecracker`, `jailer`, object store처럼 그 밖의 component는 같은 형식으로 추가한다.
+- `candidate`와 `production` release는 §50.3의 다섯 protocol pair를 모두 `protocolCompatibility`에 가지며, manifest signature가 1개 이상이고 `unresolvedArtifacts`가 비어 있어야 한다. 모든 component는 release의 각 architecture(또는 `any`)에 대한 artifact를 가지며, 모든 artifact는 양수 `sizeBytes`와 `signature`를 가진다. `toolchains`는 `protocGenGo`와 `protocGenConnectGo`도 pin한다.
+- `workerd` artifact는 `extractionRecipe: gzip-single-file-v1`과 `extractedExecutableSha256`을 함께 가진다(§45).
+- `development` release는 위 필수 component, signature, protocol pair 요구를 받지 않으며 `unresolvedArtifacts`에 아직 없는 artifact를 적을 수 있다. release signature 검증은 `candidate`와 `production` 상태만 받으므로 `development` manifest는 production startup의 근거가 될 수 없다.
+- 이 검증은 형식과 promotion 완전성만 확인한다. signature bytes의 신뢰는 offline release trust root로 따로 검증한다.
 
 모든 rootfs/image/seccomp bundle도 digest와 signature를 갖는다.
 
@@ -5318,6 +5419,13 @@ retained report의 component identity에 포함되지도 않는다. production g
 `platformd-dev`, 초기 `agentd`/`executord` diagnostic shell 또는 custom UDS가 handshake에
 응답했다는 사실을 startup authority로 승격해서는 안 된다.
 
+daemon이 `platformctl`과 다른 UID로 실행되는 구성에서는 `--platformd-uid`, `--agentd-uid`,
+`--executord-uid`로 각 control socket을 소유하고 serve해야 하는 UID를, `--control-socket-group`으로
+그 socket들이 공유될 수 있는 GID를 준다(§37.9). UID를 주지 않은 endpoint는 관측된 socket
+owner를 그대로 신뢰하고, group을 주지 않으면 owner-only(`0600`) socket만 받는다.
+`platformctl capabilities`는 한 endpoint에 대해 같은 의미의 `--server-role`, `--socket`,
+`--server-uid`, `--socket-group`을 받는다.
+
 ## 45. 기본 설정 파일
 
 경로:
@@ -5533,18 +5641,33 @@ parser가 하나의 값만 받는 항목. 이 값들은 선택지가 아니라 �
 - `models.default`는 `models.endpoints`의 key여야 한다.
 - 설치 profile은 활성 backend 집합을 고정한다. `lightweight`는 nsjail만, `docker`는 docker만, `firecracker`는 firecracker만 활성이고 각자가 default backend다. `full`은 default backend가 `docker` 또는 `nsjail`이며, `strictInstall: true`이면 세 backend가 모두 활성이어야 한다. `development`는 nsjail 또는 docker가 활성이고 firecracker는 비활성이다. 위 예시는 `full` profile이다.
 
-이 schema에 없는 key는 거부된다. 본문에서 언급하지만 설정 schema에 아직 없는 key(예: `sessions.concurrentTurnPolicy`, §34.1)와 값(예: `execution.sandboxScope: workspace`, §25)은 예약이다.
+이 schema에 없는 key는 거부된다. 본문에서 언급하지만 설정 schema에 아직 없는 key(예: `sessions.concurrentTurnPolicy`, §34.1)와 값(예: `execution.sandboxScope: workspace`, §25; `workspace.projectionMode: fuse-experimental`, §17.7)은 예약이다.
 
 이 파일은 production-shaped 구성 예시이며 `platformd-dev`가 읽지 않는다.
-development diagnostic shell은 `--listen`과 `--socket`만으로 시작하며 production
-configuration, release manifest, trust roots를 받지 않는다.
+development diagnostic shell은 `--listen`, `--socket`과 control socket의 peer를 정하는
+`--allow-uid`, `--socket-group`만 받으며 production configuration, release manifest,
+trust roots를 받지 않는다.
 
 `state.endpoint`는 pin된 celld의 public Worker listener를 가리키는 명시적
 port의 literal-loopback HTTP origin이어야 한다. Reference service는 celld를
 `--listen 127.0.0.1:8080`으로 시작한다. celld의 internal/operator listener나
 private route를 application protocol로 사용하지 않는다.
 
-state read와 dispatch-start 권한은 서로 다른 key ID와 root-key 파일을 사용한다.
+state app에 대한 application 요청 권한은 네 credential role로 나뉘며, role마다 서로
+다른 key ID와 root-key 파일을 사용한다.
+
+| Role | 설정 key | 서명하는 state-app ingress |
+|---|---|---|
+| read | `readKeyId`, `readRootKeyFile` | Session event와 blob 읽기 |
+| dispatch start | `dispatchStartKeyId`, `dispatchStartRootKeyFile` | dispatch attempt의 start claim(§35.1.2) |
+| admission | `admissionKeyId`, `admissionRootKeyFile` | turn admission과 admission planning(§33.2) |
+| broker | `brokerKeyId`, `brokerRootKeyFile` | Session broker 연산(engine step, dispatch, settlement, 복구, turn 제어; §34.4) |
+
+state app은 각 ingress에서 그 role에 구성된 key만 받으므로 한 role의 key로 서명한
+요청은 다른 role의 ingress에서 거부된다. 서로 다른 role이 같은 key ID나 같은 key
+material을 쓰는 구성은 state app과 platformd 양쪽에서 거부한다. role별 ingress path,
+Worker binding, key rotation 절차는 `docs/reference/state-app-credentials.md`를 따른다.
+
 key material을 YAML에 직접 넣지 않으며, 모든 credential/evidence/root 경로는
 서로 다른 canonical absolute non-root 파일이어야 한다. credential 파일 내용은
 공백이나 개행이 없는 canonical lowercase hex이고, decode 결과는 32..256
@@ -5552,10 +5675,10 @@ bytes여야 한다. Linux credential loader는 모든 경로 component를 pinned
 순회하며 symbolic/magic link를 거부한다. credential parent는 root 또는 platformd
 effective UID 소유이고 group/other writable이 아니어야 한다(root-owned sticky
 directory는 허용한다). 최종 credential은 platformd effective UID가 소유한
-link-count 1의 regular file이며 mode는 정확히 `0400` 또는 `0600`이어야 한다. 두
-credential은 path, device/inode, decoded key material이 모두 달라야 한다.
+link-count 1의 regular file이며 mode는 정확히 `0400` 또는 `0600`이어야 한다. 네
+credential은 key ID, path, device/inode, decoded key material이 모두 달라야 한다.
 
-startup은 두 파일 descriptor를 함께 고정하고 `fstat` 전후의 identity, metadata,
+startup은 네 파일 descriptor를 함께 고정하고 `fstat` 전후의 identity, metadata,
 size가 같은 bounded snapshot을 한 번만 읽는다. client가 key를 복사한 뒤 encoded와
 decoded loader buffer를 지우며, 비-Linux build는 안전하지 않은 fallback 없이
 fail-closed한다. request별 파일 재읽기는 key rotation protocol로 간주하지 않는다.
@@ -5691,8 +5814,8 @@ request는 canonical CBOR exact map
 schema digest는
 `sha256:33c8297cba9d6460e219e31e8c080927ed6275407c6eb159ea1f4d06fc87910f`,
 nonce는 정확히 32-byte byte string이다. request는 256 bytes, depth 2, item 16을
-넘을 수 없다. challenge는 비밀이나 authority가 아니므로 state read 또는
-dispatch-start HMAC header/key를 이 route에 재사용하지 않는다.
+넘을 수 없다. challenge는 비밀이나 authority가 아니므로 어느 credential
+role의 HMAC header/key도 이 route에 재사용하지 않는다.
 
 response는 status `200`, 같은 exact content type, `Cache-Control: no-store`, no content
 encoding인 canonical CBOR exact map
@@ -6243,24 +6366,7 @@ sandbox cache는 모두 없어도 정상 동작해야 한다.
 
 ## 50. 업그레이드
 
-모든 component와 execution artifact는 release manifest로 고정한다.
-
-```yaml
-release:
-  version: 0.3.0
-
-  components:
-    workerd: sha256:...
-    celld: sha256:...
-    piRuntime: sha256:...
-    platformd: sha256:...
-    agentd: sha256:...
-    executord: sha256:...
-    sandboxd: sha256:...
-    nsjail: sha256:...
-    firecracker: sha256:...
-    jailer: sha256:...
-```
+모든 component와 execution artifact는 release manifest로 고정한다. manifest의 형식, 필수 component, 예시는 §42.1을 따른다.
 
 ### 50.1 Upgrade order
 
@@ -6426,7 +6532,7 @@ NsJail을 첫 lightweight provider로 구현한다. 이 단계에서는 environm
 ✓ workspace commit/recovery
 ✓ seccomp/network/resource enforcement
 ✓ end-to-end durable turn/effect recovery
-✓ platformctl doctor --backend nsjail
+✓ platformctl doctor --profile lightweight
 ```
 
 NsJail rootfs packaging이 운영상 예상보다 큰 장애가 되는 경우 DockerProvider를 먼저 구현할 수 있지만, 동시에 두 provider를 디버깅하며 Phase 1 correctness를 검증해서는 안 된다.

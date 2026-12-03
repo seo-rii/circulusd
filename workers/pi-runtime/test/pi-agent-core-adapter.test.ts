@@ -503,12 +503,24 @@ describe("pinned Pi Agent Core bounded adapter", () => {
   });
 
   it.each([
-    { kind: "error", code: "effect.failed", message: "tool effect failed", retryable: false },
-    { kind: "interrupted_unknown", reason: "tool outcome unknown" },
-    { kind: "abandoned", reason: "tool abandoned" },
+    {
+      outcome: { kind: "error", code: "effect.failed", message: "tool effect failed", retryable: false },
+      text: "The tool call failed (effect.failed): tool effect failed",
+      details: { kind: "error", code: "effect.failed", retryable: false },
+    },
+    {
+      outcome: { kind: "interrupted_unknown", reason: "tool outcome unknown" },
+      text: "The outcome of the tool call is unknown (tool outcome unknown). It may or may not have taken effect.",
+      details: { kind: "interrupted_unknown", reason: "tool outcome unknown" },
+    },
+    {
+      outcome: { kind: "abandoned", reason: "tool abandoned" },
+      text: "The tool call was abandoned and did not complete (tool abandoned).",
+      details: { kind: "abandoned", reason: "tool abandoned" },
+    },
   ] as const)(
-    "stops dispatching the remaining tool batch after a $kind tool settlement",
-    async (outcome) => {
+    "returns a $outcome.kind tool settlement to the model as an error result and skips the rest of the batch",
+    async ({ outcome, text, details }) => {
       const sessionId = `session_real_pi_tool_stop_${outcome.kind}`;
       const original = makeEngine(sessionId);
       const first = await original.step({
@@ -540,24 +552,58 @@ describe("pinned Pi Agent Core bounded adapter", () => {
         checkpoint: tool.checkpoint,
         settlement,
       });
-      expect(failed).toMatchObject({
-        kind: "turn_error",
-        error: {
-          code: "PI_TOOL_SETTLEMENT_MISMATCH",
-          message: "Pi tool settlement identity, input, or outcome is invalid",
-          retryable: false,
+      // The remaining tools are not dispatched: the next effect is the model
+      // request that carries one result per tool call.
+      if (failed.kind !== "effect_request") throw new Error("expected the next model request");
+      expect(failed.request).toMatchObject({ service: "model", operation: "complete" });
+      const notExecuted = {
+        role: "toolResult",
+        content: [{
+          type: "text",
+          text: "The tool call was not executed because an earlier tool call in the same batch did not succeed.",
+        }],
+        details: { toolSettlement: { kind: "not_executed" } },
+        isError: true,
+        timestamp: 1_700_000_000_001,
+      };
+      const messages = (failed.request.payload as unknown as {
+        readonly context: { readonly messages: readonly NormalizedValue[] };
+      }).context.messages;
+      expect(messages.slice(-3)).toEqual([
+        {
+          role: "toolResult",
+          toolCallId: "call_a",
+          toolName: "echo",
+          content: [{ type: "text", text }],
+          details: { toolSettlement: details },
+          isError: true,
+          // The synthesized result reuses the assistant message's timestamp.
+          timestamp: 1_700_000_000_001,
         },
-      });
+        { ...notExecuted, toolCallId: "call_b", toolName: "sum" },
+        { ...notExecuted, toolCallId: "call_c", toolName: "echo" },
+      ]);
       const replayed = await makeEngine(sessionId).step({
         authority: authority(),
         checkpoint: tool.checkpoint,
         settlement,
       });
       expect(replayed).toEqual(failed);
+
+      // The model can answer after reading the failure.
+      const completed = await makeEngine(sessionId).step({
+        authority: authority(),
+        checkpoint: failed.checkpoint,
+        settlement: successSettlement(
+          failed.request.requestDigest,
+          assistantMessage([{ type: "text", text: "the tool failed" }]),
+        ),
+      });
+      expect(completed.kind).toBe("turn_complete");
     },
   );
 
-  it("stops dispatching after a later tool in the batch fails", async () => {
+  it("keeps earlier results when a later tool in the batch fails", async () => {
     const sessionId = "session_real_pi_tool_stop_second";
     const original = makeEngine(sessionId);
     const first = await original.step({
@@ -601,17 +647,46 @@ describe("pinned Pi Agent Core bounded adapter", () => {
       checkpoint: toolB.checkpoint,
       settlement: {
         requestDigest: toolB.request.requestDigest,
-        outcome: { kind: "error", code: "effect.failed", message: "tool effect failed", retryable: false },
+        outcome: { kind: "error", code: "effect.failed", message: "tool effect failed", retryable: true },
       },
     });
-    expect(failed).toMatchObject({
-      kind: "turn_error",
-      error: {
-        code: "PI_TOOL_SETTLEMENT_MISMATCH",
-        message: "Pi tool settlement identity, input, or outcome is invalid",
-        retryable: false,
+    if (failed.kind !== "effect_request") throw new Error("expected the next model request");
+    expect(failed.request).toMatchObject({ service: "model", operation: "complete" });
+    const messages = (failed.request.payload as unknown as {
+      readonly context: { readonly messages: readonly NormalizedValue[] };
+    }).context.messages;
+    expect(messages.slice(-3)).toEqual([
+      {
+        role: "toolResult",
+        toolCallId: "call_a",
+        toolName: "echo",
+        content: [{ type: "text", text: "a" }],
+        isError: false,
+        timestamp: 1_700_000_000_002,
       },
-    });
+      {
+        role: "toolResult",
+        toolCallId: "call_b",
+        toolName: "sum",
+        content: [{ type: "text", text: "The tool call failed (effect.failed): tool effect failed" }],
+        details: { toolSettlement: { kind: "error", code: "effect.failed", retryable: true } },
+        isError: true,
+        // The synthesized result reuses the timestamp of the result before it.
+        timestamp: 1_700_000_000_002,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "call_c",
+        toolName: "echo",
+        content: [{
+          type: "text",
+          text: "The tool call was not executed because an earlier tool call in the same batch did not succeed.",
+        }],
+        details: { toolSettlement: { kind: "not_executed" } },
+        isError: true,
+        timestamp: 1_700_000_000_002,
+      },
+    ]);
   });
 
   it("fails closed with a stable error for malformed or duplicate tool call identities", async () => {
