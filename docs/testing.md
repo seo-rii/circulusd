@@ -115,7 +115,7 @@ The pnpm workspace (`pnpm-workspace.yaml`) contains `packages/*`, `workers/*`,
 | `@circulusd/pi-runtime` | `workers/pi-runtime` | `vitest run` | `tsc -p tsconfig.json` |
 | `@circulusd/session-host` | `workers/session-host` | `vitest run` | `tsc -p tsconfig.json` |
 | `@circulusd/state-app` | `workers/state-app` | `vitest run` | `tsc -p tsconfig.json` |
-| `@circulusd/harness-backend` | `harness/backend` | `node --test` (listed files) | `tsc -p tsconfig.json` |
+| `@circulusd/harness-backend` | `harness/backend` | `node --test test/*.test.ts` | `tsc -p tsconfig.json` |
 | `@circulusd/harness-frontend` | `harness/frontend` | `node --test test/*.test.mjs` | none |
 
 ```sh
