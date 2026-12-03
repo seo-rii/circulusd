@@ -19,6 +19,13 @@ var (
 	wildcardPattern  = regexp.MustCompile(`^(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?\.x$`)
 )
 
+// maximumConstraintBytes bounds a requirement's constraint. Requirements are
+// normalized manifest ranges: the manifest compiler bounds a range at 128
+// bytes, and normalization turns each ^ or ~ comparator of m bytes into at
+// most 2m+3 bytes (">=v <u", u at most one digit longer than v), so a
+// 128-byte range normalizes to fewer than 300 bytes.
+const maximumConstraintBytes = 512
+
 type semanticVersion struct {
 	major uint64
 	minor uint64
@@ -76,7 +83,7 @@ func (resolver *Resolver) Resolve(request Request) (Revision, error) {
 	}
 	parsed := make([]parsedRequirement, 0, len(request.Requirements))
 	for _, requirement := range request.Requirements {
-		if !packageIDPattern.MatchString(requirement.PackageID) || len(requirement.Constraint) > 256 {
+		if !packageIDPattern.MatchString(requirement.PackageID) || len(requirement.Constraint) > maximumConstraintBytes {
 			return Revision{}, fmt.Errorf("%w: invalid package requirement", ErrInvalidRequest)
 		}
 		constraint := requirement.Constraint
