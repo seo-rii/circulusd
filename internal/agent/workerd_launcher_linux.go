@@ -1828,6 +1828,10 @@ func (writer *boundedWorkerdWriter) Write(content []byte) (int, error) {
 	return written, nil
 }
 
+// workerdOutputWaitDelay bounds how long Wait keeps reading output after the
+// workerd leader has exited.
+const workerdOutputWaitDelay = time.Second
+
 type osWorkerdProcessStarter struct {
 	start func(*exec.Cmd) error
 }
@@ -1843,6 +1847,11 @@ func (starter osWorkerdProcessStarter) Start(command workerdLaunchCommand) (work
 	copy(process.ExtraFiles, command.ExtraFiles)
 	process.Stdout = command.Stdout
 	process.Stderr = command.Stderr
+	// Stdout and Stderr are bounded in-memory writers, so os/exec copies from
+	// pipes, and Wait would also wait for every descendant that inherited a
+	// write end. The leader's exit must be observed when it happens, so Wait
+	// stops waiting for that output shortly after the leader exits.
+	process.WaitDelay = workerdOutputWaitDelay
 	process.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if command.CgroupFD >= 0 {
 		process.SysProcAttr.UseCgroupFD = true
