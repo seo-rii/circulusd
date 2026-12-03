@@ -1,3 +1,5 @@
+//go:build linux
+
 // Package daemonshell runs diagnostic-only host daemon control sockets.
 // It deliberately has no application listener, workerd launcher, or execution
 // provider dependency, so these shells cannot accidentally admit workload.
