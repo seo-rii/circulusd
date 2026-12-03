@@ -56,3 +56,41 @@ func TestRecoveryHeartbeatFailureIsReportedAsTheCause(t *testing.T) {
 		t.Fatalf("CreateFromWorkspace(replay) error = %q, want it to name the heartbeat", err)
 	}
 }
+
+type failingPutBlobStore struct{ *MemoryBlobStore }
+
+func (store *failingPutBlobStore) PutIfAbsent(context.Context, BlobPut) error {
+	return errors.New("put failed before storing")
+}
+
+type blockingWorkspaceReader struct{ *fakeWorkspaceReader }
+
+func (reader *blockingWorkspaceReader) ReadFile(ctx context.Context, _ WorkspaceReadRequest) (WorkspaceFile, error) {
+	<-ctx.Done()
+	return WorkspaceFile{}, ctx.Err()
+}
+
+// When the replay finds no blob it re-reads the workspace. A heartbeat
+// failure during that read must not be reported as an invalid workspace
+// source.
+func TestRecoveryHeartbeatFailureDuringWorkspaceReadIsReportedAsTheCause(t *testing.T) {
+	t.Parallel()
+	harness := newHarness(t, []byte("recovery heartbeat"), 1<<20)
+	request := harness.createRequest(invocationA)
+	harness.service.blobs = &failingPutBlobStore{MemoryBlobStore: harness.blobs}
+	if _, err := harness.service.CreateFromWorkspace(context.Background(), request); err == nil {
+		t.Fatal("CreateFromWorkspace(first) error = nil")
+	}
+	harness.service.blobs = harness.blobs
+	heartbeatErr := errors.New("invocation generation was fenced")
+	harness.service.repository = &failingHeartbeatRepository{
+		MemoryRepository: harness.repository, failAfter: 1, err: heartbeatErr,
+	}
+	harness.service.inflightHeartbeatInterval = 5 * time.Millisecond
+	harness.service.workspace = &blockingWorkspaceReader{fakeWorkspaceReader: harness.source}
+
+	_, err := harness.service.CreateFromWorkspace(context.Background(), request)
+	if !errors.Is(err, heartbeatErr) || errors.Is(err, context.Canceled) || errors.Is(err, ErrInvalidWorkspaceSource) {
+		t.Fatalf("CreateFromWorkspace(replay) error = %v, want the heartbeat failure", err)
+	}
+}
