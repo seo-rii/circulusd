@@ -39,6 +39,7 @@ type nativeRepositorySource interface {
 // permit, effect and outbox row requires the exact native commit's barrier.
 type NativeRepository struct {
 	source         nativeRepositorySource
+	encoded        nativeEncodedMemo
 	binding        dependency.Binding
 	descriptor     dependency.Descriptor
 	check          func() error
@@ -159,7 +160,7 @@ func nativeStateOperation[T any](ctx context.Context, repository *NativeReposito
 		if err != nil || len(encoded) > repository.maximumBytes {
 			return ErrStoreUnavailable
 		}
-		working, err := decodeNativeState(encoded, repository.objectID, repository.maximumRecords, repository.maximumBytes)
+		working, err := repository.decodeState(encoded)
 		if err != nil {
 			return ErrStoreUnavailable
 		}
@@ -174,6 +175,7 @@ func nativeStateOperation[T any](ctx context.Context, repository *NativeReposito
 		if err != nil {
 			return ErrStoreUnavailable
 		}
+		repository.encoded.remember(next)
 		if !bytes.Equal(encoded, next) {
 			if err := transaction.WriteState(next); err != nil {
 				return ErrStoreUnavailable
