@@ -87,6 +87,12 @@ type trackedStop struct {
 	reason  string
 }
 
+// defaultManagerStopTimeout bounds one ShardProcess.Stop call. A workerd stop
+// is at most a 30 s grace period plus a 30 s cgroup drain; a call that has not
+// returned by then fails as retryable, so one hung stop cannot hold Sweep,
+// Observe, a launch or an admission barrier forever. Sweep retries it.
+const defaultManagerStopTimeout = 2 * time.Minute
+
 type releaseCleanup struct {
 	placementGeneration uint64
 	key                 shardProcessKey
@@ -111,10 +117,15 @@ type Manager struct {
 	pendingSessions     map[identity.ID]*launchPending
 	pendingScopes       map[string]*launchPending
 	pendingStops        map[shardProcessKey]*stopPending
+	stopTimeout         time.Duration
 	retryShardIDs       map[string]string
 	nextShardSequence   uint64
 	nextShardGeneration ShardGeneration
 	closed              bool
+	// now is the clock for shard creation and lifetime decisions. A request's
+	// own Now is only its admission time: one request with a skewed clock
+	// must not expire, and so irreversibly drain, every shard on the node.
+	now func() time.Time
 }
 
 func NewManager(launcher Launcher, limits Limits) (*Manager, error) {
@@ -142,9 +153,11 @@ func NewManager(launcher Launcher, limits Limits) (*Manager, error) {
 		pendingSessions:     make(map[identity.ID]*launchPending),
 		pendingScopes:       make(map[string]*launchPending),
 		pendingStops:        make(map[shardProcessKey]*stopPending),
+		stopTimeout:         defaultManagerStopTimeout,
 		retryShardIDs:       make(map[string]string),
 		nextShardSequence:   1,
 		nextShardGeneration: 1,
+		now:                 time.Now,
 	}, nil
 }
 
@@ -342,24 +355,20 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 			}
 			continue
 		}
-		var priorStop *trackedStop
-		for key, pending := range manager.pendingStops {
-			if pending.spec.ScopeKey != scopeKey {
+		// A session-scope shard serves only this session, so its earlier
+		// shards must be gone before the session is admitted again. Other
+		// scopes wait only for the earlier generations of the shard slot they
+		// are about to launch (below); a sibling's cleanup never delays them.
+		if request.Profile.ProcessScope == ScopeSession {
+			if priorStop := manager.firstPendingStopLocked(func(_ shardProcessKey, pending *stopPending) bool {
+				return pending.spec.ScopeKey == scopeKey
+			}); priorStop != nil {
+				manager.mu.Unlock()
+				if err := manager.executeTrackedStop(ctx, *priorStop); err != nil {
+					return Placement{}, err
+				}
 				continue
 			}
-			if priorStop == nil || key.shardID < priorStop.key.shardID || (key.shardID == priorStop.key.shardID && key.shardGeneration < priorStop.key.shardGeneration) {
-				priorStop = &trackedStop{
-					key: key, pending: pending, reason: "wait for prior workerd shard generation cleanup",
-				}
-			}
-		}
-		if priorStop != nil {
-			priorStop.pending, _ = manager.selectStopEpochLocked(priorStop.pending.spec, priorStop.pending.process, false)
-			manager.mu.Unlock()
-			if err := manager.executeTrackedStop(ctx, *priorStop); err != nil {
-				return Placement{}, err
-			}
-			continue
 		}
 
 		candidates := make([]*shard, 0)
@@ -369,7 +378,7 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 				expiredStops = append(expiredStops, manager.failShardLocked(candidate, "stop exited workerd shard"))
 				continue
 			}
-			if !request.Now.Before(candidate.spec.CreatedAt.Add(manager.limits.MaximumLifetime)) {
+			if !manager.now().Before(candidate.spec.CreatedAt.Add(manager.limits.MaximumLifetime)) {
 				candidate.draining = true
 				if len(candidate.sessions) == 0 {
 					manager.removeShardLocked(candidate)
@@ -394,10 +403,10 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 			candidates = append(candidates, candidate)
 		}
 		if len(expiredStops) > 0 {
-			// Stops are only started here. A stop in this request's scope is
-			// joined by the prior-generation barrier on the next pass, so its
-			// failure still fails this Acquire; a stop in an unrelated scope
-			// never does, and is retried by its own scope or by Sweep.
+			// Stops are only started here. A session-scope request joins its
+			// own session's stop on the next pass, so that failure still fails
+			// this Acquire; any other failed stop is retried by Sweep or by the
+			// next launch of the same shard slot.
 			manager.mu.Unlock()
 			for _, stop := range expiredStops {
 				manager.startTrackedStop(stop)
@@ -449,6 +458,21 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 				continue
 			}
 		}
+		if retryShardID := manager.retryShardIDs[scopeKey]; retryShardID != "" {
+			if priorStop := manager.firstPendingStopLocked(func(key shardProcessKey, _ *stopPending) bool {
+				return key.shardID == retryShardID
+			}); priorStop != nil && priorStop.pending.terminal {
+				// A slot whose cleanup failed terminally is never launched
+				// again; the scope moves on to a fresh shard ID.
+				delete(manager.retryShardIDs, scopeKey)
+			} else if priorStop != nil {
+				manager.mu.Unlock()
+				if err := manager.executeTrackedStop(ctx, *priorStop); err != nil {
+					return Placement{}, err
+				}
+				continue
+			}
+		}
 		shardGeneration := manager.nextShardGeneration
 		if shardGeneration == 0 {
 			manager.mu.Unlock()
@@ -471,7 +495,7 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 			ScopeKey:        scopeKey,
 			Profile:         request.Profile,
 			Limits:          manager.limits,
-			CreatedAt:       request.Now,
+			CreatedAt:       manager.now(),
 		}
 		launchCtx, cancelLaunch := context.WithCancel(context.Background())
 		pending := &launchPending{
@@ -1023,10 +1047,38 @@ func (manager *Manager) selectStopEpochLocked(spec ShardSpec, process ShardProce
 	}
 }
 
+// firstPendingStopLocked returns the lowest shard generation cleanup that
+// matches, joined or retried in its current epoch, or nil. manager.mu must be
+// held by the caller.
+func (manager *Manager) firstPendingStopLocked(matches func(shardProcessKey, *stopPending) bool) *trackedStop {
+	var priorStop *trackedStop
+	for key, pending := range manager.pendingStops {
+		if !matches(key, pending) {
+			continue
+		}
+		if priorStop == nil || key.shardID < priorStop.key.shardID || (key.shardID == priorStop.key.shardID && key.shardGeneration < priorStop.key.shardGeneration) {
+			priorStop = &trackedStop{
+				key: key, pending: pending, reason: "wait for prior workerd shard generation cleanup",
+			}
+		}
+	}
+	if priorStop == nil {
+		return nil
+	}
+	priorStop.pending, _ = manager.selectStopEpochLocked(priorStop.pending.spec, priorStop.pending.process, false)
+	if priorStop.pending == nil {
+		// The matched cleanup had already succeeded and is now forgotten.
+		return manager.firstPendingStopLocked(matches)
+	}
+	return priorStop
+}
+
 func (manager *Manager) startTrackedStop(stop trackedStop) {
 	stop.pending.startOnce.Do(func() {
 		go func() {
-			err := stop.pending.process.Stop(context.Background())
+			stopCtx, cancel := context.WithTimeout(context.Background(), manager.stopTimeout)
+			err := stop.pending.process.Stop(stopCtx)
+			cancel()
 			terminal := errors.Is(err, ErrTerminalShardCleanup)
 			manager.mu.Lock()
 			stop.pending.err = err

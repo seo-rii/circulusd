@@ -214,18 +214,66 @@ func TestUnicode15SegmentsMatchUnicode15Tables(t *testing.T) {
 	}
 }
 
-func TestRuntimeNormalizationTablesStayPinned(t *testing.T) {
+func TestRuntimeNormalizationTablesAreUnicode15OrLater(t *testing.T) {
 	t.Parallel()
 
 	// U+10EFD (ccc 220) is new in Unicode 15.0.0; older tables would not reorder it.
 	if got := norm.NFC.String("\u0300\U00010EFD"); got != "\U00010EFD\u0300" {
 		t.Fatalf("x/text normalization tables predate Unicode 15.0.0 (version %s)", norm.Version)
 	}
-	// Other packages still call golang.org/x/text/unicode/norm directly. Their
-	// results equal NormalizeText only while the tables are exactly 15.0.0
-	// (go1.27 switches x/text to Unicode 17.0.0), so move them to NormalizeText
-	// and IsNormalizedText before changing the toolchain or x/text.
-	if norm.Version != "15.0.0" {
-		t.Fatalf("x/text normalization tables are Unicode %s; migrate direct norm callers first", norm.Version)
+	// With newer tables (go1.27 switches x/text to Unicode 17.0.0) NormalizeText
+	// takes the segment path. The shared fixture's post-15.0.0 vectors check that
+	// path against the real tables, and norm_import_test.go keeps other packages
+	// from calling golang.org/x/text/unicode/norm directly.
+}
+
+// newerTablesNFC stands in for golang.org/x/text NFC with tables newer than
+// Unicode 15.0.0: U+105D2 U+0307 composes to U+105C9 from Unicode 16.0.0.
+func newerTablesNFC(text string) string {
+	return strings.ReplaceAll(norm.NFC.String(text), "\U000105D2\u0307", "\U000105C9")
+}
+
+func TestSegmentsAreNormalizedIndependently(t *testing.T) {
+	t.Parallel()
+
+	for input, want := range map[string]string{
+		"\U000105D2\u0307":             "\U000105D2\u0307",
+		"a\U000105D2\u0307b":           "a\U000105D2\u0307b",
+		"e\u0301\U000105D2\u0307":      "\u00e9\U000105D2\u0307",
+		"\U000105D2a\u0307":            "\U000105D2\u0227",
+		"\U000105D2\u0301\u0323":       "\U000105D2\u0323\u0301",
+		"\U000105D2\U000105D2\u0307":   "\U000105D2\U000105D2\u0307",
+		"\U000105C9\u0307":             "\U000105C9\u0307",
+		"\u0301\u0323\U000105D2\u0307": "\u0323\u0301\U000105D2\u0307",
+	} {
+		if got := normalizeSegments(input, newerTablesNFC); got != want {
+			t.Errorf("normalizeSegments(%+q) with newer tables = %+q, want %+q", input, got, want)
+		}
+	}
+
+	// No code point unassigned in Unicode 15.0.0 may reach the normalizer, and
+	// the result must not depend on what newer tables do with such code points.
+	pool := []rune{
+		'a', 'e', 0x1100, 0x1161, 0x11a8, 0x0300, 0x0301, 0x0323, 0x0345, 0x093c, 0x212b,
+		0x0378, 0x0897, 0x1acf, 0x105c9, 0x105d2, 0x0307, 0x16d67, 0x11382, 0x113c9, 0x1611e, 0x50000,
+	}
+	random := rand.New(rand.NewSource(20261202))
+	for iteration := 0; iteration < 20_000; iteration++ {
+		runes := make([]rune, 1+random.Intn(12))
+		for index := range runes {
+			runes[index] = pool[random.Intn(len(pool))]
+		}
+		input := string(runes)
+		got := normalizeSegments(input, func(segment string) string {
+			for _, character := range segment {
+				if unassignedInUnicode15(character) {
+					t.Fatalf("normalizeSegments(%+q) normalized %+q, which holds U+%04X", input, segment, character)
+				}
+			}
+			return newerTablesNFC(segment)
+		})
+		if want := normalizeSegments(input, norm.NFC.String); got != want {
+			t.Fatalf("normalizeSegments(%+q) with newer tables = %+q, want %+q", input, got, want)
+		}
 	}
 }

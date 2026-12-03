@@ -18,9 +18,22 @@ import (
 	"github.com/hancomac/circulusd/internal/strictjson"
 )
 
+// RequestAuthenticator resolves the principal of one request. Its error
+// selects the response class:
+//
+//   - an error matching ErrAccessDenied: the credential is valid but may not
+//     perform this route's operation (403);
+//   - an error matching ErrRepositoryFailure: the credential could not be
+//     checked because its source failed (500);
+//   - the request's own cancellation or deadline;
+//   - any other error: the request is not authenticated (401).
 type RequestAuthenticator interface {
 	Authenticate(context.Context, *http.Request) (Principal, error)
 }
+
+// errUnauthenticated is the handler's own marker for a request without a
+// usable credential. It never comes from a dependency.
+var errUnauthenticated = errors.New("public session: authentication required")
 
 // TurnAdmitter is the authenticated turn admission boundary. The production
 // implementation is SessionTurnService; injected implementations must preserve
@@ -151,10 +164,7 @@ func (*HTTPHandler) routeNotFound(response http.ResponseWriter, _ *http.Request)
 func (handler *HTTPHandler) createTurn(response http.ResponseWriter, request *http.Request) {
 	principal, err := handler.authenticate(request)
 	if err != nil {
-		writeHTTPError(
-			response, http.StatusUnauthorized, "unauthenticated", "AUTHENTICATION_REQUIRED",
-			"authentication is required", false,
-		)
+		writeAuthenticationError(response, err)
 		return
 	}
 	contentTypes := request.Header.Values("Content-Type")
@@ -315,10 +325,7 @@ func (handler *HTTPHandler) createTurn(response http.ResponseWriter, request *ht
 func (handler *HTTPHandler) replayEvents(response http.ResponseWriter, request *http.Request) {
 	principal, err := handler.authenticate(request)
 	if err != nil {
-		writeHTTPError(
-			response, http.StatusUnauthorized, "unauthenticated", "AUTHENTICATION_REQUIRED",
-			"authentication is required", false,
-		)
+		writeAuthenticationError(response, err)
 		return
 	}
 	if handler.sessionEvents == nil {
@@ -399,12 +406,39 @@ func (handler *HTTPHandler) replayEvents(response http.ResponseWriter, request *
 	flusher.Flush()
 }
 
+// authenticate classifies the authenticator's outcome. A valid token without
+// the route's scope, a failing credential source and a cancelled request are
+// not "authentication required": answering them with 401 tells a client its
+// token is invalid.
 func (handler *HTTPHandler) authenticate(request *http.Request) (Principal, error) {
 	principal, err := handler.authenticator.Authenticate(request.Context(), request)
-	if err != nil || ValidatePrincipal(principal) != nil {
-		return Principal{}, ErrAccessDenied
+	if ctxErr := request.Context().Err(); ctxErr != nil {
+		return Principal{}, ctxErr
 	}
-	return principal, nil
+	switch {
+	case err == nil:
+		if ValidatePrincipal(principal) != nil {
+			return Principal{}, errUnauthenticated
+		}
+		return principal, nil
+	case errors.Is(err, ErrAccessDenied):
+		return Principal{}, ErrAccessDenied
+	case errors.Is(err, ErrRepositoryFailure):
+		return Principal{}, ErrRepositoryFailure
+	default:
+		return Principal{}, errUnauthenticated
+	}
+}
+
+func writeAuthenticationError(response http.ResponseWriter, err error) {
+	if errors.Is(err, errUnauthenticated) {
+		writeHTTPError(
+			response, http.StatusUnauthorized, "unauthenticated", "AUTHENTICATION_REQUIRED",
+			"authentication is required", false,
+		)
+		return
+	}
+	WriteServiceError(response, err)
 }
 
 // WriteServiceError maps dependency errors to the stable, sanitized public response.

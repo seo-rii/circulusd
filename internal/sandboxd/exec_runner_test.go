@@ -1,3 +1,5 @@
+//go:build unix
+
 package sandboxd_test
 
 import (

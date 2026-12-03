@@ -736,7 +736,7 @@ func TestAdapterCancellationAndTransportErrorsExposeNoSuccess(t *testing.T) {
 // sentinels; mapping them to ErrUnavailable would make callers retry forever.
 func TestAdapterPreservesDefiniteNativeRejections(t *testing.T) {
 	for _, phase := range []string{"snapshot", "receipt", "commit", "barrier"} {
-		for _, definite := range []error{ErrInvalidRequest, celld.ErrIdempotencyConflict} {
+		for _, definite := range []error{ErrInvalidRequest, celld.ErrIdempotencyConflict, ErrCorruptState} {
 			t.Run(phase+"/"+definite.Error(), func(t *testing.T) {
 				n, _, s := newAdapter(t)
 				rejection := fmt.Errorf("%w: %w", definite, adapterDiagnostic)
@@ -776,7 +776,7 @@ func TestAdapterPreservesDefiniteNativeRejections(t *testing.T) {
 
 func TestAdapterMandatoryQualificationImmutableBoundsAndIdentifiers(t *testing.T) {
 	_, config, s := newAdapter(t)
-	for _, mode := range []string{"unverified", "state", "response", "claims", "claim-bytes", "lookups", "writes", "total", "attempts", "group"} {
+	for _, mode := range []string{"unverified", "state", "response", "claims", "claim-bytes", "lookups", "writes", "total", "total-below-state", "attempts", "group"} {
 		t.Run(mode, func(t *testing.T) {
 			c := config
 			switch mode {
@@ -796,6 +796,8 @@ func TestAdapterMandatoryQualificationImmutableBoundsAndIdentifiers(t *testing.T
 				c.Bounds.MaxReceiptWrites = 0
 			case "total":
 				c.Bounds.MaxTransactionBytes = MaximumTransactionBytes + 1
+			case "total-below-state":
+				c.Bounds.MaxTransactionBytes = c.Bounds.MaxStateBytes - 1
 			case "attempts":
 				c.MaximumAttempts = MaximumAttempts + 1
 			case "group":
@@ -943,5 +945,70 @@ func TestActualPATAndSignedCheckpointUseNativeAdapterReceiptConflictRetry(t *tes
 	replayed, err := publisher.Publish(context.Background())
 	if err != nil || replayed.Claims != checkpoint.Claims || !bytes.Equal(replayed.Signature, checkpoint.Signature) {
 		t.Fatal("forced read commits relabeled checkpoint", err)
+	}
+}
+
+func TestAdapterRewritesStateOfTheLargestSize(t *testing.T) {
+	n, config, s := newAdapter(t)
+	bounds := config.Bounds
+	for _, size := range []int{bounds.MaxStateBytes - 1, bounds.MaxStateBytes} {
+		state := bytes.Repeat([]byte{7}, size)
+		n.mu.Lock()
+		n.objects["large"] = adapterObject{state: state, receipts: map[string]celld.StoredReceipt{}, revision: 1}
+		n.mu.Unlock()
+		// The shape of celld.Host.Execute: read, look the command up, write a
+		// state of the same size and the command receipt.
+		_, err := s.Transaction(context.Background(), "large", func(tx celld.Transaction) error {
+			current, err := tx.ReadState()
+			if err != nil {
+				return err
+			}
+			if _, found, err := tx.LookupReceipt("command"); err != nil || found {
+				return fmt.Errorf("lookup: found=%v err=%w", found, err)
+			}
+			current[0]++
+			if err := tx.WriteState(current); err != nil {
+				return err
+			}
+			return tx.WriteReceipt("command", adapterReceipt("command"))
+		})
+		if err != nil {
+			t.Fatalf("same-size rewrite of a %d byte state (MaxStateBytes %d, MaxTransactionBytes %d): %v",
+				size, bounds.MaxStateBytes, bounds.MaxTransactionBytes, err)
+		}
+		n.mu.Lock()
+		stored := n.objects["large"]
+		n.mu.Unlock()
+		if len(stored.state) != size || stored.state[0] != 8 || stored.revision != 2 {
+			t.Fatalf("stored state: %d bytes, first %d, revision %d", len(stored.state), stored.state[0], stored.revision)
+		}
+	}
+	// What the callback stages is still bounded as a whole.
+	if _, err := s.Transaction(context.Background(), "staged", func(tx celld.Transaction) error {
+		if err := tx.WriteState(make([]byte, bounds.MaxStateBytes)); err != nil {
+			return err
+		}
+		large := celld.StoredReceipt{Response: make([]byte, bounds.MaxReceiptResponseBytes)}
+		for index := 0; index < bounds.MaxReceiptWrites; index++ {
+			if err := tx.WriteReceipt(fmt.Sprintf("command-%d", index), large); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("staging within MaxTransactionBytes: %v", err)
+	}
+	config.Bounds.MaxTransactionBytes = bounds.MaxStateBytes + 64
+	small, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := small.Transaction(context.Background(), "over", func(tx celld.Transaction) error {
+		if err := tx.WriteState(make([]byte, bounds.MaxStateBytes)); err != nil {
+			return err
+		}
+		return tx.WriteReceipt("command", celld.StoredReceipt{Response: make([]byte, 64)})
+	}); !errors.Is(err, celld.ErrResponseTooLarge) {
+		t.Fatalf("staging past MaxTransactionBytes: %v, want ErrResponseTooLarge", err)
 	}
 }

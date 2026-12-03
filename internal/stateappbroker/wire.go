@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"reflect"
 	"strings"
@@ -108,20 +109,36 @@ type decoder struct {
 	err   error
 }
 
+// ErrInvalidResponse reports an authenticated response whose shape or field
+// types do not match the broker wire contract: the two sides disagree about
+// the contract. It wraps broker.ErrFenceMismatch, which was the only error for
+// every decoding failure, so callers that test for that keep working.
+var ErrInvalidResponse = fmt.Errorf("state app broker: malformed authenticated response: %w", broker.ErrFenceMismatch)
+
+// fail records a response that is well formed but belongs to another scope,
+// identity or state than the request. It takes precedence over a missing
+// durability barrier, whatever the order of the fields.
 func (d *decoder) fail() {
-	if d.err == nil {
+	if d.err == nil || d.err == broker.ErrDurabilityBarrier {
 		d.err = broker.ErrFenceMismatch
+	}
+}
+
+// malformed records a response that does not have the contract's shape.
+func (d *decoder) malformed() {
+	if d.err == nil || d.err == broker.ErrDurabilityBarrier {
+		d.err = ErrInvalidResponse
 	}
 }
 func (d *decoder) record(value canonical.Value, fields ...string) canonical.Map {
 	m, ok := value.(canonical.Map)
 	if !ok || len(m) != len(fields) {
-		d.fail()
+		d.malformed()
 		return canonical.Map{}
 	}
 	for _, field := range fields {
 		if _, ok := m[field]; !ok {
-			d.fail()
+			d.malformed()
 		}
 	}
 	return m
@@ -129,27 +146,35 @@ func (d *decoder) record(value canonical.Value, fields ...string) canonical.Map 
 func (d *decoder) text(value canonical.Value) string {
 	s, ok := value.(string)
 	if !ok || !canonical.IsCanonicalText(s) {
-		d.fail()
+		d.malformed()
 	}
 	return s
 }
 func (d *decoder) identifier(value canonical.Value) string {
 	s := d.text(value)
 	if len(s) < 1 || len(s) > 256 || strings.IndexFunc(s, unicode.IsControl) >= 0 {
-		d.fail()
+		d.malformed()
 	}
 	return s
 }
 func (d *decoder) boolean(value canonical.Value) bool {
 	b, ok := value.(bool)
 	if !ok {
-		d.fail()
+		d.malformed()
 	}
 	return b
 }
+
+// durable reports ErrDurabilityBarrier, which callers may retry, only for a
+// response that states durable=false and is otherwise valid. A missing or
+// non-boolean field is a malformed response.
 func (d *decoder) durable(value canonical.Value) bool {
-	b := d.boolean(value)
-	if !b {
+	b, ok := value.(bool)
+	if !ok {
+		d.malformed()
+		return false
+	}
+	if !b && d.err == nil {
 		d.err = broker.ErrDurabilityBarrier
 	}
 	return b
@@ -161,22 +186,22 @@ func (d *decoder) uint(value canonical.Value) uint64 {
 		n = v
 	case int64:
 		if v < 0 {
-			d.fail()
+			d.malformed()
 			return 0
 		}
 		n = uint64(v)
 	default:
-		d.fail()
+		d.malformed()
 	}
 	if n > stateappcodec.MaximumSafeInteger {
-		d.fail()
+		d.malformed()
 	}
 	return n
 }
 func (d *decoder) time(value canonical.Value) time.Time {
 	n := d.uint(value)
 	if n == 0 {
-		d.fail()
+		d.malformed()
 	}
 	return time.UnixMilli(int64(n))
 }
@@ -186,7 +211,7 @@ func (d *decoder) id(kind identity.Kind, value canonical.Value, nullable bool) i
 	}
 	id, err := identity.Parse(kind, d.text(value))
 	if err != nil {
-		d.fail()
+		d.malformed()
 	}
 	return id
 }
@@ -194,12 +219,12 @@ func (d *decoder) digest(value canonical.Value) broker.Digest {
 	s := d.text(value)
 	var result broker.Digest
 	if len(s) != 71 || !strings.HasPrefix(s, "sha256:") {
-		d.fail()
+		d.malformed()
 		return result
 	}
 	decoded, err := hex.DecodeString(s[7:])
 	if err != nil || hex.EncodeToString(decoded) != s[7:] {
-		d.fail()
+		d.malformed()
 		return result
 	}
 	copy(result[:], decoded)
@@ -208,7 +233,7 @@ func (d *decoder) digest(value canonical.Value) broker.Digest {
 func (d *decoder) opaque(value canonical.Value) broker.OpaquePermit {
 	b, ok := value.(canonical.Bytes)
 	if !ok || len(b) != 32 {
-		d.fail()
+		d.malformed()
 	}
 	return broker.OpaquePermit(bytes.Clone(b))
 }
@@ -221,7 +246,7 @@ func (d *decoder) budget(value canonical.Value) broker.EngineStepBudget {
 	ms := d.uint(m["maximumWallClockMs"])
 	result := broker.EngineStepBudget{MaximumEvents: d.uint(m["maximumEvents"]), MaximumEphemeralBytes: d.uint(m["maximumEphemeralBytes"])}
 	if result.MaximumEvents != 1 || result.MaximumEphemeralBytes == 0 || ms == 0 || ms > math.MaxInt64/uint64(time.Millisecond) {
-		d.fail()
+		d.malformed()
 		return result
 	}
 	result.MaximumWallClock = time.Duration(ms) * time.Millisecond
@@ -234,15 +259,15 @@ func (d *decoder) publicError(value canonical.Value) *v1.PublicError {
 	m := d.record(value, "code", "reason", "message", "retryable", "retryAfterMs", "metadata", "requestId")
 	code := d.uint(m["code"])
 	if code > math.MaxInt32 {
-		d.fail()
+		d.malformed()
 	}
 	if _, ok := v1.ErrorCode_name[int32(code)]; !ok {
-		d.fail()
+		d.malformed()
 	}
 	result := &v1.PublicError{Code: v1.ErrorCode(code), Reason: d.text(m["reason"]), Message: d.text(m["message"]), Retryable: d.boolean(m["retryable"]), RetryAfterMs: d.uint(m["retryAfterMs"]), Metadata: map[string]string{}}
 	metadata, ok := m["metadata"].(canonical.Map)
 	if !ok {
-		d.fail()
+		d.malformed()
 	}
 	for key, value := range metadata {
 		result.Metadata[key] = d.text(value)
@@ -251,7 +276,7 @@ func (d *decoder) publicError(value canonical.Value) *v1.PublicError {
 		result.RequestId = &v1.OpaqueId{Value: []byte(d.id(identity.Request, m["requestId"], false).String())}
 	}
 	if _, err := errorValue(result); err != nil {
-		d.fail()
+		d.malformed()
 	}
 	return result
 }
@@ -274,7 +299,7 @@ func (d *decoder) service(value canonical.Value) broker.EffectService {
 	switch v {
 	case broker.ServiceModel, broker.ServiceWorkspace, broker.ServiceExecutor, broker.ServiceMCP, broker.ServiceArtifact, broker.ServiceExternalTool:
 	default:
-		d.fail()
+		d.malformed()
 	}
 	return v
 }
@@ -283,7 +308,7 @@ func (d *decoder) policy(value canonical.Value) broker.ReplayPolicy {
 	switch v {
 	case broker.ReplaySafe, broker.ReplayIdempotencyKey, broker.ReplayNever, broker.ReplayConfirm:
 	default:
-		d.fail()
+		d.malformed()
 	}
 	return v
 }
@@ -370,14 +395,14 @@ func (d *decoder) block(value canonical.Value) broker.BlockReceipt {
 func (d *decoder) effect(value canonical.Value, fence broker.Generations) (*broker.EffectSnapshot, *v1.EffectRecord) {
 	m, ok := value.(canonical.Map)
 	if !ok {
-		d.fail()
+		d.malformed()
 		return nil, nil
 	}
 	fields := []string{"tenantId", "userId", "sessionId", "turnId", "effectId", "invocationId", "requestDigest", "service", "operation", "replayPolicy", "phase", "dispatchAttempt", "lastDispatch", "externalCommitId", "resultRef", "settlement", "consumedAtCheckpointSequence", "consumedByAbort"}
 	_, inline := m["requestPayload"]
 	_, external := m["requestPayloadRef"]
 	if inline == external {
-		d.fail()
+		d.malformed()
 	}
 	if inline {
 		fields = append(fields, "requestPayload")
@@ -390,7 +415,7 @@ func (d *decoder) effect(value canonical.Value, fence broker.Generations) (*brok
 	d.record(value, fields...)
 	record, err := stateappcodec.EffectRecordFromValue(value, fence)
 	if err != nil {
-		d.fail()
+		d.malformed()
 		return nil, nil
 	}
 	tenant := d.id(identity.Tenant, m["tenantId"], false)

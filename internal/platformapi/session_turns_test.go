@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -169,27 +170,32 @@ func TestAuthoritativeTurnHTTPPreservesFullInputAndSameSessionEventReader(t *tes
 }
 
 func TestAuthoritativeTurnAuthenticationAndAuthorizationPrecedeStoreIO(t *testing.T) {
-	for _, unauthenticated := range []bool{true, false} {
-		t.Run(map[bool]string{true: "authentication", false: "authorization"}[unauthenticated], func(t *testing.T) {
+	// Review 2026-12-02 P-7: only an explicit denial is 403. An authorizer
+	// that could not decide used to be reported as revoked permission.
+	for name, scenario := range map[string]struct {
+		authentication error
+		authorization  error
+		status         int
+		reason         string
+	}{
+		"authentication":    {authentication: errors.New("private bearer detail"), authorization: platformapi.ErrAccessDenied, status: http.StatusUnauthorized, reason: "AUTHENTICATION_REQUIRED"},
+		"authorization":     {authorization: fmt.Errorf("%w: private authorization detail", platformapi.ErrAccessDenied), status: http.StatusForbidden, reason: "ACCESS_DENIED"},
+		"authorizer-outage": {authorization: errors.New("private authorization source outage"), status: http.StatusInternalServerError, reason: "INTERNAL_ERROR"},
+	} {
+		t.Run(name, func(t *testing.T) {
 			authorizations := 0
 			service, events, candidate, _ := admissionFixture(t, func(_ context.Context, _ platformapi.AuthorizationRequest) (platformapi.AuthorizationPermit, error) {
 				authorizations++
-				return platformapi.AuthorizationPermit{}, errors.New("private authorization detail")
+				return platformapi.AuthorizationPermit{}, scenario.authorization
 			})
-			authenticator := &requestAuthenticator{principal: stateEventPrincipal}
-			if unauthenticated {
-				authenticator.err = errors.New("private bearer detail")
-			}
+			authenticator := &requestAuthenticator{principal: stateEventPrincipal, err: scenario.authentication}
 			handler := admissionHTTP(t, service, events, authenticator)
 			response := postAdmission(handler, `{"messages":[{"role":"user","content":"hello"}]}`)
-			wanted := http.StatusForbidden
-			if unauthenticated {
-				wanted = http.StatusUnauthorized
+			if response.Code != scenario.status || !strings.Contains(response.Body.String(), `"reason":"`+scenario.reason+`"`) ||
+				len(candidate.admissions) != 0 || len(candidate.reads) != 0 || strings.Contains(response.Body.String(), "private") {
+				t.Fatalf("refused POST = %d/%s, I/O %d/%d", response.Code, response.Body, len(candidate.admissions), len(candidate.reads))
 			}
-			if response.Code != wanted || len(candidate.admissions) != 0 || len(candidate.reads) != 0 || strings.Contains(response.Body.String(), "private") {
-				t.Fatalf("denied POST = %d/%s, I/O %d/%d", response.Code, response.Body, len(candidate.admissions), len(candidate.reads))
-			}
-			if unauthenticated && authorizations != 0 {
+			if scenario.authentication != nil && authorizations != 0 {
 				t.Fatal("unauthenticated request reached authorization")
 			}
 		})

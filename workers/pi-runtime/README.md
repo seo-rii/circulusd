@@ -38,6 +38,7 @@ These Go packages implement the same wire formats, and they share fixtures in
 |---|---|
 | `internal/enginegenesis` | genesis wire and genesis runtime mapping |
 | `internal/engineexecution` | execution runtime mapping |
+| `internal/runtimemapping` | the runtime mapping document both mappings use, signed per domain |
 | `internal/modelgateway` | `$pi.number.v1` tool arguments and `pi-cost-decimal-v1` session results |
 | `internal/stateappcodec` | state-app Pi codec (`stateapp-pi-codec-v1.json`) |
 
