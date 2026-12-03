@@ -33,7 +33,7 @@ pnpm install --frozen-lockfile
 | Lint | `pnpm lint` | `oxlint --deny-warnings` over `packages`, `workers` and `harness`. |
 | API contract checker | `python3 api/proto/check_contract.py` | Needs `protoc` and the Python `protobuf` package. |
 | Contract checker tests | `python3 -m unittest api.proto.check_contract_test` | Run from the repository root. |
-| Script tests (Node) | `node --test scripts/tests/prepare-native-*.test.mjs scripts/tests/update-rpc-digests.test.mjs` | Needs `pnpm install` (esbuild). |
+| Script tests (Node) | `node --test scripts/tests/prepare-native-*.test.mjs scripts/tests/private-io.test.mjs scripts/tests/update-rpc-digests.test.mjs` | Needs `pnpm install` (esbuild). |
 | Script tests (Python) | `python3 scripts/tests/test_isolated_codex_test.py` | Tests `scripts/test-isolated-codex.py`. |
 | Native celld fork | see [`deploy/native-celld/README.md`](../deploy/native-celld/README.md) | Python, Node and Rust checks. |
 | Live gates | environment variables in [Opt-in live gates](#opt-in-live-gates) | Skipped unless selected. |
@@ -159,12 +159,15 @@ schema test classes in `check_contract_test.py` are skipped.
 node --test scripts/tests/prepare-native-pi.test.mjs \
   scripts/tests/prepare-native-state-app.test.mjs \
   scripts/tests/prepare-native-storage.test.mjs \
+  scripts/tests/private-io.test.mjs \
   scripts/tests/update-rpc-digests.test.mjs
 ```
 
 The first three test the `scripts/prepare-native-*.mjs` preparation tools and
-import `esbuild` from the root dependencies. `update-rpc-digests.test.mjs`
-tests `workers/state-app/scripts/update-rpc-digests.mjs`.
+import `esbuild` from the root dependencies. `private-io.test.mjs` tests
+`scripts/lib/private-io.mjs`, the argument, private-file and output-directory
+handling those three tools share. `update-rpc-digests.test.mjs` tests
+`workers/state-app/scripts/update-rpc-digests.mjs`.
 
 `scripts/tests/native-rpc-output-gate.test.mjs` runs the celld JavaScript
 harness from a patched native celld checkout. Set
