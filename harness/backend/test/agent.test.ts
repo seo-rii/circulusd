@@ -196,6 +196,13 @@ test("credentials in a provider base URL are not shown in the description or in 
       return true;
     });
   }
+  // A misspelled kind is echoed back, but without the credentials.
+  await assert.rejects(resolveModelProvider(`openai_compatible:some-model@${baseUrl}`), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.doesNotMatch(error.message, /s3cret|harness-user/);
+    assert.match(error.message, /some-model@https:\/\/llm\.example:8443\/v1/);
+    return true;
+  });
 });
 
 test("mock provider drives the circulusd engine through model -> tool -> model -> turn_complete", async () => {

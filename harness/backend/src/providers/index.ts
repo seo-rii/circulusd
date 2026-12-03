@@ -93,9 +93,11 @@ export async function resolveModelProvider(
       ...stall,
     });
   }
+  // The rejected spec may still hold a base URL with credentials (a misspelled kind).
+  const shown = trimmed.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/?#\s]*@/g, "$1");
   throw new ModelProviderError(
     "INVALID_CONFIGURATION",
-    `unsupported CIRCULUSD_TEST_MODEL "${trimmed}" (expected mock | ollama:<model> | anthropic:<id> | openai-compatible:<id>@<url>)`,
+    `unsupported CIRCULUSD_TEST_MODEL "${shown}" (expected mock | ollama:<model> | anthropic:<id> | openai-compatible:<id>@<url>)`,
   );
 }
 
