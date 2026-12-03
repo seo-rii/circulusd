@@ -4742,6 +4742,25 @@ function boundedErrorText(value, fallback, maximumBytes) {
   }
   return message.length === 0 ? fallback : message;
 }
+var MAX_SETTLEMENT_TEXT_BYTES = 4096;
+function boundedSettlementText(value, path, code) {
+  if (typeof value !== "string" || value.length > MAX_SETTLEMENT_TEXT_BYTES) {
+    validationFailure(code, `${path} must be text of at most ${MAX_SETTLEMENT_TEXT_BYTES} UTF-8 bytes`);
+  }
+  let text;
+  try {
+    text = normalizeCanonicalText(assertUnicodeScalarString(value, path), path);
+  } catch (error) {
+    if (error instanceof ProtocolValidationError) {
+      validationFailure(code, `${path} is not canonical text: ${error.message}`, error);
+    }
+    throw error;
+  }
+  if (textEncoder3.encode(text).byteLength > MAX_SETTLEMENT_TEXT_BYTES) {
+    validationFailure(code, `${path} must be text of at most ${MAX_SETTLEMENT_TEXT_BYTES} UTF-8 bytes`);
+  }
+  return text;
+}
 function boundedSafeInteger(value, minimum, path, code) {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
     validationFailure(code, `${path} must be a safe integer >= ${minimum}`);
@@ -4845,7 +4864,7 @@ function parseSettlementOutcome(value, maxBytes, path, code) {
       return {
         kind: "error",
         code: boundedIdentifier(record.code, `${path}.code`, code),
-        message: boundedIdentifier(record.message, `${path}.message`, code),
+        message: boundedSettlementText(record.message, `${path}.message`, code),
         retryable: record.retryable
       };
     }
@@ -4854,7 +4873,7 @@ function parseSettlementOutcome(value, maxBytes, path, code) {
       const record = exactRecord2(value, ["kind", "reason"], [], path, code);
       return {
         kind: preliminary.kind,
-        reason: boundedIdentifier(record.reason, `${path}.reason`, code)
+        reason: boundedSettlementText(record.reason, `${path}.reason`, code)
       };
     }
     default:
@@ -20165,7 +20184,11 @@ function createPiAgentCoreFactory(configuration) {
               state: { ...state2, phase: "failed" },
               error: {
                 code: "PI_MODEL_SETTLEMENT_FAILED",
-                message: settlement.kind === "error" ? settlement.message : settlement.reason,
+                // Settlement text is free-form; a turn error message is not.
+                message: boundedPiErrorMessage(
+                  settlement.kind === "error" ? settlement.message : settlement.reason,
+                  `Pi model settlement ${settlement.kind}`
+                ),
                 retryable: false
               }
             };

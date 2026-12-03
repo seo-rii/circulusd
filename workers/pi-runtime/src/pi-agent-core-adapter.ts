@@ -573,7 +573,11 @@ export function createPiAgentCoreFactory(
             state: { ...state, phase: "failed" },
             error: {
               code: "PI_MODEL_SETTLEMENT_FAILED",
-              message: settlement.kind === "error" ? settlement.message : settlement.reason,
+              // Settlement text is free-form; a turn error message is not.
+              message: boundedPiErrorMessage(
+                settlement.kind === "error" ? settlement.message : settlement.reason,
+                `Pi model settlement ${settlement.kind}`,
+              ),
               retryable: false,
             },
           };

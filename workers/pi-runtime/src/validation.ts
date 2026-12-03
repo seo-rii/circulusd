@@ -1,5 +1,6 @@
 import {
   ProtocolValidationError,
+  assertUnicodeScalarString,
   encodeCanonicalCbor,
   isCanonicalText,
   normalizeCanonicalText,
@@ -125,6 +126,39 @@ export function boundedErrorText(value: string, fallback: string, maximumBytes: 
     message = Array.from(message).slice(0, -1).join("").trimEnd();
   }
   return message.length === 0 ? fallback : message;
+}
+
+
+// The longest error message the protocol carries (AgentError.message).
+const MAX_SETTLEMENT_TEXT_BYTES = 4_096;
+
+/**
+ * The message or reason of a settlement that is not a success. A broker copies
+ * it from a provider or transport error, so it is free-form text: it may be
+ * empty, span several lines and hold up to 4096 UTF-8 bytes. It is returned in
+ * canonical form; a consumer bounds it again before it becomes an AgentError.
+ */
+export function boundedSettlementText(
+  value: unknown,
+  path: string,
+  code: ValidationCode,
+): string {
+  if (typeof value !== "string" || value.length > MAX_SETTLEMENT_TEXT_BYTES) {
+    validationFailure(code, `${path} must be text of at most ${MAX_SETTLEMENT_TEXT_BYTES} UTF-8 bytes`);
+  }
+  let text: string;
+  try {
+    text = normalizeCanonicalText(assertUnicodeScalarString(value, path), path);
+  } catch (error) {
+    if (error instanceof ProtocolValidationError) {
+      validationFailure(code, `${path} is not canonical text: ${error.message}`, error);
+    }
+    throw error;
+  }
+  if (textEncoder.encode(text).byteLength > MAX_SETTLEMENT_TEXT_BYTES) {
+    validationFailure(code, `${path} must be text of at most ${MAX_SETTLEMENT_TEXT_BYTES} UTF-8 bytes`);
+  }
+  return text;
 }
 
 export function boundedSafeInteger(
@@ -269,7 +303,7 @@ export function parseSettlementOutcome(
       return {
         kind: "error",
         code: boundedIdentifier(record.code, `${path}.code`, code),
-        message: boundedIdentifier(record.message, `${path}.message`, code),
+        message: boundedSettlementText(record.message, `${path}.message`, code),
         retryable: record.retryable,
       };
     }
@@ -278,7 +312,7 @@ export function parseSettlementOutcome(
       const record = exactRecord(value, ["kind", "reason"], [], path, code);
       return {
         kind: preliminary.kind,
-        reason: boundedIdentifier(record.reason, `${path}.reason`, code),
+        reason: boundedSettlementText(record.reason, `${path}.reason`, code),
       };
     }
     default:
