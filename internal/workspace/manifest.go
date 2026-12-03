@@ -56,10 +56,9 @@ type Manifest struct {
 }
 
 func (manifest Manifest) Entries() []Entry {
+	// Entry holds only value fields, so copying the slice copies the entries.
 	entries := make([]Entry, len(manifest.entries))
-	for index, entry := range manifest.entries {
-		entries[index] = cloneEntry(entry)
-	}
+	copy(entries, manifest.entries)
 	return entries
 }
 
@@ -131,25 +130,25 @@ func Diff(base Manifest, next Manifest) []Mutation {
 	for left < len(base.entries) || right < len(next.entries) {
 		switch {
 		case left == len(base.entries):
-			after := cloneEntry(next.entries[right])
+			after := next.entries[right]
 			mutations = append(mutations, Mutation{Kind: MutationCreate, Path: after.Path, After: &after})
 			right++
 		case right == len(next.entries):
-			before := cloneEntry(base.entries[left])
+			before := base.entries[left]
 			mutations = append(mutations, Mutation{Kind: MutationDelete, Path: before.Path, Before: &before})
 			left++
 		case base.entries[left].Path < next.entries[right].Path:
-			before := cloneEntry(base.entries[left])
+			before := base.entries[left]
 			mutations = append(mutations, Mutation{Kind: MutationDelete, Path: before.Path, Before: &before})
 			left++
 		case next.entries[right].Path < base.entries[left].Path:
-			after := cloneEntry(next.entries[right])
+			after := next.entries[right]
 			mutations = append(mutations, Mutation{Kind: MutationCreate, Path: after.Path, After: &after})
 			right++
 		default:
 			if base.entries[left] != next.entries[right] {
-				before := cloneEntry(base.entries[left])
-				after := cloneEntry(next.entries[right])
+				before := base.entries[left]
+				after := next.entries[right]
 				mutations = append(mutations, Mutation{Kind: MutationUpdate, Path: before.Path, Before: &before, After: &after})
 			}
 			left++
@@ -158,5 +157,3 @@ func Diff(base Manifest, next Manifest) []Mutation {
 	}
 	return mutations
 }
-
-func cloneEntry(entry Entry) Entry { return entry }

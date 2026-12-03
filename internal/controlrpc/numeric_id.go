@@ -43,3 +43,15 @@ func (id *OptionalNumericID) Value() *uint32 {
 	value := id.value
 	return &value
 }
+
+// overflowUID is the kernel's default overflow UID. SO_PEERCRED reports it for
+// every peer whose real UID has no mapping in the reader's user namespace, so
+// it does not identify one principal.
+const overflowUID = 65534
+
+// AllowablePeerUID reports whether a peer UID may be granted control socket
+// authority. It refuses 4294967295, the kernel's "no ID" value, and 65534, the
+// overflow UID that any process in an unmapped user namespace appears as.
+func AllowablePeerUID(uid uint32) bool {
+	return uid != math.MaxUint32 && uid != overflowUID
+}

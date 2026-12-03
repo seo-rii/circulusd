@@ -32,22 +32,25 @@ func testID(t *testing.T, kind identity.Kind, letter string) identity.ID {
 }
 
 // fakeClock fires timers only when the test advances it, so every schedule is
-// observed exactly without sleeping.
+// observed exactly without sleeping. Like a real host it has a wall clock,
+// which StepWall moves on its own, and a monotonic clock that only Advance
+// moves and that timers run on.
 type fakeClock struct {
 	mu      sync.Mutex
 	now     time.Time
+	mono    time.Duration
 	timers  map[*fakeTimer]struct{}
 	changed chan struct{}
 }
 
 type fakeTimer struct {
 	clock *fakeClock
-	at    time.Time
+	at    time.Duration
 	ch    chan time.Time
 }
 
 func newFakeClock() *fakeClock {
-	return &fakeClock{now: time.UnixMilli(1_900_000_000_000), timers: map[*fakeTimer]struct{}{}, changed: make(chan struct{}, 1)}
+	return &fakeClock{now: time.UnixMilli(1_900_000_000_000), mono: time.Hour, timers: map[*fakeTimer]struct{}{}, changed: make(chan struct{}, 1)}
 }
 
 func (clock *fakeClock) Now() time.Time {
@@ -56,10 +59,16 @@ func (clock *fakeClock) Now() time.Time {
 	return clock.now
 }
 
+func (clock *fakeClock) Monotonic() time.Duration {
+	clock.mu.Lock()
+	defer clock.mu.Unlock()
+	return clock.mono
+}
+
 func (clock *fakeClock) NewTimer(delay time.Duration) Timer {
 	clock.mu.Lock()
 	defer clock.mu.Unlock()
-	timer := &fakeTimer{clock: clock, at: clock.now.Add(delay), ch: make(chan time.Time, 1)}
+	timer := &fakeTimer{clock: clock, at: clock.mono + delay, ch: make(chan time.Time, 1)}
 	if delay <= 0 {
 		timer.ch <- clock.now
 	} else {
@@ -91,13 +100,22 @@ func (clock *fakeClock) Advance(delay time.Duration) {
 	clock.mu.Lock()
 	defer clock.mu.Unlock()
 	clock.now = clock.now.Add(delay)
+	clock.mono += delay
 	for timer := range clock.timers {
-		if !timer.at.After(clock.now) {
+		if timer.at <= clock.mono {
 			delete(clock.timers, timer)
 			timer.ch <- clock.now
 		}
 	}
 	clock.notify()
+}
+
+// StepWall moves only the wall clock, as an operator correction or an NTP
+// step does. No time passes and no timer fires.
+func (clock *fakeClock) StepWall(step time.Duration) {
+	clock.mu.Lock()
+	defer clock.mu.Unlock()
+	clock.now = clock.now.Add(step)
 }
 
 // pending returns the pending timer deadlines as offsets from now.
@@ -106,7 +124,7 @@ func (clock *fakeClock) pending() []time.Duration {
 	defer clock.mu.Unlock()
 	var offsets []time.Duration
 	for timer := range clock.timers {
-		offsets = append(offsets, timer.at.Sub(clock.now))
+		offsets = append(offsets, timer.at-clock.mono)
 	}
 	return offsets
 }
@@ -200,8 +218,15 @@ type turnHarness struct {
 
 func startTurn(t *testing.T) *turnHarness {
 	t.Helper()
+	// The renewal call timeout is longer than any turn here, so only the tests
+	// that set their own see it.
+	return startTurnWithRenewTimeout(t, 2*testWallClock)
+}
+
+func startTurnWithRenewTimeout(t *testing.T, renewTimeout time.Duration) *turnHarness {
+	t.Helper()
 	clock, renewer := newFakeClock(), newFakeRenewer()
-	runner, err := NewRunner(Config{Renewer: renewer, Clock: clock, Jitter: func(time.Duration) time.Duration { return 0 }, RetryInterval: 10 * time.Second})
+	runner, err := NewRunner(Config{Renewer: renewer, Clock: clock, Jitter: func(time.Duration) time.Duration { return 0 }, RetryInterval: 10 * time.Second, RenewTimeout: renewTimeout})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,4 +514,85 @@ func TestStopTurnCancelsTheRunAndWaitsForIt(t *testing.T) {
 		t.Fatalf("Run = %v, cause = %v", err, context.Cause(ctx))
 	}
 	harness.renewer.none(t)
+}
+
+// ownerNow is the owner's clock: it started in step with the host and, unlike
+// the host wall clock, is not moved by StepWall.
+func (harness *turnHarness) ownerNow() time.Time {
+	return harness.start.Add(harness.clock.Monotonic() - time.Hour)
+}
+
+// The owner's lease expiry is placed on the host timeline once. A later step
+// of the host wall clock, in either direction, must not move the schedule: a
+// backward step used to delay the next renewal past the owner's expiry, and a
+// forward step used to end the turn as if its fresh lease had expired.
+func TestRunKeepsItsScheduleAcrossAHostWallClockStep(t *testing.T) {
+	for name, step := range map[string]time.Duration{"backward": -time.Hour, "forward": time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			harness := startTurn(t)
+			ctx := harness.ctx(t)
+			harness.clock.Advance(harness.clock.waitPending(t, 2))
+			call := harness.renewer.next(t)
+			sent := harness.ownerNow()
+			if !call.command.Now.Equal(sent) {
+				t.Fatalf("renewal time = %v, want %v", call.command.Now, sent)
+			}
+			// The wall clock is stepped while the renewal is in flight.
+			harness.clock.StepWall(step)
+			call.reply <- renewalResult{renewal: renewal(harness.turn, harness.ownerNow().Add(testTTL), harness.start.Add(testWallClock))}
+
+			// Renewal and expiry are re-armed from the owner's new expiry.
+			if delay := harness.clock.waitPending(t, 2); delay != testTTL-testTTL/3 {
+				t.Fatalf("next renewal in %v after a %v wall-clock step, want %v", delay, step, testTTL-testTTL/3)
+			}
+			harness.clock.Advance(testTTL - testTTL/3)
+			next := harness.renewer.next(t)
+			// The renewal time follows elapsed time, not the stepped wall
+			// clock, so it is never ahead of an owner the host agreed with.
+			if !next.command.Now.Equal(harness.ownerNow()) || ctx.Err() != nil {
+				t.Fatalf("renewal time = %v, want %v; turn cause %v", next.command.Now, harness.ownerNow(), context.Cause(ctx))
+			}
+			// Left unanswered, the lease ends exactly when the owner's does.
+			harness.clock.Advance(testTTL/3 - time.Millisecond)
+			if ctx.Err() != nil {
+				t.Fatal("turn cancelled before its lease expired")
+			}
+			harness.clock.Advance(time.Millisecond)
+			if err := harness.wait(t); !errors.Is(err, ErrLeaseLost) || !errors.Is(err, broker.ErrLeaseExpired) {
+				t.Fatalf("Run = %v", err)
+			}
+		})
+	}
+}
+
+// One stalled renewal call must not use up the rest of the lease: it is
+// cancelled at its own timeout and the same command is sent again.
+func TestRunRetriesARenewalCallThatExceedsItsTimeout(t *testing.T) {
+	harness := startTurnWithRenewTimeout(t, 20*time.Millisecond)
+	ctx := harness.ctx(t)
+	harness.clock.Advance(harness.clock.waitPending(t, 2))
+	stalled := harness.renewer.next(t) // never answered
+	// The call ends by its timeout; the retry is scheduled like any transient failure.
+	if retry := harness.clock.waitPending(t, 2); retry != 10*time.Second {
+		t.Fatalf("retry in %v", retry)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("turn cancelled by a stalled renewal call: %v", context.Cause(ctx))
+	}
+	harness.clock.Advance(10 * time.Second)
+	retry := harness.renewer.next(t)
+	if retry.command != stalled.command {
+		t.Fatalf("retry command = %+v, want the exact stalled command %+v", retry.command, stalled.command)
+	}
+	retry.reply <- renewalResult{renewal: renewal(harness.turn, harness.clock.Now().Add(testTTL), harness.start.Add(testWallClock))}
+	if delay := harness.clock.waitPending(t, 2); delay != testTTL-testTTL/3 {
+		t.Fatalf("next renewal in %v", delay)
+	}
+	harness.finish <- nil
+	if err := harness.wait(t); err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	if _, err := NewRunner(Config{Renewer: newFakeRenewer(), RenewTimeout: -time.Second}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewRunner with a negative renewal timeout = %v", err)
+	}
 }

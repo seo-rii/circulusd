@@ -20,7 +20,7 @@ import {
 import { sessionCellName } from "./names.ts";
 import { MAX_BLOB_BYTES } from "./storage.ts";
 import { ADMISSION_PLANNING_FIELDS, parseSessionAdmissionPlanningRequest,
-  validateSessionAdmissionPlanningDigests } from "./admission.ts";
+  sessionAdmissionHostPolicy, validateSessionAdmissionPlanningDigests } from "./admission.ts";
 import {
   HOST_RPC_CONTRACTS,
   HOST_RPC_FALLBACK_REQUEST_ID,
@@ -142,6 +142,7 @@ const ZERO_DIGEST = `sha256:${"0".repeat(64)}` as const;
 const textEncoder = new TextEncoder();
 
 type IngressSecretEnvironment = Env & {
+  readonly CIRCULUSD_STATE_ADMISSION_POLICY?: unknown;
   readonly CIRCULUSD_STATE_BROKER_CURRENT_KEY_ID?: string;
   readonly CIRCULUSD_STATE_BROKER_CURRENT_KEY?: string;
   readonly CIRCULUSD_STATE_BROKER_PREVIOUS_KEY_ID?: string;
@@ -1020,6 +1021,12 @@ export async function handleStateIngress(
       typeof decoded.leaseExpiresAt !== "number" || !Number.isSafeInteger(decoded.leaseExpiresAt) || decoded.leaseExpiresAt <= now) {
       return signedFailure(400, errorRequestId, "INVALID_ARGUMENT", responseContext);
     }
+    // The Session cell grants an admitted turn's lease from the trusted host
+    // policy. Without that policy the only lease would be the caller's own
+    // leaseExpiresAt, so admission is refused, as planning is.
+    let leasePolicy;
+    try { leasePolicy = sessionAdmissionHostPolicy(environment.CIRCULUSD_STATE_ADMISSION_POLICY); } catch { leasePolicy = null; }
+    if (leasePolicy === null) return signedFailure(200, decoded.requestId, "FAILED_PRECONDITION", responseContext);
     let command;
     try {
       const input = decoded.input!;

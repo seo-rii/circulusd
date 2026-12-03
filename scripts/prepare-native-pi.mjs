@@ -1,50 +1,19 @@
 #!/usr/bin/env node
 // Prepare exact Loader artifacts. Signing, deployment and qualification are
 // separate operator steps; this command has no provider or network access.
-import { createHash } from "node:crypto";
-import { constants, closeSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { parseArguments, readPrivateFile, requireAbsentOutput, sha256 as digest, writePrivateDirectory } from "./lib/private-io.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const commit = "89e4ffc53a14ecb496d2ca5014ff9d19b0061ad9";
 const maximumInputBytes = 1 << 20;
 const supportedFlags = new Set(["delete_all_deletes_alarm", "fetcher_no_get_put_delete", "js_rpc", "sqlite_vec", "websocket_standard_binary_type"]);
-const digest = (data) => `sha256:${createHash("sha256").update(data).digest("hex")}`;
 function invalid() { throw new Error("Invalid native Pi preparation input."); }
-function canonicalPath(value) {
-  if (typeof value !== "string" || !path.isAbsolute(value) || path.normalize(value) !== value ||
-    value === path.parse(value).root || Array.from(value).some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)) invalid();
-  return value;
-}
-function options(args) {
-  if (args.length !== 4) invalid();
-  const result = {};
-  for (let i = 0; i < args.length; i += 2) {
-    if (!["--config", "--output"].includes(args[i]) || Object.hasOwn(result, args[i])) invalid();
-    result[args[i]] = canonicalPath(args[i + 1]);
-  }
-  if (!result["--config"] || !result["--output"]) invalid();
-  return result;
-}
 function readConfiguration(filename) {
-  const fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const before = fstatSync(fd, { bigint: true });
-    if (!before.isFile() || before.uid !== BigInt(process.getuid()) || before.nlink !== 1n ||
-      ![0o400, 0o600].includes(Number(before.mode & 0o7777n)) || before.size <= 0n || before.size > BigInt(maximumInputBytes)) invalid();
-    const data = Buffer.alloc(maximumInputBytes + 1);
-    let offset = 0;
-    while (offset < data.byteLength) {
-      const size = readSync(fd, data, offset, data.byteLength - offset, null);
-      if (size === 0) break;
-      offset += size;
-    }
-    const after = fstatSync(fd, { bigint: true });
-    if (BigInt(offset) !== before.size || before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
-      before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) invalid();
-    const bytes = data.subarray(0, offset);
+  return readPrivateFile(filename, maximumInputBytes, invalid, (bytes) => {
+    if (bytes.byteLength === 0) invalid();
     const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     const fields = ["schemaVersion", "runtimeRevisionDigest", "compatibilityDate", "compatibilityFlags", "configuration"];
     if (!value || Array.isArray(value) || typeof value !== "object" || Object.keys(value).length !== fields.length ||
@@ -56,7 +25,7 @@ function readConfiguration(filename) {
       previous = flag;
     }
     return { value, configurationDigest: digest(bytes) };
-  } finally { closeSync(fd); }
+  });
 }
 async function library() {
   const result = await build({ stdin: { contents:
@@ -67,11 +36,9 @@ async function library() {
   return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].contents).toString("base64")}`);
 }
 async function prepare(args) {
-  const input = options(args), output = input["--output"];
-  try { lstatSync(output); invalid(); } catch (error) { if (error.code !== "ENOENT") throw error; }
-  const parent = lstatSync(path.dirname(output));
-  if (!parent.isDirectory() || parent.isSymbolicLink() || parent.uid !== process.getuid() || (parent.mode & 0o022) !== 0) invalid();
-  const { value, configurationDigest } = readConfiguration(input["--config"]);
+  const input = parseArguments(args, invalid), output = input.output;
+  requireAbsentOutput(output, invalid);
+  const { value, configurationDigest } = readConfiguration(input.configuration);
   const api = await library();
   const files = {}, runtimes = {};
   let totalBytes = 0;
@@ -110,23 +77,12 @@ async function prepare(args) {
   const manifest = { schemaVersion: 1, celldCommit: commit, configurationDigest,
     qualification: "PREPARATION_ONLY", admissionReady: false, independentlySignedMappingsRequired: true, runtimes };
   files["manifest.json"] = `${JSON.stringify(manifest)}\n`;
-  let directory;
-  try {
-    mkdirSync(output, { mode: 0o700 });
-    const created = lstatSync(output);
-    directory = openSync(output, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    const held = fstatSync(directory);
-    if (created.dev !== held.dev || created.ino !== held.ino || held.uid !== process.getuid()) invalid();
-    fchmodSync(directory, 0o700);
-    for (const [name, content] of Object.entries(files)) {
-      const fd = openSync(`/proc/self/fd/${directory}/${name}`, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-      try { fchmodSync(fd, 0o600); writeFileSync(fd, content); fsyncSync(fd); } finally { closeSync(fd); }
-    }
-    fsyncSync(directory);
-  } finally { if (directory !== undefined) closeSync(directory); }
+  writePrivateDirectory(output, files, invalid);
   return { runtimes, qualification: "PREPARATION_ONLY", admissionReady: false };
 }
 try {
+  // The output directory is pinned through /proc/self/fd.
+  if (process.platform !== "linux") invalid();
   process.umask(0o077);
   console.log(JSON.stringify(await prepare(process.argv.slice(2))));
 } catch {
