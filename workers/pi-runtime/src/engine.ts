@@ -18,6 +18,7 @@ import { decodeCanonicalCheckpointPayload } from "./codec.ts";
 import { BoundaryFault, PiRuntimeError } from "./errors.ts";
 import { HookDispatcher } from "./lifecycle.ts";
 import {
+  boundedErrorText,
   boundedIdentifier,
   boundedProtocolValue,
   boundedSafeInteger,
@@ -57,6 +58,9 @@ const MAX_PENDING_ABORT_TURNS = 64;
 // The longest engine-owned BoundaryFault code. Nonterminal checkpoints must
 // leave room to record a fault while retaining their committed core state.
 const TERMINAL_HEADROOM_CODE = "EXTENSION_OUTPUT_INVALID";
+// A terminal error message may hold 4096 bytes. Fault text is diagnostic, so a
+// quarter of that is kept.
+const MAX_FAULT_MESSAGE_BYTES = 1_024;
 
 export const DEFAULT_ENGINE_BUDGETS: EngineBudgets = Object.freeze({
   maxStepInputBytes: 5 * 1_048_576,
@@ -841,10 +845,24 @@ export class LowLevelPiAgentEngine {
           this.#terminalState(null, fault.code),
         );
       }
-      return this.#attachCheckpoint(nextCheckpoint, {
-        kind: "turn_error",
-        error: { code: fault.code, message: fault.message, retryable: false },
-      });
+      // Fault messages quote keys and value paths from settlement and
+      // extension data. The terminal boundary must not fail on that text.
+      try {
+        return await this.#attachCheckpoint(nextCheckpoint, {
+          kind: "turn_error",
+          error: {
+            code: fault.code,
+            message: boundedErrorText(fault.message, fault.code, MAX_FAULT_MESSAGE_BYTES),
+            retryable: false,
+          },
+        });
+      } catch (attachError) {
+        if (!(attachError instanceof ProtocolValidationError)) throw attachError;
+        return await this.#attachCheckpoint(nextCheckpoint, {
+          kind: "turn_error",
+          error: { code: fault.code, message: fault.code, retryable: false },
+        });
+      }
     } finally {
       this.#clock.clearTimeout(timeoutHandle);
       controller.signal.removeEventListener("abort", onAbort);

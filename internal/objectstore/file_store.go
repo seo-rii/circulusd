@@ -147,7 +147,14 @@ func (store *FileStore) PutIfAbsent(ctx context.Context, bucket Bucket, key stri
 		case err == nil && information.Mode().IsRegular():
 			return ErrPreconditionFailed
 		case err == nil && information.IsDir():
-			return errKeyPathConflict
+			// A directory holds longer keys. Deletes leave it behind, and once
+			// it holds no object it no longer conflicts with this key.
+			if err := store.removeEmptyDirectories(objectPath); err != nil {
+				return err
+			}
+			if err := store.syncDirectory(path.Dir(objectPath)); err != nil {
+				return fmt.Errorf("persist object parent: %w", err)
+			}
 		case err == nil:
 			return ErrUnsafePath
 		case !errors.Is(err, os.ErrNotExist):
@@ -295,6 +302,18 @@ func acquireExclusiveLock(ctx context.Context, file *os.File) error {
 // yields ErrUnsafePath). It walks one component at a time so a component symlink is
 // observed as a symlink rather than silently traversed.
 func (store *FileStore) ensureParentDirectories(relativeParent string) error {
+	// A conditional create of a shorter key removes empty directories under
+	// another lock stripe, so a component seen a moment ago can vanish or turn
+	// into an object. Walking again either recreates it or reports the conflict.
+	for attempt := 0; ; attempt++ {
+		err := store.ensureParentDirectoriesOnce(relativeParent)
+		if err == nil || attempt == 2 || (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)) {
+			return err
+		}
+	}
+}
+
+func (store *FileStore) ensureParentDirectoriesOnce(relativeParent string) error {
 	current := ""
 	for _, component := range strings.Split(relativeParent, "/") {
 		if component == "." || component == "" {
@@ -329,6 +348,36 @@ func (store *FileStore) ensureParentDirectories(relativeParent string) error {
 		if !information.IsDir() || information.Mode()&os.ModeSymlink != 0 {
 			return ErrUnsafePath
 		}
+	}
+	return nil
+}
+
+// removeEmptyDirectories removes relativePath when it and every directory
+// below it hold no file. Anything else there is a stored longer key, or a
+// write of one in progress, and is reported as errKeyPathConflict.
+func (store *FileStore) removeEmptyDirectories(relativePath string) error {
+	directory, err := store.root.Open(relativePath)
+	if err != nil {
+		return fmt.Errorf("inspect conditional-create target: %w", err)
+	}
+	entries, err := directory.ReadDir(-1)
+	directory.Close()
+	if err != nil {
+		return fmt.Errorf("inspect conditional-create target: %w", err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			return errKeyPathConflict
+		}
+		if err := store.removeEmptyDirectories(relativePath + "/" + entry.Name()); err != nil {
+			return err
+		}
+	}
+	if err := store.root.Remove(relativePath); err != nil {
+		if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+			return errKeyPathConflict
+		}
+		return fmt.Errorf("remove empty object directory: %w", err)
 	}
 	return nil
 }
@@ -411,12 +460,21 @@ func (store *FileStore) validateExistingParents(relativeParent string) error {
 
 func (store *FileStore) writeAtomic(objectPath string, data []byte) error {
 	parent := path.Dir(objectPath)
-	if err := store.ensureParentDirectories(parent); err != nil {
-		return err
-	}
-	file, temporary, err := store.createTemporary(parent)
-	if err != nil {
-		return err
+	var file *os.File
+	var temporary string
+	for attempt := 0; ; attempt++ {
+		if err := store.ensureParentDirectories(parent); err != nil {
+			return err
+		}
+		var err error
+		file, temporary, err = store.createTemporary(parent)
+		if err == nil {
+			break
+		}
+		// The parent can likewise vanish between the two steps.
+		if attempt == 2 || (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)) {
+			return err
+		}
 	}
 	removeTemporary := true
 	defer func() {
@@ -440,6 +498,11 @@ func (store *FileStore) writeAtomic(objectPath string, data []byte) error {
 		return fmt.Errorf("close object temporary: %w", err)
 	}
 	if err := store.root.Rename(temporary, objectPath); err != nil {
+		// A create of a longer key takes another lock stripe and can make the
+		// target a directory after the caller inspected it.
+		if information, statErr := store.root.Lstat(objectPath); statErr == nil && information.IsDir() {
+			return errKeyPathConflict
+		}
 		return fmt.Errorf("publish object: %w", err)
 	}
 	removeTemporary = false

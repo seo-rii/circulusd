@@ -201,8 +201,19 @@ func ListenServer(config ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("controlrpc: listen on Unix socket: %w", err)
 	}
-	unixListener.SetUnlinkOnClose(true)
-	cleanup := func() { _ = unixListener.Close() }
+	// The listener must not unlink by path when it closes: by then the path
+	// may name the socket of a newer instance. Close and every setup failure
+	// remove the path only while it still names the socket bound here.
+	unixListener.SetUnlinkOnClose(false)
+	bound, boundErr := inspectSocket(config.SocketPath)
+	if boundErr != nil {
+		_ = unixListener.Close()
+		return nil, boundErr
+	}
+	cleanup := func() {
+		_ = unixListener.Close()
+		_ = removeSocketIfUnchanged(config.SocketPath, bound)
+	}
 	if err := os.Chmod(config.SocketPath, 0o600); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("controlrpc: set socket permissions: %w", err)
@@ -328,6 +339,12 @@ func (server *Server) Close() error {
 	}
 	server.close.Do(func() {
 		server.closed.Store(true)
+		// Take the path out of service first, so no new peer can reach a
+		// server that is shutting down. A leftover socket would make the next
+		// ListenServer fail, so a removal failure is reported instead of
+		// exiting as if cleanup succeeded. A path that now names another
+		// socket belongs to a newer instance and is left alone.
+		removeError := removeSocketIfUnchanged(server.socketPath, server.socketID)
 		// Stop accepting and let in-flight responses finish, then force-close
 		// whatever is still running once the bound expires.
 		shutdownContext, cancel := context.WithTimeout(context.Background(), server.shutdownTimeout)
@@ -343,16 +360,8 @@ func (server *Server) Close() error {
 		if listenerError != nil && !errors.Is(listenerError, net.ErrClosed) {
 			server.closeError = errors.Join(server.closeError, listenerError)
 		}
-		// net.UnixListener ignores unlink errors. A leftover socket would make the
-		// next ListenServer fail, so retry removing this server's own socket and
-		// report the failure instead of exiting as if cleanup succeeded.
-		if info, err := os.Lstat(server.socketPath); err == nil {
-			stat, ok := info.Sys().(*syscall.Stat_t)
-			if ok && uint64(stat.Dev) == server.socketID.device && stat.Ino == server.socketID.inode {
-				if err := os.Remove(server.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-					server.closeError = errors.Join(server.closeError, fmt.Errorf("controlrpc: remove Unix socket: %w", err))
-				}
-			}
+		if removeError != nil {
+			server.closeError = errors.Join(server.closeError, removeError)
 		}
 	})
 	return server.closeError
@@ -635,7 +644,48 @@ func validateClientSocketPath(path string, socketOwnerUID uint32) error {
 	if err := validateCanonicalSocketPath(path); err != nil {
 		return err
 	}
-	return validateSocketDirectory(filepath.Dir(path), socketOwnerUID)
+	directory := filepath.Dir(path)
+	if err := validateSocketDirectory(directory, socketOwnerUID); err != nil {
+		return err
+	}
+	return validateSocketAncestors(directory, socketOwnerUID, uint32(os.Geteuid()))
+}
+
+// validateSocketAncestors checks every directory above the socket directory,
+// up to the filesystem root. Whoever can rename an entry in one of them can
+// replace the socket directory, so each must belong to root, to the server or
+// to this client, and must not let anyone else create or rename entries.
+func validateSocketAncestors(directory string, serverUID, clientUID uint32) error {
+	for ancestor := filepath.Dir(directory); ; ancestor = filepath.Dir(ancestor) {
+		info, err := os.Lstat(ancestor)
+		if err != nil {
+			return fmt.Errorf("controlrpc: inspect socket path ancestor: %w", err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !info.IsDir() || !ok || stat == nil {
+			return fmt.Errorf("controlrpc: socket path ancestor %q is not an inspectable directory", ancestor)
+		}
+		if err := checkSocketAncestor(ancestor, stat.Uid, info.Mode(), serverUID, clientUID); err != nil {
+			return err
+		}
+		if ancestor == string(filepath.Separator) {
+			return nil
+		}
+	}
+}
+
+// checkSocketAncestor accepts an ancestor owned by root, the server or the
+// client. Group or other write access is accepted only together with the
+// sticky bit, which keeps other users from renaming entries they do not own
+// (as in /tmp).
+func checkSocketAncestor(path string, ownerUID uint32, mode os.FileMode, serverUID, clientUID uint32) error {
+	if ownerUID != 0 && ownerUID != serverUID && ownerUID != clientUID {
+		return fmt.Errorf("controlrpc: socket path ancestor %q is owned by UID %d, want root, the server UID %d or this client", path, ownerUID, serverUID)
+	}
+	if mode.Perm()&0o022 != 0 && mode&os.ModeSticky == 0 {
+		return fmt.Errorf("controlrpc: socket path ancestor %q is group or other writable without the sticky bit", path)
+	}
+	return nil
 }
 
 func validateSocketDirectory(path string, effectiveUID uint32) error {
@@ -733,11 +783,19 @@ func (policy socketAccessPolicy) checkClientSocket(identity socketIdentity) erro
 }
 
 // checkSocketOwner pins the socket owner to the expected server UID when the
-// client was given one. Without it the observed owner is trusted; the parent
-// directory and SO_PEERCRED checks are still bound to that owner.
-func checkSocketOwner(identity socketIdentity, expectedServerUID *uint32) error {
-	if expectedServerUID != nil && identity.uid != *expectedServerUID {
-		return fmt.Errorf("controlrpc: Unix socket is owned by UID %d, want %d", identity.uid, *expectedServerUID)
+// client was given one. Without it only a socket owned by this client's own
+// UID or by root is accepted: any other owner is a server the caller never
+// named, and nothing else distinguishes it from a look-alike. The parent
+// directory and SO_PEERCRED checks are bound to the accepted owner.
+func checkSocketOwner(identity socketIdentity, expectedServerUID *uint32, clientUID uint32) error {
+	if expectedServerUID != nil {
+		if identity.uid != *expectedServerUID {
+			return fmt.Errorf("controlrpc: Unix socket is owned by UID %d, want %d", identity.uid, *expectedServerUID)
+		}
+		return nil
+	}
+	if identity.uid != 0 && identity.uid != clientUID {
+		return fmt.Errorf("controlrpc: Unix socket is owned by UID %d, which is neither this client's UID nor root; name the expected server UID to accept it", identity.uid)
 	}
 	return nil
 }
@@ -748,6 +806,27 @@ func checkSocketOwner(identity socketIdentity, expectedServerUID *uint32) error 
 func checkServerPeer(before, after socketIdentity, credential peerCredential) error {
 	if after != before || credential.uid != before.uid {
 		return fmt.Errorf("controlrpc: Unix socket peer identity mismatch")
+	}
+	return nil
+}
+
+// removeSocketIfUnchanged unlinks path only while it still names the socket
+// with the given device and inode. A missing path, or one that was replaced by
+// another file, is not an error.
+func removeSocketIfUnchanged(path string, identity socketIdentity) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("controlrpc: inspect Unix socket for removal: %w", err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat == nil || uint64(stat.Dev) != identity.device || stat.Ino != identity.inode {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("controlrpc: remove Unix socket: %w", err)
 	}
 	return nil
 }
