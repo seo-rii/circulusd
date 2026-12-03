@@ -353,6 +353,13 @@ describe("signed typed Session broker ingress", () => {
     expect((await send(environment((wire) => noPolicyCell.brokerSession(wire)))).result)
       .toMatchObject({ payload: { ok: false, error: { code: "FAILED_PRECONDITION" } } });
     expect(reads).toEqual([]); expect(writes).toEqual([]);
+    // A malformed broker policy fails the broker route the same way, without
+    // taking the cell down.
+    const badPolicyCell = new SessionCell(state as never,
+      { SESSION_CELL: { idFromName: id }, CIRCULUSD_STATE_BROKER_POLICY: "{not json" } as never, clock);
+    expect((await send(environment((wire) => badPolicyCell.brokerSession(wire)))).result)
+      .toMatchObject({ payload: { ok: false, error: { code: "FAILED_PRECONDITION" } } });
+    expect(reads).toEqual([]); expect(writes).toEqual([]);
     const env = environment((wire) => cell.brokerSession(wire));
     const empty = await send(env);
     expect(empty.result).toEqual(envelope(fixture.response.payload.result));

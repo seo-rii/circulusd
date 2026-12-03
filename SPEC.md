@@ -3820,7 +3820,7 @@ interface TurnLease {
 
 Turn lease 수명(reference state app):
 
-- lease TTL(`turnLeaseTTLms`)은 1 ms 이상 5분 이하이고, turn wall-clock 상한(`maxTurnWallClockMs`)은 기본 2시간으로 TTL보다 길고 24시간 이하다. 두 값은 trusted host policy `CIRCULUSD_STATE_ADMISSION_POLICY`로 주어진다(§45).
+- lease TTL(`turnLeaseTTLms`)은 1 ms 이상 5분 이하이고, turn wall-clock 상한(`maxTurnWallClockMs`)은 기본 2시간으로 TTL보다 길고 24시간 이하다. 두 값은 trusted host policy `CIRCULUSD_STATE_ADMISSION_POLICY`로 주어진다(§45). 이 policy가 malformed이면 Session cell은 turn planning과 모든 Session command를 `FAILED_PRECONDITION`으로 거부하고 read는 계속 응답한다.
 - lease는 turn이 active가 될 때 발급하고, activation 시각 + `maxTurnWallClockMs`를 그 turn의 wall-clock deadline으로 기록한다. queued turn은 promotion 시각부터 TTL을 받으므로 queue에서 기다리는 동안 lease가 만료되지 않는다. queued turn에 기록된 lease 필드는 admission lease 기록일 뿐이다.
 - 현재 lease holder는 broker 연산 `renew-lease`로 lease를 갱신한다. exact fence(현재 generation 집합)가 일치하고 lease가 아직 만료되지 않았어야 한다. 새 만료 시각은 `max(현재 만료, min(now + TTL, wall-clock deadline))`이며, 갱신은 lease를 줄이지 않는다. lease가 이미 deadline에 닿았거나 trusted policy가 없으면 거부한다. 갱신은 fence와 event sequence를 바꾸지 않으므로 이미 발급된 grant와 permit은 유효하게 남는다. lease rotation도 deadline을 넘을 수 없다.
 - 갱신 receipt는 operation key로 replay된다. wall-clock deadline에 닿은 lease가 만료되면 그 turn은 더 이상 새 broker call을 받을 수 없다.
@@ -6074,7 +6074,7 @@ audit row는 그 row를 덮는 서명된 checkpoint가 있을 때에만 보존 �
 - retention base 안쪽에서 시작하는 read는 `pruned`와 retention base를 응답한다. receipt가 prune된 command의 재시도는 commit 여부를 더 이상 답할 수 없으므로 replay도 append도 하지 않고 `FAILED_PRECONDITION`으로 거부한다.
 - `audit.status` RPC는 head, retention base, retained entry 수, 최신 checkpoint, capacity(encoded bytes와 item 수, append 한도와 hard 한도, append 한도 대비 80% 이상이면 `warning`, 95% 이상이면 `critical`)를 보고한다.
 - checkpoint signer key는 trusted host binding `CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS`(1–8개의 `keyId`, `publicKeyHex`)로 고정한다. key는 `internal/ed25519key`의 canonical prime-order 규칙을 따라야 한다. checkpoint가 이름 붙인 `(keyId, publicKey)`가 고정된 항목과 byte 단위로 같지 않으면 `PERMISSION_DENIED`로 거부하고, 같으면 고정된 key로 서명을 검증한다. caller가 가져온 key만으로는 충분하지 않다. prune은 덮는 checkpoint를 현재 고정된 key로 다시 검증하므로, binding에서 제거된 key의 checkpoint는 더 이상 prune을 허가하지 않는다.
-- binding이 없으면 checkpoint와 prune만 `FAILED_PRECONDITION`으로 거부하고(fail closed) append와 read는 동작한다. binding이 malformed이면 모든 Audit 요청이 실패한다. 형식과 key rotation 절차는 `docs/reference/state-app-credentials.md`를 따른다.
+- binding이 없으면 checkpoint와 prune만 `FAILED_PRECONDITION`으로 거부하고(fail closed) append와 read는 동작한다. binding이 malformed이면 checkpoint와 prune만 `FAILED_PRECONDITION`으로 거부하고 append와 read는 동작한다. 형식과 key rotation 절차는 `docs/reference/state-app-credentials.md`를 따른다.
 
 ### 48.5 Source map
 
