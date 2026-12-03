@@ -11,7 +11,7 @@ Only `PASS` satisfies a required release profile. Development fakes and unit lau
 
 How to read the narrative entries below:
 
-- They are a dated history, not a description of the current tree. The most recent dated entry is 2026-10-08. Test and package counts in an entry are the counts on that date.
+- They are a dated history, not a description of the current tree. The most recent dated entries are from 2026-10-11. Test and package counts in an entry are the counts on that date.
 - Changes merged after that date (including the retention, turn-lease renewal, cross-UID control socket, shard lifecycle and sandboxd process changes of late November 2026) have not been run through any §53 gate and change no status in the table.
 - Absolute log paths (`/home/<user>/logs/…`) name files on the host that recorded the entry. They are not in this repository and cannot be checked from it; treat an entry that cites only such a path as an unverified record.
 
