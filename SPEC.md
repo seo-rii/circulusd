@@ -5845,7 +5845,9 @@ atomic group을 하나의 immutable snapshot으로 결속한다. request에서 d
 증가한 epoch로 수행한다. platformd의 exact `stateappclient.Client`는 동일 origin,
 connection lifecycle, timeout/cancellation을 사용해 이 route를 호출하고, verifier는
 response descriptor를 evidence와 exact-equal 비교한 뒤 runtime root로 signature를
-검증한다. 한 verifier는 최대 4096개의 burned challenge만 발급하고, canceled probe가
+검증한다. verifier는 최근 발급한 4096개의 challenge를 기억해 반복된 challenge(고장 난
+entropy source)를 거부하고, 더 오래된 challenge는 잊는다. 발급 횟수에 평생 한도를 두지
+않으므로 process 수명 동안 Session broker를 몇 개 만들든 검증이 계속된다. canceled probe가
 return한 뒤에는 verified seal을 만들지 않는다.
 
 production graph는 이 proof를 raw client와 별도로 전달하거나 durability boolean으로
