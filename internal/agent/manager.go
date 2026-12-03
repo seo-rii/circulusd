@@ -319,6 +319,12 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 		}
 		if request.PlacementGeneration > latest {
 			oldIdentity := manager.requestIdentities[request.SessionID]
+			// A newer generation may move a session to another runtime or
+			// profile, never to another tenant.
+			if latest != 0 && oldIdentity.tenantID != request.TenantID {
+				manager.mu.Unlock()
+				return Placement{}, ErrPlacementConflict
+			}
 			delete(manager.lostGenerations, request.SessionID)
 			manager.latestGenerations[request.SessionID] = request.PlacementGeneration
 			manager.requestIdentities[request.SessionID] = fingerprint
