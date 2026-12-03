@@ -25,7 +25,7 @@ pnpm install --frozen-lockfile
 
 | Suite | Command | Notes |
 |---|---|---|
-| Go tests | `go test ./...` | One Go module (`go.work` uses only `.`). |
+| Go tests | `go test ./...` | One Go module at the repository root. |
 | Go race detector | `go test -race ./internal/controlrpc` | Needs cgo and a C compiler. |
 | Fuzzing | `pnpm fuzz:list`, `pnpm fuzz` | See [`fuzzing.md`](fuzzing.md). |
 | TypeScript and harness tests | `pnpm test` | Every workspace package's `test` script. |

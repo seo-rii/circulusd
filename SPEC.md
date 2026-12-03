@@ -4701,8 +4701,7 @@ v0.3 reference 인증은 오프라인에서 완결되어야 한다.
 
 ```text
 pi-platform/
-├── go.work
-├── go.mod                         # optional root module/workspace tools
+├── go.mod                         # 단일 root Go module (go.work 없음)
 │
 ├── cmd/
 │   ├── platformd/
