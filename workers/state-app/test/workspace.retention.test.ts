@@ -572,9 +572,9 @@ describe("Workspace hot-state retention", () => {
   it("never archives the active lease, queued waiters or pinned snapshots", async () => {
     const host = await workspaceHost();
     await host.commitCycle(1);
-    // A long-lived read-only ticket pins revision 1.
+    // A long-lived read-only ticket pins revision 1 (within pinnedRevisions).
     await host.execute(host.readOnlyCommand(1, FAR));
-    for (let index = 2; index <= 60; index += 1) {
+    for (let index = 2; index < WORKSPACE_HOT_RETENTION.pinnedRevisions; index += 1) {
       await host.commitCycle(index);
     }
     let state = await host.readState();
@@ -611,6 +611,75 @@ describe("Workspace hot-state retention", () => {
     await host.commitLease(holder, "ticket-holder", 70_000);
     const promoted = await host.execute(host.acquireCommand("waiter", "lease-waiter"));
     expect(promoted.outcome.kind).toBe("write_lease_acquired");
+  }, 120_000);
+
+  it("revokes a reader's pin on a revision outside the pinned window", async () => {
+    const host = await workspaceHost();
+    await host.commitCycle(1);
+    // The reader pins revision 1 for as long as its turn lease lives.
+    await host.execute(host.readOnlyCommand(1, FAR, 1));
+    let index = 2;
+    for (; index <= WORKSPACE_HOT_RETENTION.pinnedRevisions; index += 1) {
+      await host.commitCycle(index);
+    }
+    let state = await host.readState();
+    expect(state.revisions[0]?.revision).toBe(1);
+    expect(state.materializationTickets.map((ticket) => ticket.ticketId)).toEqual(["read-ticket-1"]);
+
+    // The next commit moves revision 1 out of the pinned window: the ticket is
+    // revoked and the window drains back to its normal size.
+    await host.commitCycle(index);
+    state = await host.readState();
+    expect(state.materializationTickets).toEqual([]);
+    expect(state.revisions[0]!.revision).toBeGreaterThan(1);
+    for (index += 1; index <= 40; index += 1) {
+      await host.commitCycle(index);
+    }
+    state = await host.readState();
+    expect(state.revisions).toHaveLength(WORKSPACE_HOT_RETENTION.revisions);
+    // A revoked ticket does not replay, and its revision cannot be pinned again.
+    await expectCode(host.execute(host.readOnlyCommand(1, FAR, 1)), "ALREADY_EXISTS");
+    await expectCode(host.execute(host.readOnlyCommand(2, FAR, 1)), "FAILED_PRECONDITION");
+  }, 120_000);
+
+  it("does not let a reader that re-pins an old revision grow the hot window", async () => {
+    const host = await workspaceHost();
+    let refused = 0;
+    for (let index = 1; index <= 100; index += 1) {
+      await host.commitCycle(index);
+      // The reader keeps asking for a fresh ticket on revision 1.
+      try {
+        await host.execute(host.readOnlyCommand(index, 50, 1));
+      } catch (error) {
+        expect(error).toMatchObject({ code: "FAILED_PRECONDITION" });
+        refused += 1;
+      }
+    }
+    const state = await host.readState();
+    assertWithinHostRecordLimits(state);
+    expect(refused).toBeGreaterThan(0);
+    expect(state.revisions).toHaveLength(WORKSPACE_HOT_RETENTION.revisions);
+    expect(state.materializationTickets).toEqual([]);
+  }, 120_000);
+
+  it("caps live read-only tickets and keeps writers committing", async () => {
+    const host = await workspaceHost();
+    await host.commitCycle(1);
+    for (let index = 1; index <= WORKSPACE_HOT_RETENTION.liveReadOnlyTickets; index += 1) {
+      await host.execute(host.readOnlyCommand(index, 1_000));
+    }
+    const full = await host.readState();
+    await expectCode(
+      host.execute(host.readOnlyCommand(WORKSPACE_HOT_RETENTION.liveReadOnlyTickets + 1, 1_000)),
+      "RESOURCE_EXHAUSTED",
+    );
+    expect(await host.readState()).toEqual(full);
+    // A writer is not affected by the readers.
+    await host.commitCycle(2);
+    // Once the tickets expire, readers are admitted again.
+    host.advance(1_000);
+    expect((await host.readOnlyCycle(WORKSPACE_HOT_RETENTION.liveReadOnlyTickets + 1, 1_000)).outcome.kind)
+      .toBe("materialization_prepared");
   }, 120_000);
 
   it("resumes an archived uncommitted invocation only with its next attempt", async () => {

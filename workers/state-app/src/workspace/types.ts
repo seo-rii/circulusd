@@ -21,7 +21,7 @@ export const WORKSPACE_HOT_RETENTION = Object.freeze({
    * snapshot set: only these revisions can be materialized, because an archived
    * revision is no longer a GC mark root (SPEC §16.4). A committed invocation's
    * ledger record leaves together with its revision. A revision that a live
-   * materialization ticket still pins is never archived.
+   * materialization ticket still pins stays hot, within `pinnedRevisions`.
    */
   revisions: 16,
   /**
@@ -34,6 +34,21 @@ export const WORKSPACE_HOT_RETENTION = Object.freeze({
    */
   revisionItems: 48_000,
   revisionBytes: 2 * 1_048_576,
+  /**
+
+   * Revisions behind the current one, the current one included, that a live
+   * read-only ticket can pin. A read-only ticket is issued only on these, and a
+   * mutation revokes the read-only tickets of older revisions so that their
+   * revisions can be archived: a principal holding only `workspace.read` cannot
+   * hold the hot window open for writers. Write tickets pin only the base of the
+   * active lease, which is the current revision.
+   */
+  pinnedRevisions: 32,
+  /**
+   * Live read-only materialization tickets. A further read-only ticket is refused
+   * with `RESOURCE_EXHAUSTED` until one expires.
+   */
+  liveReadOnlyTickets: 32,
   /**
    * Terminal invocations without a commit (released, expired, canceled, timed out,
    * admission expired, or only fail-policy conflict receipts). Active and queued
