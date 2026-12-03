@@ -796,22 +796,27 @@ func (manager *Manager) Release(ctx context.Context, request ReleaseRequest) err
 		if manager.lostGenerations[request.SessionID] == request.PlacementGeneration {
 			delete(manager.lostGenerations, request.SessionID)
 		}
+		manager.forgetSessionRetrySlotLocked(request.SessionID)
 		cleanup, cleanupFound := manager.releaseCleanups[request.SessionID]
 		if cleanupFound && cleanup.placementGeneration == request.PlacementGeneration {
 			if pending := manager.pendingStops[cleanup.key]; pending != nil {
 				pending, _ = manager.selectStopEpochLocked(pending.spec, pending.process, false)
+			}
+			if pending := manager.pendingStops[cleanup.key]; pending != nil {
 				stop := trackedStop{
 					key: cleanup.key, pending: pending, reason: "wait for released workerd shard cleanup",
 				}
 				manager.mu.Unlock()
 				return manager.executeTrackedStop(ctx, stop)
 			}
+			delete(manager.releaseCleanups, request.SessionID)
 		}
 		manager.mu.Unlock()
 		return nil
 	}
 	delete(manager.placements, request.SessionID)
 	manager.releasedGenerations[request.SessionID] = request.PlacementGeneration
+	manager.forgetSessionRetrySlotLocked(request.SessionID)
 	currentIdentity := manager.requestIdentities[request.SessionID]
 	currentShard := manager.shards[placement.ShardID]
 	var stop *trackedStop
@@ -1031,7 +1036,7 @@ func (manager *Manager) selectStopEpochLocked(spec ShardSpec, process ShardProce
 	case <-pending.done:
 		if pending.err == nil {
 			if manager.pendingStops[key] == pending {
-				delete(manager.pendingStops, key)
+				manager.forgetStopLocked(key)
 			}
 			if !create {
 				return nil, false
@@ -1085,7 +1090,7 @@ func (manager *Manager) startTrackedStop(stop trackedStop) {
 			stop.pending.terminal = terminal
 			close(stop.pending.done)
 			if err == nil && manager.pendingStops[stop.key] == stop.pending {
-				delete(manager.pendingStops, stop.key)
+				manager.forgetStopLocked(stop.key)
 			}
 			manager.mu.Unlock()
 		}()
@@ -1106,6 +1111,40 @@ func (manager *Manager) executeTrackedStop(ctx context.Context, stop trackedStop
 		}
 		return nil
 	}
+}
+
+// forgetStopLocked drops a cleanup epoch that succeeded, together with the
+// release records that only existed so a Release could join it.
+// manager.mu must be held by the caller.
+func (manager *Manager) forgetStopLocked(key shardProcessKey) {
+	delete(manager.pendingStops, key)
+	for sessionID, cleanup := range manager.releaseCleanups {
+		if cleanup.key == key {
+			delete(manager.releaseCleanups, sessionID)
+		}
+	}
+}
+
+// forgetSessionRetrySlotLocked drops the retry shard ID of a released
+// session-scope session. Its scope key names the session, so nothing else can
+// reuse the slot; it is kept only while a launch or a stop still uses it.
+// manager.mu must be held by the caller.
+func (manager *Manager) forgetSessionRetrySlotLocked(sessionID identity.ID) {
+	profile := manager.requestIdentities[sessionID].profile
+	if profile.ProcessScope != ScopeSession {
+		return
+	}
+	scopeKey := string(profile.ProcessScope) + "/" + string(profile.OuterIsolation) + "/" + sessionID.String()
+	shardID, found := manager.retryShardIDs[scopeKey]
+	if !found || manager.pendingScopes[scopeKey] != nil {
+		return
+	}
+	for key := range manager.pendingStops {
+		if key.shardID == shardID {
+			return
+		}
+	}
+	delete(manager.retryShardIDs, scopeKey)
 }
 
 // removeShardLocked takes one shard out of the live routing map and releases
