@@ -240,6 +240,9 @@ func (values *uidValues) Set(raw string) error {
 		return fmt.Errorf("at most %d UIDs may be allowed per role", maximumAllowedUIDsPerRole)
 	}
 	uid := uint32(parsed)
+	if !controlrpc.AllowablePeerUID(uid) {
+		return fmt.Errorf("UID %d cannot be allowed: it is the kernel's no-ID or overflow UID", uid)
+	}
 	for _, existing := range values.values {
 		if existing == uid {
 			return fmt.Errorf("UID %d is repeated", uid)

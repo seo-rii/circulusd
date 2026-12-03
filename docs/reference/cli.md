@@ -33,6 +33,10 @@ exists only in `_linux.go` files. The other three use
   `platformctl` subcommand, no command accepts positional arguments.
 - **Repeatable flags.** Flags described as repeatable take one value per
   occurrence. A UID must be a canonical decimal unsigned 32-bit integer.
+  A peer UID allowed on a control socket (`platformd`, `platformd-dev`,
+  `agentd`, `executord`) may not be `4294967295` (the kernel's "no ID" value)
+  or `65534` (the overflow UID every unmapped user-namespace process appears
+  as).
   Repeating the same UID is an error, and each list holds at most 64 UIDs.
 - **Single-use flags.** In `agentd`, `executord` and `sandboxd`, flags that are
   not repeatable may be given only once.
