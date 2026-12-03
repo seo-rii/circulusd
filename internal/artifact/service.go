@@ -101,7 +101,7 @@ func NewService(config Config) (*Service, error) {
 	}, nil
 }
 
-func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateRequest) (ArtifactRef, error) {
+func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateRequest) (_ ArtifactRef, resultErr error) {
 	if err := validateAccess(request.Access); err != nil {
 		return ArtifactRef{}, err
 	}
@@ -206,7 +206,13 @@ func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateR
 	defer func() {
 		if cancelRecovery != nil {
 			cancelRecovery()
-			<-recoveryHeartbeatDone
+			// A failed heartbeat cancels the recovery work, which then fails
+			// with context.Canceled although the caller canceled nothing.
+			// Report the heartbeat failure instead.
+			heartbeatErr := <-recoveryHeartbeatDone
+			if heartbeatErr != nil && resultErr != nil && ctx.Err() == nil && errors.Is(resultErr, context.Canceled) {
+				resultErr = fmt.Errorf("heartbeat artifact invocation: %w", heartbeatErr)
+			}
 		}
 	}()
 	if found {
