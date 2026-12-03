@@ -80,7 +80,6 @@ func typeScriptStringArray(t *testing.T, literal string, named map[string][]stri
 
 func TestSafeHostErrorMessagesMatchTypeScript(t *testing.T) {
 	for _, table := range []struct{ path, opening string }{
-		{"host/ingress.ts", "const SAFE_HOST_ERROR_MESSAGES = Object.freeze({"},
 		{"host/rpc.ts", "const SAFE_ERROR_MESSAGES = Object.freeze({"},
 	} {
 		messages := map[string]string{}
@@ -98,15 +97,7 @@ func TestSafeHostErrorMessagesMatchTypeScript(t *testing.T) {
 }
 
 func TestBrokerBodyFieldsMatchTypeScript(t *testing.T) {
-	ingress := map[string][]string{}
-	for _, entry := range typeScriptObjectEntries(t, readStateAppSource(t, "host/ingress.ts"), "const BROKER_BODY_FIELDS = Object.freeze({") {
-		ingress[entry[0]] = typeScriptStringArray(t, entry[1], nil)
-	}
-	if !reflect.DeepEqual(ingress, brokerBodyFields) {
-		t.Errorf("host/ingress.ts BROKER_BODY_FIELDS differs from brokerBodyFields:\n%v\n%v", ingress, brokerBodyFields)
-	}
-
-	// The Session cell validates the same union again after the ingress.
+	// The ingress and the Session cell share this table (session/broker-validation.ts).
 	source := readStateAppSource(t, "session/broker-validation.ts")
 	named := map[string][]string{}
 	for _, name := range []string{"base", "effectBase"} {
@@ -123,13 +114,13 @@ func TestBrokerBodyFieldsMatchTypeScript(t *testing.T) {
 		return fields
 	}
 	cell, want := map[string][]string{}, map[string][]string{}
-	for _, entry := range typeScriptObjectEntries(t, source, "const operationFields: Readonly<Record<string, readonly string[]>> = {") {
+	for _, entry := range typeScriptObjectEntries(t, source, "export const SESSION_BROKER_BODY_FIELDS = Object.freeze({") {
 		cell[entry[0]] = sorted(typeScriptStringArray(t, entry[1], named))
 	}
 	for operation, fields := range brokerBodyFields {
 		want[operation] = sorted(fields)
 	}
 	if !reflect.DeepEqual(cell, want) {
-		t.Errorf("session/broker-validation.ts operationFields differs from brokerBodyFields:\n%v\n%v", cell, brokerBodyFields)
+		t.Errorf("session/broker-validation.ts SESSION_BROKER_BODY_FIELDS differs from brokerBodyFields:\n%v\n%v", cell, brokerBodyFields)
 	}
 }
