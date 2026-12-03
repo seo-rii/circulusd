@@ -192,7 +192,12 @@ func (supervisor *Supervisor) retainedReplayBytes() int {
 // 2026-12-02, X-10).
 func TestSupervisorBoundsFinishedReplayBytes(t *testing.T) {
 	t.Parallel()
-	supervisor, runner := newRetentionSupervisor(t, nil)
+	// Read the output in 64 KiB chunks: eight events per process fit the
+	// 128-event replay window, so a process writing with no client attached
+	// finishes instead of pausing until a client attaches.
+	supervisor, runner := newRetentionSupervisor(t, func(config *Config) {
+		config.ReadChunkBytes = 64 << 10
+	})
 	const runs = 64
 	output := make([]byte, 512<<10)
 	var handles []ProcessHandle
