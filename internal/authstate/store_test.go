@@ -31,6 +31,9 @@ type fileSource struct {
 	mu                                               sync.Mutex
 	failWrite, failBarrier, skipCallback, wrongToken bool
 	transactions, receiptWrites                      atomic.Int32
+	// duringBarrier runs once inside the next durability barrier, before it
+	// confirms or fails.
+	duringBarrier func()
 }
 
 type diskFrame struct {
@@ -137,6 +140,10 @@ func (source *fileSource) DurabilityBarrier(ctx context.Context, token celld.Com
 	defer source.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if during := source.duringBarrier; during != nil {
+		source.duringBarrier = nil
+		during()
 	}
 	if source.failBarrier && token.Revision > 1 {
 		return errors.New("private-native-credential-diagnostic")
@@ -533,5 +540,38 @@ func TestCredentialSnapshotBoundsRejectBeforeNativeIO(t *testing.T) {
 	if err != nil || pageErr != nil || snapshot.TenantID != f.tenant || snapshot.ObjectID != f.store.objectID || snapshot.HeadSequence != 1 ||
 		snapshot.HeadDigest != page.Entries[0].Digest || snapshot.Retained != (AuditAnchor{Digest: zeroDigest}) {
 		t.Fatal("checkpoint snapshot lost original identity or head", err, pageErr)
+	}
+}
+
+// A context that ends while the durability barrier confirms an issue must not
+// report the durable PAT as failed: the caller would discard the only copy of
+// the plaintext token while the record stays stored and usable.
+func TestIssueReturnsTheDurablePATWhenTheContextEndsDuringAConfirmedBarrier(t *testing.T) {
+	f := newFixture(t, 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.source.duringBarrier = cancel
+	token, record, err := f.service.Issue(ctx, f.tenant, f.user, []string{"events:read"}, time.Hour)
+	if err != nil || token == "" {
+		t.Fatalf("durable issue reported as failed: %v", err)
+	}
+	if _, err := f.service.Authenticate(context.Background(), token, "events:read"); err != nil {
+		t.Fatalf("issued token does not authenticate: %v", err)
+	}
+	if current, err := f.store.LoadPATByID(context.Background(), record.ID); err != nil || current.ID != record.ID {
+		t.Fatalf("LoadPATByID() = %v, %v", current.ID, err)
+	}
+}
+
+// A context that ends before the barrier confirms still fails the call.
+func TestIssueFailsWhenTheContextEndsBeforeTheBarrierConfirms(t *testing.T) {
+	f := newFixture(t, 0)
+	issue(t, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.source.failBarrier = true
+	f.source.duringBarrier = cancel
+	if token, _, err := f.service.Issue(ctx, f.tenant, f.user, []string{"events:read"}, time.Hour); !errors.Is(err, context.Canceled) || token != "" {
+		t.Fatalf("Issue() = %q, %v; want context.Canceled", token, err)
 	}
 }

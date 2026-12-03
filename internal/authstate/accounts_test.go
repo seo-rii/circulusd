@@ -312,3 +312,36 @@ func TestAccountAuditTamperingAndCancellationFailClosed(t *testing.T) {
 		})
 	}
 }
+
+// A context that ends during a confirmed barrier must not report the durable
+// account as failed; one that ends before confirmation still fails the call.
+func TestAccountCommitSucceedsOnlyOnceTheBarrierConfirms(t *testing.T) {
+	f := newAccountFixture(t, 0, false)
+	subject := func(seed byte) string {
+		id, err := (identity.Generator{Random: bytes.NewReader(bytes.Repeat([]byte{seed}, 16))}).New(identity.Subject)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id.String()
+	}
+	second := f.account
+	second.Username, second.UserID = "bob", subject(4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.source.duringBarrier = cancel
+	if err := f.store.CreateAccount(ctx, second); err != nil {
+		t.Fatalf("durable account creation reported as failed: %v", err)
+	}
+	if current, err := f.store.LoadAccount(context.Background(), "bob"); err != nil || current.UserID != second.UserID {
+		t.Fatalf("LoadAccount() = %v, %v", current.UserID, err)
+	}
+	third := f.account
+	third.Username, third.UserID = "carol", subject(5)
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	f.source.failBarrier = true
+	f.source.duringBarrier = cancel
+	if err := f.store.CreateAccount(ctx, third); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CreateAccount() = %v, want context.Canceled", err)
+	}
+}
