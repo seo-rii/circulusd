@@ -678,6 +678,7 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 				return RecoveryDecision{}, fmt.Errorf("%w: invalid confirmed retry permit", ErrFenceMismatch)
 			}
 			decision.Action = RecoveryReplay
+			decision.DispatchAttempt = permit.DispatchAttempt
 			decision.PreparationPermit = &preparation
 			decision.DispatchPermit = &permit
 		} else {
@@ -818,6 +819,7 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 				return RecoveryDecision{}, fmt.Errorf("%w: invalid retry dispatch permit", ErrFenceMismatch)
 			}
 			decision.Action = RecoveryReplay
+			decision.DispatchAttempt = permit.DispatchAttempt
 			decision.PreparationPermit = &preparation
 			decision.DispatchPermit = &permit
 		case ReplayNever:
