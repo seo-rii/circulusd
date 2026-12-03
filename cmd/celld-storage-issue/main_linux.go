@@ -163,15 +163,9 @@ func issueFiles(c issuerConfig, now time.Time) ([]byte, error) {
 	if err != nil || strings.ReplaceAll(strings.TrimSpace(string(actualBoot)), "-", "") != strings.TrimSpace(string(bootBytes)) {
 		return nil, issuance.ErrInvalidConfiguration
 	}
-	seedHex, err := readPrivate(c.ConformanceSeedFile, 64)
+	seed, err := readConformanceSeed(c.ConformanceSeedFile)
 	if err != nil {
 		return nil, err
-	}
-	defer clear(seedHex)
-	seed, err := hex.DecodeString(string(seedHex))
-	if err != nil || len(seed) != ed25519.SeedSize || hex.EncodeToString(seed) != string(seedHex) {
-		clear(seed)
-		return nil, issuance.ErrInvalidConfiguration
 	}
 	defer clear(seed)
 	private := ed25519.NewKeyFromSeed(seed)
@@ -198,6 +192,36 @@ func issueFiles(c issuerConfig, now time.Time) ([]byte, error) {
 		HostBootID: strings.TrimSpace(string(bootBytes)), DriverDigest: driverDigest, Now: now, Lifetime: time.Duration(c.LifetimeSeconds) * time.Second,
 	})
 	return public, err
+}
+
+// readConformanceSeed reads an Ed25519 seed written as 64 lower-case hex
+// digits, optionally followed by one newline as editors and `echo` add. The
+// seed is decoded from the file's bytes, never through a string, so every
+// copy of it can be cleared.
+func readConformanceSeed(path string) ([]byte, error) {
+	encoded, err := readPrivate(path, 2*ed25519.SeedSize+1)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(encoded)
+	digits := encoded
+	if digits[len(digits)-1] == '\n' {
+		digits = digits[:len(digits)-1]
+	}
+	if len(digits) != 2*ed25519.SeedSize {
+		return nil, issuance.ErrInvalidConfiguration
+	}
+	for _, digit := range digits {
+		if (digit < '0' || digit > '9') && (digit < 'a' || digit > 'f') {
+			return nil, issuance.ErrInvalidConfiguration
+		}
+	}
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := hex.Decode(seed, digits); err != nil {
+		clear(seed)
+		return nil, issuance.ErrInvalidConfiguration
+	}
+	return seed, nil
 }
 
 func processStart(pid uint32) (uint64, error) {

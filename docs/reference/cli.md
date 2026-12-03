@@ -644,7 +644,8 @@ celld-storage-issue --config PATH --output PATH
 - the paths of the input files:
   - `selectionFile`
   - `releaseRootsFile`, `observerRootsFile` and `runtimeRootsFile`
-  - `conformanceSeedFile`
+  - `conformanceSeedFile`: the Ed25519 signing seed as 64 lower-case hex
+    digits, optionally followed by one newline
   - `measurementFile`, `rawReportFile` and `ownerObservationFile`
   - `executableFile`, `applicationFile`, `hostBootIdFile` and `driverFile`
 - the signing key IDs `conformanceKeyId` and `runtimeKeyId`

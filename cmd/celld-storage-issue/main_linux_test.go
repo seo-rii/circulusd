@@ -112,6 +112,40 @@ func TestPrivateInputReadsAndHashesExactBoundedBytes(t *testing.T) {
 	}
 }
 
+func TestConformanceSeedAcceptsOneTrailingNewline(t *testing.T) {
+	dir := privateDirectory(t)
+	const digits = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	want := make([]byte, 32)
+	for index := range want {
+		want[index] = byte(index)
+	}
+	for name, contents := range map[string]string{"bare": digits, "newline": digits + "\n"} {
+		path := filepath.Join(dir, name)
+		put(t, path, []byte(contents), 0600)
+		seed, err := readConformanceSeed(path)
+		if err != nil || !bytes.Equal(seed, want) {
+			t.Fatalf("%s: seed=%x err=%v", name, seed, err)
+		}
+	}
+	for name, contents := range map[string]string{
+		"two newlines":    digits + "\n\n",
+		"carriage return": digits + "\r\n",
+		"leading space":   " " + digits,
+		"upper case":      strings.ToUpper(digits),
+		"short":           digits[:62],
+		"short, newline":  digits[:62] + "\n",
+		"long":            digits + "00",
+		"not hex":         digits[:63] + "g",
+		"newline only":    "\n",
+	} {
+		path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
+		put(t, path, []byte(contents), 0600)
+		if seed, err := readConformanceSeed(path); err == nil {
+			t.Fatalf("%s: accepted seed %x", name, seed)
+		}
+	}
+}
+
 func TestEvidenceRetentionIsExclusivePrivateAndPreservesForeignFiles(t *testing.T) {
 	dir := privateDirectory(t)
 	path := filepath.Join(dir, "evidence.json")
