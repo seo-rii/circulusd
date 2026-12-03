@@ -379,13 +379,13 @@ func TestManagerExpiredStopFailureInAnotherScopeDoesNotFailAcquire(t *testing.T)
 	}
 }
 
-func TestManagerExpiredStopFailureInSameScopeStillFailsAcquire(t *testing.T) {
+func TestManagerExpiredStopFailureInSameScopeDoesNotFailSiblingAcquire(t *testing.T) {
 	t.Parallel()
 	launcher := &scopedStopLauncher{}
 	manager := mustManager(t, launcher, lifecycleLimits())
 	now := time.Unix(2_000_010_800, 0).UTC()
 	request := baseRequest(t, "tenant-a", "same-scope-session", 1, now)
-	mustAcquire(t, manager, request)
+	expired := mustAcquire(t, manager, request)
 	if err := manager.Release(context.Background(), ReleaseRequest{SessionID: request.SessionID, PlacementGeneration: 1}); err != nil {
 		t.Fatalf("Release() error = %v", err)
 	}
@@ -393,7 +393,21 @@ func TestManagerExpiredStopFailureInSameScopeStillFailsAcquire(t *testing.T) {
 	launcher.failScope = launcher.processes[0].spec.ScopeKey
 	launcher.failRemaining = 1
 	launcher.mu.Unlock()
-	if _, err := manager.Acquire(context.Background(), baseRequest(t, "tenant-b", "same-scope-next", 1, now.Add(2*time.Hour))); !errors.Is(err, errScopedStop) {
-		t.Fatalf("Acquire(same scope after failed expired stop) error = %v, want %v", err, errScopedStop)
+	later := now.Add(2 * time.Hour)
+	next, err := manager.Acquire(context.Background(), baseRequest(t, "tenant-b", "same-scope-next", 1, later))
+	if err != nil {
+		t.Fatalf("Acquire(same scope after failed expired stop) error = %v, want a fresh shard", err)
+	}
+	if next.ShardID == expired.ShardID {
+		t.Fatal("same-scope session reused the expired shard")
+	}
+
+	// The failed cleanup of the expired shard still belongs to Sweep.
+	waitForSettledStops(t, manager, 1)
+	if err := manager.Sweep(context.Background(), later); err != nil {
+		t.Fatalf("Sweep(retry failed stop) error = %v", err)
+	}
+	if stops := launcher.stopSnapshot(); len(stops) != 2 || stops[0] != expired.ShardID || stops[1] != expired.ShardID {
+		t.Fatalf("stops = %#v, want one failed and one retried stop of %q", stops, expired.ShardID)
 	}
 }
