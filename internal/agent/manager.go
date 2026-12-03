@@ -115,6 +115,10 @@ type Manager struct {
 	nextShardSequence   uint64
 	nextShardGeneration ShardGeneration
 	closed              bool
+	// now is the clock for shard creation and lifetime decisions. A request's
+	// own Now is only its admission time: one request with a skewed clock
+	// must not expire, and so irreversibly drain, every shard on the node.
+	now func() time.Time
 }
 
 func NewManager(launcher Launcher, limits Limits) (*Manager, error) {
@@ -145,6 +149,7 @@ func NewManager(launcher Launcher, limits Limits) (*Manager, error) {
 		retryShardIDs:       make(map[string]string),
 		nextShardSequence:   1,
 		nextShardGeneration: 1,
+		now:                 time.Now,
 	}, nil
 }
 
@@ -365,7 +370,7 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 				expiredStops = append(expiredStops, manager.failShardLocked(candidate, "stop exited workerd shard"))
 				continue
 			}
-			if !request.Now.Before(candidate.spec.CreatedAt.Add(manager.limits.MaximumLifetime)) {
+			if !manager.now().Before(candidate.spec.CreatedAt.Add(manager.limits.MaximumLifetime)) {
 				candidate.draining = true
 				if len(candidate.sessions) == 0 {
 					manager.removeShardLocked(candidate)
@@ -482,7 +487,7 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 			ScopeKey:        scopeKey,
 			Profile:         request.Profile,
 			Limits:          manager.limits,
-			CreatedAt:       request.Now,
+			CreatedAt:       manager.now(),
 		}
 		launchCtx, cancelLaunch := context.WithCancel(context.Background())
 		pending := &launchPending{
