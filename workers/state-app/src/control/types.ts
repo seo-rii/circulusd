@@ -62,6 +62,15 @@ export interface McpConfigurationRef {
   readonly configuration: NormalizedValue;
 }
 
+/**
+ * Host context of one control command. `transactionTime` is the trusted cell
+ * clock: authority validity is decided against it, not against the command's
+ * own `now`, which is only the fallback of pure use without a host.
+ */
+export interface ControlApplyContext {
+  readonly transactionTime: number;
+}
+
 export interface ControlCommandReceipt<Outcome> {
   commandId: string;
   commandDigest: Digest;

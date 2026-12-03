@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -207,6 +207,110 @@ test("python cancellation stops the sole repaired execution without a retry", py
     await assert.rejects(readFile(join(sessionWorkspace(call.sessionId), "counter.txt")), { code: "ENOENT" });
   } finally {
     controller.abort();
+    await host.closeSession(call.sessionId);
+  }
+});
+
+test("a host python call ends at its timeout even when a detached descendant holds the output", pythonAvailable, async () => {
+  const host = new HostPythonExecutor(interpreter!);
+  const call = context();
+  // The grandchild leaves the process group, so the timeout's group kill does
+  // not reach it, and it inherits stdout and stderr.
+  const code = [
+    "import subprocess, time",
+    "subprocess.Popen(['sleep', '20'], start_new_session=True)",
+    "print('started', flush=True)",
+    "time.sleep(30)",
+  ].join("\n");
+  try {
+    const started = Date.now();
+    const result = await host.run({ code, stdin: "", timeoutMs: 1_000, context: call });
+    const elapsed = Date.now() - started;
+    assert.equal(result.isError, true);
+    assert.match(result.text, /timed out after 1000 ms/);
+    assert.match(result.text, /started/);
+    assert.ok(elapsed < 10_000, `the call returned after ${elapsed} ms`);
+  } finally {
+    await host.closeSession(call.sessionId);
+  }
+});
+
+test("aborting a host python call ends it even when a detached descendant holds the output", pythonAvailable, async () => {
+  const host = new HostPythonExecutor(interpreter!);
+  const controller = new AbortController();
+  const call = context(controller.signal);
+  const code = [
+    "import subprocess, time",
+    "subprocess.Popen(['sleep', '20'], start_new_session=True)",
+    "open('started.txt', 'w').write('ready')",
+    "time.sleep(30)",
+  ].join("\n");
+  try {
+    const pending = host.run({ code, stdin: "", timeoutMs: 60_000, context: call });
+    await waitForFile(join(sessionWorkspace(call.sessionId), "started.txt"));
+    const aborted = Date.now();
+    controller.abort();
+    const result = await pending;
+    const elapsed = Date.now() - aborted;
+    assert.equal(result.isError, true);
+    assert.match(result.text, /cancelled/);
+    assert.ok(elapsed < 10_000, `the call returned ${elapsed} ms after the abort`);
+  } finally {
+    controller.abort();
+    await host.closeSession(call.sessionId);
+  }
+});
+
+test("a host python call that ends while a descendant in its group holds the output kills that descendant", pythonAvailable, async () => {
+  const host = new HostPythonExecutor(interpreter!);
+  const call = context();
+  // The grandchild stays in the script's process group and inherits stdout and stderr.
+  const code = [
+    "import subprocess",
+    "child = subprocess.Popen(['sleep', '20'])",
+    "open('descendant.pid', 'w').write(str(child.pid))",
+    "print('started', flush=True)",
+  ].join("\n");
+  try {
+    const started = Date.now();
+    const result = await host.run({ code, stdin: "", timeoutMs: 10_000, context: call });
+    const elapsed = Date.now() - started;
+    assert.equal(result.isError, false, result.text);
+    assert.match(result.text, /started/);
+    assert.ok(elapsed < 5_000, `the call returned after ${elapsed} ms`);
+    const pid = Number(await readFile(join(sessionWorkspace(call.sessionId), "descendant.pid"), "utf8"));
+    const deadline = Date.now() + 2_000;
+    let alive = true;
+    while (alive && Date.now() < deadline) {
+      // A killed descendant may stay a zombie until its new parent reaps it.
+      const state = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => null);
+      alive = state !== null && !/^\d+ \(.*\) [ZX] /s.test(state);
+      if (alive) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(alive, false, "the descendant in the script's process group outlived the call");
+  } finally {
+    await host.closeSession(call.sessionId);
+  }
+});
+
+
+test("a traceback from repaired one-line code quotes the user's line, not the repair wrapper", pythonAvailable, async () => {
+  const host = new HostPythonExecutor(interpreter!);
+  const call = context();
+  try {
+    // A file of the same name in the working directory must not be quoted either.
+    await mkdir(sessionWorkspace(call.sessionId), { recursive: true });
+    await writeFile(join(sessionWorkspace(call.sessionId), "script.py"), "decoy line 1\ndecoy line 2\ndecoy line 3\n");
+    // The third line of the wrapper is the base64 payload; the third line of the user's code raises.
+    const result = await executeTool([createPythonTool(host)], "python", {
+      code: String.raw`import os\n# ${"x".repeat(2_000)}\nraise ValueError("boom")\nprint(1)`,
+    }, call);
+    assert.equal(result.isError, true);
+    assert.match(result.text, /File "script\.py", line 3/);
+    assert.match(result.text, /raise ValueError\("boom"\)/);
+    assert.match(result.text, /ValueError: boom/);
+    assert.doesNotMatch(result.text, /b64decode|decoy/);
+  } finally {
     await host.closeSession(call.sessionId);
   }
 });

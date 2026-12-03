@@ -183,8 +183,13 @@ export class CelldPiExecutionEngine implements AgentEngine {
     this.#lifetime = lifetime;
   }
 
+  // timeoutMs bounds this factory (snapshot, verify, load). exchangeTimeoutMs
+  // bounds one control exchange with the loaded worker and defaults to
+  // timeoutMs. A pull additionally gets the engine step budget; see
+  // PiExecutionProxy.
   static async create(config: { readonly loader: CelldExecutionLoader; readonly verifier: PiExecutionRuntimeVerifier;
-    readonly scope: PiGenesisScope; readonly runtime: PiExecutionRuntimeDefinition; readonly timeoutMs?: number },
+    readonly scope: PiGenesisScope; readonly runtime: PiExecutionRuntimeDefinition; readonly timeoutMs?: number;
+    readonly exchangeTimeoutMs?: number },
   signal?: AbortSignal): Promise<CelldPiExecutionEngine> {
     if (signal?.aborted) throw canceled();
     let authorized = false;
@@ -194,12 +199,14 @@ export class CelldPiExecutionEngine implements AgentEngine {
     const creation = new AbortController();
     const abort = () => creation.abort();
     try {
-      const value = exactRecord(config, ["loader", "verifier", "scope", "runtime"], ["timeoutMs"], "execution.composition", "INVALID_CONFIGURATION");
+      const value = exactRecord(config, ["loader", "verifier", "scope", "runtime"], ["timeoutMs", "exchangeTimeoutMs"], "execution.composition", "INVALID_CONFIGURATION");
       const loader = value.loader as CelldExecutionLoader, verifier = value.verifier as PiExecutionRuntimeVerifier;
       const get = loader?.get, verify = verifier?.verify;
       if (typeof get !== "function" || typeof verify !== "function") invalidRuntime();
       const timeout = value.timeoutMs ?? 5000;
       if (typeof timeout !== "number" || !Number.isSafeInteger(timeout) || timeout < 1 || timeout > 30_000) invalidRuntime();
+      const exchangeTimeout = value.exchangeTimeoutMs ?? timeout;
+      if (typeof exchangeTimeout !== "number" || !Number.isSafeInteger(exchangeTimeout) || exchangeTimeout < 1 || exchangeTimeout > 30_000) invalidRuntime();
       const scope = snapshotPiGenesisScope(value.scope);
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) throw canceled();
@@ -257,7 +264,7 @@ export class CelldPiExecutionEngine implements AgentEngine {
       const exchange = (entrypoint as { readonly exchange?: unknown }).exchange;
       if (typeof exchange !== "function") unavailable();
       const lifetime = new AbortController();
-      const proxy = new PiExecutionProxy({ binding, timeoutMs: timeout, transport: { async exchange(input: PiExecutionRequest) {
+      const proxy = new PiExecutionProxy({ binding, timeoutMs: exchangeTimeout, transport: { async exchange(input: PiExecutionRequest) {
         const request = snapshotExecutionRequest(input);
         if (!sameExecutionBinding(request.binding, binding)) unavailable();
         // Native RPC methods are pipeline proxies: .bind/.call/.apply would

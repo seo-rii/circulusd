@@ -239,8 +239,12 @@ func TestSandboxWireKeyLimitCountsOnlyLiveReceipts(t *testing.T) {
 			t.Fatalf("Signal(%d) error = %v", index, err)
 		}
 	}
-	if err := signal(testKeyLimit); connect.CodeOf(err) != connect.CodeResourceExhausted {
+	err = signal(testKeyLimit)
+	if connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("Signal() beyond the live receipts error = %v, want resource exhausted", err)
+	}
+	if reason := ExhaustedReason(err); reason != ExhaustedIdempotencyLedger {
+		t.Fatalf("Signal() beyond the live receipts reason = %q, want %q", reason, ExhaustedIdempotencyLedger)
 	}
 	clock.Advance(idempotencyReceiptRetention)
 	if err := signal(testKeyLimit); err != nil {

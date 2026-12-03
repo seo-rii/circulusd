@@ -31,6 +31,11 @@ var (
 	ErrEffectNotDispatched     = errors.New("effect is not dispatched for settlement")
 )
 
+// ErrAuthorityNotYetValid reports an admission authority issued after the
+// validator's current time, which happens after the host clock stepped back.
+// Renew accepts such an authority and reissues it from the current time.
+var ErrAuthorityNotYetValid = errors.New("turn authority issued after the current time")
+
 // ServiceBinding identifies one stable broker RPC binding. An authority is
 // signed for exactly one binding.
 type ServiceBinding string

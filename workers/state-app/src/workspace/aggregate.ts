@@ -1003,6 +1003,56 @@ function pruneExpiredReadOnlyTickets(state: WorkspaceAggregateState, now: number
   return changed;
 }
 
+interface EncodedWeight {
+  items: number;
+  bytes: number;
+}
+
+function cborHeadBytes(argument: number): number {
+  if (argument < 24) return 1;
+  if (argument <= 0xff) return 2;
+  if (argument <= 0xffff) return 3;
+  return argument <= 0xffff_ffff ? 5 : 9;
+}
+
+/** Adds the canonical CBOR items and bytes of a validated state value. */
+function addEncodedWeight(value: unknown, weight: EncodedWeight): void {
+  weight.items += 1;
+  if (typeof value === "string") {
+    const length = textEncoder.encode(value).byteLength;
+    weight.bytes += cborHeadBytes(length) + length;
+  } else if (typeof value === "number") {
+    weight.bytes += cborHeadBytes(Math.abs(value));
+  } else if (Array.isArray(value)) {
+    weight.bytes += cborHeadBytes(value.length);
+    for (const entry of value) {
+      addEncodedWeight(entry, weight);
+    }
+  } else if (typeof value === "object" && value !== null) {
+    const entries = Object.entries(value);
+    weight.bytes += cborHeadBytes(entries.length);
+    for (const [key, entry] of entries) {
+      addEncodedWeight(key, weight);
+      addEncodedWeight(entry, weight);
+    }
+  } else {
+    weight.bytes += 1;
+  }
+}
+
+/** The hot-record share of one revision and its invocation ledger record. */
+function revisionWeight(
+  revision: WorkspaceRevision,
+  ledger: WorkspaceInvocationRecord | undefined,
+): EncodedWeight {
+  const weight: EncodedWeight = { items: 0, bytes: 0 };
+  addEncodedWeight(revision, weight);
+  if (ledger !== undefined) {
+    addEncodedWeight(ledger, weight);
+  }
+  return weight;
+}
+
 /**
  * Revokes the read-only tickets of revisions outside
  * `WORKSPACE_HOT_RETENTION.pinnedRevisions`, so that no reader keeps an old
@@ -1030,31 +1080,48 @@ async function compactHotState(
   }
   revokeStaleReadOnlyTickets(state);
   const pinnedRevisions = new Set(state.materializationTickets.map((ticket) => ticket.revision));
-  while (state.revisions.length > WORKSPACE_HOT_RETENTION.revisions) {
+  const ledgerByRevision = new Map(
+    state.invocationLedger.map((record) => [record.result.revision, record]),
+  );
+  const weights = state.revisions.map((revision) =>
+    revisionWeight(revision, ledgerByRevision.get(revision.revision)));
+  const hot: EncodedWeight = { items: 0, bytes: 0 };
+  for (const weight of weights) {
+    hot.items += weight.items;
+    hot.bytes += weight.bytes;
+  }
+  // The window is bounded by count and by size. The current revision always
+  // stays hot: it is the base of the next lease and of every new ticket.
+  while (
+    state.revisions.length > 1 &&
+    (state.revisions.length > WORKSPACE_HOT_RETENTION.revisions ||
+      hot.items > WORKSPACE_HOT_RETENTION.revisionItems ||
+      hot.bytes > WORKSPACE_HOT_RETENTION.revisionBytes)
+  ) {
     const oldest = state.revisions[0];
-    if (oldest === undefined || pinnedRevisions.has(oldest.revision)) {
+    const weight = weights[0];
+    if (oldest === undefined || weight === undefined || pinnedRevisions.has(oldest.revision)) {
       break;
     }
-    if (oldest.revision === 0) {
-      state.revisions.shift();
-      continue;
+    if (oldest.revision !== 0) {
+      if (session.remaining < 2) {
+        break;
+      }
+      const ledger = ledgerByRevision.get(oldest.revision);
+      if (ledger === undefined || oldest.committedAt === null || oldest.workspaceCommitId === null) {
+        workspaceError("FAILED_PRECONDITION", "revision is missing its invocation ledger record");
+      }
+      await port.putRow(
+        archiveKey.invocation(ledger.invocationId),
+        takeInvocation(state, ledger.invocationId, oldest.committedAt),
+      );
+      await port.putMarker(archiveKey.commitId(oldest.workspaceCommitId));
+      session.remaining -= 2;
     }
-    if (session.remaining < 2) {
-      break;
-    }
-    const ledger = state.invocationLedger.find(
-      (record) => record.result.revision === oldest.revision,
-    );
-    if (ledger === undefined || oldest.committedAt === null || oldest.workspaceCommitId === null) {
-      workspaceError("FAILED_PRECONDITION", "revision is missing its invocation ledger record");
-    }
-    await port.putRow(
-      archiveKey.invocation(ledger.invocationId),
-      takeInvocation(state, ledger.invocationId, oldest.committedAt),
-    );
-    await port.putMarker(archiveKey.commitId(oldest.workspaceCommitId));
     state.revisions.shift();
-    session.remaining -= 2;
+    weights.shift();
+    hot.items -= weight.items;
+    hot.bytes -= weight.bytes;
   }
 
   const live = new Set<string>(state.writeQueue.map((entry) => entry.authority.invocationId));
@@ -3684,6 +3751,19 @@ async function applyCommandToHotState(
         leaseFence: structuredClone(command.leaseFence),
         commitAuthority: structuredClone(authority),
       };
+
+      // The closure is stored with the revision, so one commit is bounded to a
+      // share of the hot window that the size-aware retention can always keep.
+      const weight = revisionWeight(revision, ledger);
+      if (
+        weight.items > WORKSPACE_HOT_RETENTION.revisionItems / 2 ||
+        weight.bytes > WORKSPACE_HOT_RETENTION.revisionBytes / 2
+      ) {
+        workspaceError(
+          "RESOURCE_EXHAUSTED",
+          "the root closure and its protection proofs exceed the per-revision hot record limit",
+        );
+      }
 
       next.revision = revisionNumber;
       next.rootDigest = rootDigest;

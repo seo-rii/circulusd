@@ -34,13 +34,13 @@ const (
 	ingressSchemaDigest = "sha256:6365dfa4e6e73b349508a46688cfcaacdeacece11cd11ed2d7f3e40af49ad3ee"
 
 	hostProtocol     = "circulus.v1alpha1"
-	hostSchemaDigest = "sha256:db7350216cbfbe474ec282845737896f8504807de61d55a5a1569e379752956e"
+	hostSchemaDigest = "sha256:d3c95b8df09fadd0d9882b7e04118ef59ac7c12580c41b1eea4b03ce7f8f9c6e"
 
 	dispatchStartIngressPath         = "/circulusd/state/v1/session-dispatch-start:claim"
 	dispatchStartIngressContentType  = "application/vnd.circulusd.state-dispatch-start-ingress+cbor"
 	dispatchStartIngressProtocol     = "circulus.state-dispatch-start-ingress.v1alpha1"
 	dispatchStartIngressSchemaDigest = "sha256:a86295cc9ad723e50c8729318e4ec4994faa7b4c64c30a718696de8fa6edc724"
-	dispatchStartHostSchemaDigest    = "sha256:c98f8d0fd4ac15704def6a9dbc2de3d4525c7689a2c24091d307ecb803928aec"
+	dispatchStartHostSchemaDigest    = "sha256:5dbdea2f6c41c3337d009f8c2e9c1e5d80ad70660bccf97faefaf56154a03341"
 	dispatchStartRequestMACDomain    = "circulusd.state-dispatch-start-ingress.request.v1"
 	dispatchStartResponseMACDomain   = "circulusd.state-dispatch-start-ingress.response.v1"
 
@@ -918,6 +918,11 @@ func (client *Client) invokeAuthenticatedIngress(
 	}
 	wantSignature := keyedDigest(responseKey[:], responseFrame)
 	if !hmac.Equal(receivedSignature, wantSignature[:]) {
+		if undecodableRequestRejection(contract, keyID, responseKey, requestDigest, response.StatusCode, contentTypes[0], body, receivedSignature) {
+			return nil, fmt.Errorf("%w: %w", ErrRequestNotDecoded, &RemoteError{
+				Code: "INVALID_ARGUMENT", Message: safeHostErrorMessages["INVALID_ARGUMENT"], Status: response.StatusCode,
+			})
+		}
 		return nil, ErrUnauthenticatedResponse
 	}
 

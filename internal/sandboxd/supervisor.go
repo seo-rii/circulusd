@@ -29,14 +29,16 @@ type Supervisor struct {
 	generation   uint64
 	fenced       bool
 
-	workspaceRoot string
-	commands      map[string]string
-	runner        Runner
+	workspaceRoot   string
+	commands        map[string]string
+	toolEnvironment []string
+	runner          Runner
 
 	replayLimitBytes  int
 	replayLimitEvents int
 	subscriberBuffer  int
 	readChunkBytes    int
+	unattendedGrace   time.Duration
 	attachmentSlots   chan struct{}
 
 	clock             func() time.Time
@@ -93,10 +95,13 @@ type processRecord struct {
 	outputLimit int64
 	// outputPaused counts output streams waiting for subscriber room.
 	outputPaused atomic.Int32
-	// roomChanged is closed and replaced, under mu, when subscriber room may
-	// have appeared other than by a subscriber reading: a subscriber left or
-	// the output streams were detached.
+	// roomChanged is closed and replaced, under mu, when output may have
+	// become publishable other than by a subscriber reading: a subscriber
+	// arrived or left, or the output streams were detached.
 	roomChanged chan struct{}
+	// unattendedSince is when the process last had no subscriber: its start,
+	// or the moment its last subscriber left. Guarded by mu.
+	unattendedSince time.Time
 
 	terminationReason ExitReason
 	terminationSignal ProcessSignal
@@ -108,8 +113,12 @@ type processRecord struct {
 }
 
 type eventSubscriber struct {
-	id       uint64
-	events   chan ProcessEvent
+	id     uint64
+	events chan ProcessEvent
+	// queued is the sequence of the newest event put on events, or the
+	// attach cursor before any. Queued events are consecutive, so the
+	// subscriber's reader has taken everything up to queued-len(events).
+	queued   uint64
 	done     chan error
 	closed   chan struct{}
 	finished bool
@@ -138,11 +147,28 @@ func NewSupervisor(config Config) (*Supervisor, error) {
 		config.SubscriberBuffer <= 0 || config.ReadChunkBytes <= 0 {
 		return nil, fmt.Errorf("%w: stream limits must be positive", ErrInvalidConfig)
 	}
+	toolEnvironment := make([]string, 0, len(config.ToolEnvironment))
+	toolEnvironmentNames := make(map[string]struct{}, len(config.ToolEnvironment))
+	for _, entry := range config.ToolEnvironment {
+		name, _, found := strings.Cut(entry, "=")
+		if _, repeated := toolEnvironmentNames[name]; !found || name == "" || repeated ||
+			!utf8.ValidString(entry) || strings.IndexByte(entry, 0) >= 0 {
+			return nil, fmt.Errorf("%w: tool environment entries must be unique NAME=value strings", ErrInvalidConfig)
+		}
+		toolEnvironmentNames[name] = struct{}{}
+		toolEnvironment = append(toolEnvironment, entry)
+	}
 	if config.MaximumAttachments < 0 {
 		return nil, fmt.Errorf("%w: maximum attachments must not be negative", ErrInvalidConfig)
 	}
 	if config.MaximumAttachments == 0 {
 		config.MaximumAttachments = 64
+	}
+	if config.UnattendedOutputGrace < 0 {
+		return nil, fmt.Errorf("%w: unattended output grace must not be negative", ErrInvalidConfig)
+	}
+	if config.UnattendedOutputGrace == 0 {
+		config.UnattendedOutputGrace = DefaultUnattendedOutputGrace
 	}
 	if config.TerminalRetention < 0 || config.MaximumTerminalProcesses < 0 {
 		return nil, fmt.Errorf("%w: terminal process retention must not be negative", ErrInvalidConfig)
@@ -177,11 +203,13 @@ func NewSupervisor(config Config) (*Supervisor, error) {
 		generation:        config.Authority.Generation,
 		workspaceRoot:     config.WorkspaceRoot,
 		commands:          commands,
+		toolEnvironment:   toolEnvironment,
 		runner:            config.Runner,
 		replayLimitBytes:  config.ReplayLimitBytes,
 		replayLimitEvents: config.ReplayLimitEvents,
 		subscriberBuffer:  config.SubscriberBuffer,
 		readChunkBytes:    config.ReadChunkBytes,
+		unattendedGrace:   config.UnattendedOutputGrace,
 		attachmentSlots:   make(chan struct{}, config.MaximumAttachments),
 		clock:             config.Clock,
 		terminalRetention: config.TerminalRetention,
@@ -368,6 +396,7 @@ func (supervisor *Supervisor) Spawn(
 	supervisor.inflightProc[request.ProcessID] = call
 	workspaceRoot := supervisor.workspaceRoot
 	runner := supervisor.runner
+	environment := append([]string(nil), supervisor.toolEnvironment...)
 	supervisor.mu.Unlock()
 
 	arguments := append([]string(nil), request.Arguments...)
@@ -380,6 +409,7 @@ func (supervisor *Supervisor) Spawn(
 		Arguments:        arguments,
 		WorkingDirectory: workingDirectory,
 		StdinMode:        request.StdinMode,
+		Environment:      environment,
 	})
 	if startErr != nil {
 		supervisor.mu.Lock()
@@ -425,6 +455,8 @@ func (supervisor *Supervisor) Spawn(
 		subscribers: make(map[uint64]*eventSubscriber),
 		roomChanged: make(chan struct{}),
 		done:        make(chan struct{}),
+		// The grace for a first Attach starts when the process does.
+		unattendedSince: time.Now(),
 	}
 	if request.StdinMode == StdinClosed {
 		record.stdinClosed = true
@@ -596,16 +628,20 @@ func (supervisor *Supervisor) Attach(
 	subscriber := &eventSubscriber{
 		id:     record.nextSubscriberID,
 		events: make(chan ProcessEvent, len(replay)+supervisor.subscriberBuffer+reservedControlEvents),
+		queued: afterSequence,
 		done:   make(chan error, 1),
 		closed: make(chan struct{}),
 	}
 	for _, event := range replay {
 		subscriber.events <- event
+		subscriber.queued = event.Sequence
 	}
 	if record.terminal {
 		supervisor.finishSubscriber(record, subscriber, nil)
 	} else {
 		record.subscribers[subscriber.id] = subscriber
+		// Output paused for want of a subscriber can flow to this one.
+		signalRoomLocked(record)
 	}
 	record.mu.Unlock()
 
@@ -648,8 +684,10 @@ func (supervisor *Supervisor) closeAttachment(record *processRecord, subscriber 
 	<-supervisor.attachmentSlots
 }
 
-// WriteStdin serializes writes so each call remains contiguous. A failed or
-// partial write closes stdin: its delivered prefix cannot safely be retried.
+// WriteStdin serializes writes so each call remains contiguous. A write that
+// ends with its context before any byte reached the process leaves stdin open,
+// so the chunk can be sent again. Any other failed or partial write closes
+// stdin: its delivered prefix cannot safely be retried.
 func (supervisor *Supervisor) WriteStdin(
 	ctx context.Context,
 	handle ProcessHandle,
@@ -681,6 +719,9 @@ func (supervisor *Supervisor) WriteStdin(
 		return ErrProcessExited
 	}
 	written, err := record.stdin.WriteContext(ctx, data)
+	if err != nil && written == 0 && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return err
+	}
 	if err != nil || written != len(data) {
 		record.stdinClosed = true
 		_ = record.stdin.Close()
@@ -912,15 +953,16 @@ const (
 	maximumOutputPausePoll = 50 * time.Millisecond
 )
 
-// reservedControlEvents keeps subscriber queue slots for the events that
-// follow output and are never paused: one error per output stream and the
-// exit.
+// reservedControlEvents keeps subscriber queue slots, and replay window
+// entries, for the events that follow output and are never paused: one error
+// per output stream and the exit.
 const reservedControlEvents = 3
 
 // awaitOutput waits up to timeout for both output streams to finish. Time
-// spent paused for a slow subscriber does not count, unless the process was
-// terminated (deadline, cancel, output limit, or fence), so a slow reader
-// still receives everything a process wrote before it exited.
+// spent paused for a slow or absent subscriber does not count, unless the
+// process was terminated (deadline, cancel, output limit, or fence), so a
+// slow or reconnecting reader still receives everything a process wrote
+// before it exited.
 func (supervisor *Supervisor) awaitOutput(
 	record *processRecord,
 	streamsDone <-chan struct{},
@@ -944,10 +986,12 @@ func (supervisor *Supervisor) awaitOutput(
 	}
 }
 
-// publishOutput publishes an output event once every attached subscriber can
-// queue it. Until then the stream is not read, so a subscriber that does not
-// drain pauses the process at its next pipe write instead of losing output.
-// A detached stream publishes at once, disconnecting lagging subscribers with
+// publishOutput publishes an output event once doing so cannot lose output a
+// client may still ask for: every attached subscriber can queue it, and the
+// replay window need not drop an event that no reader has taken yet (see
+// outputAdmissibleLocked). Until then the stream is not read, so the process
+// pauses at its next pipe write instead of losing output. A detached stream
+// publishes at once, disconnecting lagging subscribers with
 // ErrOutputBackpressure; they can resume from the retained replay.
 func (supervisor *Supervisor) publishOutput(record *processRecord, stream *detachableStream, event ProcessEvent) {
 	paused := false
@@ -959,7 +1003,8 @@ func (supervisor *Supervisor) publishOutput(record *processRecord, stream *detac
 	delay := minimumOutputPausePoll
 	for {
 		record.mu.Lock()
-		if stream.detached.Load() || subscribersHaveOutputRoomLocked(record) {
+		admissible, graceLeft := supervisor.outputAdmissibleLocked(record, event)
+		if stream.detached.Load() || admissible {
 			supervisor.publishLocked(record, event)
 			record.mu.Unlock()
 			return
@@ -970,7 +1015,11 @@ func (supervisor *Supervisor) publishOutput(record *processRecord, stream *detac
 			paused = true
 			record.outputPaused.Add(1)
 		}
-		timer := time.NewTimer(delay)
+		wait := delay
+		if graceLeft > 0 && graceLeft < wait {
+			wait = graceLeft
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-changed:
 		case <-timer.C:
@@ -980,13 +1029,63 @@ func (supervisor *Supervisor) publishOutput(record *processRecord, stream *detac
 	}
 }
 
-func subscribersHaveOutputRoomLocked(record *processRecord) bool {
+// outputAdmissibleLocked reports whether an output event may be published
+// now. With subscribers attached, each must have queue room, and the replay
+// window may drop only events every subscriber's reader has already taken, so
+// a subscriber that is disconnected can always resume from its last sequence.
+// With no subscriber attached, the window drops nothing: a client that has
+// yet to attach, or is between two attachments, finds every event it has not
+// seen. That pause is bounded: once the process has been unattended for the
+// supervisor's grace, output flows again and the window keeps only the newest
+// events. graceLeft is the remainder of that bound when it is what the event
+// waits for.
+func (supervisor *Supervisor) outputAdmissibleLocked(
+	record *processRecord,
+	event ProcessEvent,
+) (admissible bool, graceLeft time.Duration) {
+	if len(record.subscribers) == 0 {
+		graceLeft = supervisor.unattendedGrace - time.Since(record.unattendedSince)
+		if graceLeft <= 0 {
+			return true, 0
+		}
+		if supervisor.outputEvictsUntakenLocked(record, event, 0) {
+			return false, graceLeft
+		}
+		return true, 0
+	}
+	taken := ^uint64(0)
 	for _, subscriber := range record.subscribers {
 		if !subscriberHasRoom(subscriber, EventStdout) {
+			return false, 0
+		}
+		taken = min(taken, subscriber.queued-uint64(len(subscriber.events)))
+	}
+	return !supervisor.outputEvictsUntakenLocked(record, event, taken), 0
+}
+
+// outputEvictsUntakenLocked reports whether retaining event would make the
+// replay window drop an event with a sequence above taken. Output leaves
+// reservedControlEvents of the window's event count free, so the error and
+// exit events that follow never drop an output event either.
+func (supervisor *Supervisor) outputEvictsUntakenLocked(
+	record *processRecord,
+	event ProcessEvent,
+	taken uint64,
+) bool {
+	limitEvents := max(supervisor.replayLimitEvents-reservedControlEvents, 1)
+	events := len(record.replay) + 1
+	bytes := record.replayBytes + len(event.Data)
+	for _, retained := range record.replay {
+		if events <= limitEvents && bytes <= supervisor.replayLimitBytes {
 			return false
 		}
+		if retained.Sequence > taken {
+			return true
+		}
+		events--
+		bytes -= len(retained.Data)
 	}
-	return true
+	return false
 }
 
 // subscriberHasRoom reports whether the subscriber can queue an event of the
@@ -1100,6 +1199,7 @@ func (supervisor *Supervisor) publishLocked(record *processRecord, event Process
 			continue
 		}
 		subscriber.events <- cloneProcessEvent(event)
+		subscriber.queued = event.Sequence
 	}
 	if event.Type == EventExit {
 		for _, subscriber := range record.subscribers {
@@ -1124,6 +1224,9 @@ func (supervisor *Supervisor) finishSubscriber(
 	subscriber.finished = true
 	if _, live := record.subscribers[subscriber.id]; live {
 		delete(record.subscribers, subscriber.id)
+		if len(record.subscribers) == 0 {
+			record.unattendedSince = time.Now()
+		}
 		signalRoomLocked(record)
 	}
 	close(subscriber.events)
