@@ -4695,6 +4695,15 @@ async function applySessionCoreCommand(
     committedEventSequence: next.eventSequence,
     outcome: structuredClone(outcome),
   });
+  // A command that only queues or cancels a waiting turn leaves the active turn
+  // exactly where its engine grant found it. The grant is bound to the event
+  // sequence to detect a change to that turn, so it moves with this command
+  // instead of being dropped as stale.
+  const engineGrant = next.broker?.engineGrant;
+  if (engineGrant !== null && engineGrant !== undefined && engineGrant.expectedEventSequence === state.eventSequence &&
+    (outcome.kind === "queued_turn_cancelled" || (outcome.kind === "turn_enqueued" && !outcome.activated))) {
+    engineGrant.expectedEventSequence = next.eventSequence;
+  }
   reconcileSessionBrokerState(next);
   if (brokerFinalize !== undefined) await brokerFinalize(next, outcome, ingestedPayloads);
   const beforeCompactionReferences = sessionReferencedBlobDigests(next);
