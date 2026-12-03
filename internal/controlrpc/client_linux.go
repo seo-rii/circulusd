@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,8 +34,8 @@ type ClientConfig struct {
 	Peer               v1.ProtocolPeer
 	ExpectedServerPeer v1.ProtocolPeer
 	// ExpectedServerUID, when set, requires the socket to be owned by this UID
-	// and therefore, through SO_PEERCRED, the server to run as it. When nil the
-	// observed socket owner is trusted.
+	// and therefore, through SO_PEERCRED, the server to run as it. When nil
+	// the socket must be owned by this client's own UID or by root.
 	ExpectedServerUID *uint32
 	// SocketGroupGID, when set, also accepts a socket shared with this group
 	// (mode 0660). When nil only an owner-only (0600) socket is accepted.
@@ -191,8 +192,9 @@ func (client *Client) dialContext(ctx context.Context, _, _ string) (net.Conn, e
 
 // inspectClientSocket applies every filesystem check the client makes before
 // it dials: the endpoint is a socket with acceptable access, owned by the
-// expected server UID when one is configured, inside a directory private to
-// that owner.
+// expected server UID (or, when none is configured, by this client's UID or
+// root), inside a directory private to that owner whose ancestors nobody else
+// can rearrange.
 func inspectClientSocket(path string, access socketAccessPolicy, serverUID *uint32) (socketIdentity, error) {
 	identity, err := inspectSocket(path)
 	if err != nil {
@@ -201,7 +203,7 @@ func inspectClientSocket(path string, access socketAccessPolicy, serverUID *uint
 	if err := access.checkClientSocket(identity); err != nil {
 		return socketIdentity{}, err
 	}
-	if err := checkSocketOwner(identity, serverUID); err != nil {
+	if err := checkSocketOwner(identity, serverUID, uint32(os.Geteuid())); err != nil {
 		return socketIdentity{}, err
 	}
 	if err := validateClientSocketPath(path, identity.uid); err != nil {

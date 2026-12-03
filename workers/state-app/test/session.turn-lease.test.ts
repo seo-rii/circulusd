@@ -210,6 +210,33 @@ describe("Session turn lease renewal", () => {
     expect((await f.renew("renew-again")).leaseExpiresAt).toBe(f.now() + TTL);
   });
 
+  it("accepts renewals that cannot extend the lease, each under its own operation key", async () => {
+    const f = await fixture();
+    await f.admit("turn");
+    f.advance(3 * MINUTE);
+    const first = await f.renew("renew-1");
+    expect(first.leaseExpiresAt).toBe(f.now() + TTL);
+    // The same trusted millisecond: the result equals the first receipt's.
+    const sameInstant = await f.renew("renew-2");
+    expect(sameInstant).toEqual(first);
+    // The owner's clock is stepped back: now + TTL stays below the stored expiry.
+    f.advance(-2 * MINUTE);
+    for (const operationKey of ["renew-3", "renew-4"]) {
+      expect(await f.renew(operationKey)).toEqual(first);
+      f.advance(10_000);
+    }
+    expect((await f.read()).leaseExpiresAt).toBe(first.leaseExpiresAt);
+    // Every key keeps its own replayable receipt, and the turn keeps working.
+    const durable = f.storage.durableRevision;
+    for (const operationKey of ["renew-1", "renew-2", "renew-3", "renew-4"]) expect(await f.renew(operationKey)).toEqual(first);
+    expect(f.storage.durableRevision).toBe(durable);
+    await f.complete("complete");
+    // Once the clock passes the stored expiry minus the TTL, a renewal extends again.
+    await f.admit("next");
+    f.advance(4 * MINUTE);
+    expect((await f.renew("renew-next")).leaseExpiresAt).toBe(f.now() + TTL);
+  });
+
   it("refuses to renew a turn activated before the trusted policy recorded a wall-clock bound", async () => {
     const f = await fixture(null);
     await f.admit("turn");
