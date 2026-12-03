@@ -56,7 +56,7 @@ parallel jobs. `go` runs `go build`, `go vet`, a `gofmt -l` check and
 `go test -race ./...` with the toolchain from the `go.mod` `toolchain`
 directive. `node` uses the Node.js version in `.tool-versions` and the pnpm
 version in `packageManager`, and runs `pnpm install --frozen-lockfile`,
-`pnpm check`, `pnpm lint`, `pnpm test`, `check:rpc-digests` and the four
+`pnpm check`, `pnpm lint`, `pnpm test`, `check:rpc-digests` and the five
 Node script tests. `contracts` installs Python 3.12, pinned `protobuf` and
 `jsonschema`, and protoc 3.21.12 from the protobuf release archive (checked
 against a pinned SHA-256), and runs the contract checker, its tests and the two
