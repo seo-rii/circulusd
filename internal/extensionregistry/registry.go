@@ -28,7 +28,7 @@ var (
 	identifierPattern         = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$`)
 	semverPattern             = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 	toolPattern               = regexp.MustCompile(`^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+$`)
-	constraintPattern         = regexp.MustCompile(`^(?:(?:<=|>=|<|>|=|~|\^)?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?|(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?\.x)(?: +(?:(?:<=|>=|<|>|=|~|\^)?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?))*$`)
+	constraintPattern         = regexp.MustCompile(`^(?:(?:<=|>=|<|>|=|~|\^)?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?: +(?:<=|>=|<|>|=|~|\^)?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))*|(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?\.x)$`)
 	stableVersionPattern      = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 	wildcardConstraintPattern = regexp.MustCompile(`^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?\.x$`)
 )
@@ -265,7 +265,7 @@ func validateCompiledRevision(revision CompiledRevision) error {
 	}
 	seenPackages := make(map[string]struct{}, len(revision.NativeRequirements))
 	for _, requirement := range revision.NativeRequirements {
-		if !identifierPattern.MatchString(requirement.PackageID) || len(requirement.Constraint) > 256 || !constraintPattern.MatchString(requirement.Constraint) {
+		if !identifierPattern.MatchString(requirement.PackageID) || len(requirement.Constraint) > maxConstraintBytes || !constraintPattern.MatchString(requirement.Constraint) {
 			return fmt.Errorf("native package requirement %q is not canonical", requirement.PackageID)
 		}
 		if _, err := normalizeConstraint(requirement.Constraint); err != nil {
@@ -336,6 +336,13 @@ func normalizedBackends(backends []environment.Backend) ([]environment.Backend, 
 	}
 	return normalized, nil
 }
+
+// maxConstraintBytes and constraintPattern are the manifest compiler's
+// version-range grammar (packages/extension-manifest VERSION_RANGE_PATTERN and
+// its 128-byte bound): space-separated stable comparators, or one MAJOR.x /
+// MAJOR.MINOR.x wildcard on its own. The compiler is the install-time
+// authority, so the registry accepts nothing it rejects.
+const maxConstraintBytes = 128
 
 func normalizeConstraint(constraint string) (string, error) {
 	if wildcardConstraintPattern.MatchString(constraint) {
