@@ -234,6 +234,15 @@ func NewSupervisor(config Config) (*Supervisor, error) {
 	}, nil
 }
 
+// ProcessContainment reports the kill domain the runner gives each process,
+// or "" when the runner does not say.
+func (supervisor *Supervisor) ProcessContainment() ProcessContainment {
+	if reporter, ok := supervisor.runner.(interface{ ProcessContainment() ProcessContainment }); ok {
+		return reporter.ProcessContainment()
+	}
+	return ""
+}
+
 // LaunchAuthority returns the supervisor's current launch identity. Callers
 // use it only to bind a private transport to the exact supervisor instance;
 // command payloads cannot replace this authority.

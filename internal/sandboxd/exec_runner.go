@@ -87,6 +87,14 @@ type developmentExecRunner struct {
 	newContainer func() (processContainer, error)
 }
 
+// ProcessContainment reports the kill domain of this runner's processes.
+func (runner developmentExecRunner) ProcessContainment() ProcessContainment {
+	if runner.newContainer != nil {
+		return ProcessContainmentCgroup
+	}
+	return ProcessContainmentProcessGroup
+}
+
 func (runner developmentExecRunner) Start(ctx context.Context, spec RunSpec) (RunningProcess, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

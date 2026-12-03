@@ -210,7 +210,11 @@ func (p *pool) launch(sb *sessionSandbox) (*executor, error) {
 	}
 	sb.exec = newExecutor(client, inst, p.plan.Backend, p.plan.EnvironmentDigest)
 	sb.launched = time.Now()
-	logf("session %s: sandboxd %s gen %d ready (%s)", sb.sessionID, sb.sandboxID, sb.generation, p.plan.Launcher)
+	containment := client.rpc.ProcessContainment()
+	if containment == "" {
+		containment = "unreported"
+	}
+	logf("session %s: sandboxd %s gen %d ready (%s, process containment %s)", sb.sessionID, sb.sandboxID, sb.generation, p.plan.Launcher, containment)
 	return sb.exec, nil
 }
 
