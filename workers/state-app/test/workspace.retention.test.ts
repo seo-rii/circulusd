@@ -433,6 +433,35 @@ describe("Workspace hot-state retention", () => {
     assertWithinHostRecordLimits(await host.readState());
   }, 120_000);
 
+
+  it("judges a lookup authority at the cell clock, not at the query's now", async () => {
+    const host = await workspaceHost();
+    await host.commitCycle(1);
+    // The cell clock is past 1,000. This settlement authority and its turn
+    // lease ended at 500; a caller-chosen now of 100 used to make it valid.
+    const lookup = (now: number) => host.cell.lookupWorkspaceInvocation(envelope(
+      "workspace.lookup-invocation",
+      {
+        invocationId: "invocation-1",
+        requestDigest: requestDigest("invocation-1"),
+        authority: {
+          ...authority("invocation-1"),
+          purpose: "settlement",
+          turnLeaseExpiresAt: 500,
+          expiresAt: 500,
+        },
+        now,
+      },
+    ));
+    for (const now of [100, 2_000]) {
+      expect((await lookup(now)).payload).toMatchObject({
+        ok: false,
+        error: { code: "FAILED_PRECONDITION" },
+      });
+    }
+    expect((await host.lookup("invocation-1"))?.result.revision).toBe(1);
+  });
+
   it("keeps preparing read-only materializations after thousands of tickets", async () => {
     const host = await workspaceHost();
     for (let index = 1; index <= 2_000; index += 1) {
