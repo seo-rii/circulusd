@@ -10,7 +10,7 @@ import {
 } from "./python-tool.ts";
 import { CirculusdSandboxExecutor } from "./sandbox/executor.ts";
 import { SANDBOX_LAUNCHER_KINDS, type SandboxLauncherKind } from "./sandbox/launcher.ts";
-import { createApp } from "./server.ts";
+import { bindAddressHost, createApp } from "./server.ts";
 import { DEFAULT_SESSION_LIMIT } from "./session.ts";
 import { createToolDefinitions } from "./tools.ts";
 
@@ -29,9 +29,6 @@ for (const entry of allowedHosts) {
     console.error(`CIRCULUSD_TEST_ALLOWED_HOSTS entries must be Host header values such as devbox.lan:8090, got ${entry}`);
     process.exit(2);
   }
-}
-if (!["127.0.0.1", "::1", "localhost", "0.0.0.0", "::", ""].includes(host)) {
-  allowedHosts.push(`${host.includes(":") ? `[${host}]` : host}:${port}`);
 }
 const historyInjection = (process.env.CIRCULUSD_TEST_HISTORY ?? "1") !== "0";
 const sandboxMode = process.env.CIRCULUSD_TEST_SANDBOX ?? "circulusd";
@@ -144,7 +141,7 @@ if (python === null) {
     `  python: circulusd sandboxd per session (backend label ${ready.backend}, launcher ${ready.launcher}, ${ready.distro} ${ready.kernel}, probe ${ready.probeMs} ms)`,
   );
   console.log(`          agent ${ready.host}:${ready.port}, environment ${ready.environmentDigest}`);
-  console.log(`          up to ${ready.maxSessions} session sandboxes, idle stop after ${ready.sessionIdleMs === 0 ? "never" : `${ready.sessionIdleMs} ms`}, relaunch after ${ready.ledgerBudget} keyed RPCs`);
+  console.log(`          up to ${ready.maxSessions} session sandboxes, idle stop after ${ready.sessionIdleMs === 0 ? "never" : `${ready.sessionIdleMs} ms`}`);
   if (ready.launcher === "docker") {
     console.log(`          image ${String(ready.extra?.image)} (${String(ready.extra?.imageId)}), docker ${String(ready.extra?.docker)}`);
   }
@@ -156,7 +153,8 @@ if (python === null) {
 for (const note of pythonNotes) console.log(`  python: ${note}`);
 console.log(`  runtime revision: ${app.runtimeRevisionDigest}`);
 console.log(`  history injection: ${historyInjection ? "on" : "off"}`);
-console.log(`  allowed hosts: localhost, 127.0.0.1, [::1] on port ${address.port}${allowedHosts.map((entry) => `, ${entry}`).join("")}`);
+const boundHost = bindAddressHost(host, address.port);
+console.log(`  allowed hosts: localhost, 127.0.0.1, [::1] on port ${address.port}${[...allowedHosts, ...(boundHost === null ? [] : [boundHost])].map((entry) => `, ${entry}`).join("")}`);
 console.log(`  sessions kept in memory: ${maxChatSessions ?? DEFAULT_SESSION_LIMIT} (longest idle evicted beyond that)`);
 console.log(`  frontend: ${frontendDirectory}`);
 
