@@ -362,6 +362,10 @@ async function finish(previous: SessionAggregateState, state: SessionAggregateSt
   const next = compacted?.state ?? state;
   await validateSessionState(next);
   assertSessionCapacity(previous, next);
+  // Receipts are content-addressed, so an operation that changes nothing (a
+  // renewal that cannot extend the lease) repeats the bytes of an earlier
+  // receipt. The host accepts only newly referenced payloads, as from the core.
+  for (const digest of sessionReferencedBlobDigests(previous)) blobs.delete(digest);
   return { state: next, outcome: { kind: "broker_result", receipt, replayedClaim: false }, commandDigest, replayed: false,
     blobs, referencedBlobs: sessionReferencedBlobDigests(next), ...(compacted === null ? {} : { archiveDelta: compacted.archive }) };
 }

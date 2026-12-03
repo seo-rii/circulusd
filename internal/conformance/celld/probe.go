@@ -65,7 +65,7 @@ func RequiredChecks() []Check {
 // marks a non-production (reference or mock) probe whose PASS is not promotable.
 type Provenance struct {
 	Version           string
-	BinaryDigest      string // canonical sha256:... or empty
+	BinaryDigest      string // canonical sha256:...; an empty digest makes a PASS reference-only
 	EnvironmentDigest string // canonical sha256:... or empty
 	Kernel            string
 	Architecture      string
@@ -148,6 +148,10 @@ func evidence(provenance Provenance) conformance.Evidence {
 		result.Mock = true
 		result.BinaryDigest = ""
 		result.EnvironmentDigest = ""
+	} else if provenance.BinaryDigest == "" {
+		// External evidence is opt-in. A probe that does not identify the binary
+		// it qualified is not promotable, whatever its checks returned.
+		result.Class = conformance.EvidenceClassReferenceOnly
 	} else {
 		result.Class = conformance.EvidenceClassExternal
 	}
