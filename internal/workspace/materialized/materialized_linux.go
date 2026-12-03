@@ -141,10 +141,13 @@ func Materialize(ctx context.Context, target string, snapshot Snapshot, source B
 		return err
 	}
 
-	canonicalEntries, err := manifest.Canonicalize(snapshot.Entries)
+	// RootDigest would canonicalize the entries a second time; at 50,000
+	// entries that pass costs tens of milliseconds.
+	canonicalSnapshot, err := manifest.NewCanonical(snapshot.Entries)
 	if err != nil {
 		return fmt.Errorf("canonicalize snapshot: %w", err)
 	}
+	canonicalEntries := canonicalSnapshot.Entries()
 	if len(canonicalEntries) > limits.MaxEntries {
 		return fmt.Errorf("%w: %d entries exceed maximum %d", ErrLimitExceeded, len(canonicalEntries), limits.MaxEntries)
 	}
@@ -163,7 +166,7 @@ func Materialize(ctx context.Context, target string, snapshot Snapshot, source B
 		}
 		totalBytes += entry.Size
 	}
-	actualRootDigest, err := manifest.RootDigest(canonicalEntries)
+	actualRootDigest, err := canonicalSnapshot.RootDigest()
 	if err != nil {
 		return fmt.Errorf("digest snapshot: %w", err)
 	}
@@ -414,15 +417,15 @@ func Scan(ctx context.Context, root string, limits Limits) (ScanResult, error) {
 		return ScanResult{}, fmt.Errorf("%w: root changed during scan", ErrConcurrentMutation)
 	}
 
-	canonicalEntries, err := manifest.Canonicalize(state.entries)
+	canonicalScan, err := manifest.NewCanonical(state.entries)
 	if err != nil {
 		return ScanResult{}, fmt.Errorf("canonicalize full scan: %w", err)
 	}
-	rootDigest, err := manifest.RootDigest(canonicalEntries)
+	rootDigest, err := canonicalScan.RootDigest()
 	if err != nil {
 		return ScanResult{}, fmt.Errorf("digest full scan: %w", err)
 	}
-	return ScanResult{entries: canonicalEntries, rootDigest: rootDigest, totalBytes: state.totalBytes}, nil
+	return ScanResult{entries: canonicalScan.Entries(), rootDigest: rootDigest, totalBytes: state.totalBytes}, nil
 }
 
 type scanState struct {
