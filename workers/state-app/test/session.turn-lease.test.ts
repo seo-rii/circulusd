@@ -305,6 +305,67 @@ describe("queued turn lease and cancellation", () => {
   });
 });
 
+describe("queue commands and the active turn's grants", () => {
+  it("keeps the active turn's engine grant when another turn is queued or a queued turn is cancelled", async () => {
+    const f = await fixture();
+    await f.admit("active");
+    const first = await f.acquire("step-1");
+    await f.admit("queued");
+    await f.commit(first, { kind: "checkpoint", checkpoint: await f.checkpoint("active", await f.read()) }, "commit-1");
+    const second = await f.acquire("step-2");
+    expect((await f.abort("queued", "cancel-queued")).status).toBe("queued");
+    await f.commit(second, { kind: "checkpoint", checkpoint: await f.checkpoint("active", await f.read()) }, "commit-2");
+    expect((await f.read()).checkpoint!.checkpointSequence).toBe(2);
+    // A change to the active turn itself still ends its grant.
+    const third = await f.acquire("step-3");
+    const turn = await f.read();
+    await f.executeRaw({ kind: "rotate_turn_lease", commandId: "rotate", expectedEventSequence: turn.eventSequence, turnId: "active",
+      fence: turn.fence, transactionTime: f.now(), nextTurnLeaseGeneration: turn.fence.turnLeaseGeneration + 1, nextLeaseExpiresAt: f.now() + TTL });
+    await expect(f.commit(third, { kind: "checkpoint", checkpoint: await f.checkpoint("active", await f.read()) }, "commit-3"))
+      .rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+  });
+
+  it("dispatches a reserved retry after a queue command and replaces a reservation another command superseded", async () => {
+    const f = await fixture();
+    await f.admit("turn");
+    const prepared = await f.prepare("safe");
+    const effect = (await f.read()).activeEffect!;
+    const key = { turnId: "turn", effectId: effect.effectId, invocationId: effect.invocationId, requestDigest: effect.requestDigest };
+    const dispatch = await f.call<SessionBrokerDispatchPermit>({ operation: "dispatch", body: { snapshot: f.snapshot(await f.read()), key,
+      operationKey: "dispatch", operationDigest: d("7"), preparationOpaque: prepared.preparation!.opaque, providerRequestId: null,
+      providerRouteDigest: d("8"), nowUnixMs: f.now(), deadlineUnixMs: prepared.preparation!.deadline } });
+    await f.call({ operation: "claim-start", body: { snapshot: f.snapshot(await f.read()), key, dispatchOpaque: dispatch.opaque,
+      commandDigest: d("9"), nowUnixMs: f.now() } });
+    for (let renewal = 0; f.now() < dispatch.deadline + SESSION_DISPATCH_START_GRACE_MS; renewal += 1) {
+      f.advance(4 * MINUTE);
+      await f.renew(`renew-${renewal}`);
+    }
+    const reserve = async (operationKey: string) => {
+      const source = await f.read();
+      return { source, permit: await f.call<SessionBrokerPreparationPermit>({ operation: "prepare-retry", body: { snapshot: f.snapshot(source), key,
+        operationKey, operationDigest: d("a"), nowUnixMs: f.now(), deadlineUnixMs: f.now() + 4 * MINUTE, userConfirmed: false } }) };
+    };
+    const redispatch = (operationKey: string, reserved: Awaited<ReturnType<typeof reserve>>) =>
+      f.call<SessionBrokerDispatchPermit>({ operation: "dispatch", body: { snapshot: f.snapshot(reserved.source), key, operationKey,
+        operationDigest: d("b"), preparationOpaque: reserved.permit.opaque, providerRequestId: null, providerRouteDigest: d("8"),
+        nowUnixMs: f.now(), deadlineUnixMs: reserved.permit.deadline } });
+    // Another command that is not a queue command supersedes the reservation.
+    const superseded = await reserve("retry-1");
+    await f.executeRaw({ kind: "stage_runtime_revision", commandId: "stage", expectedEventSequence: (await f.read()).eventSequence, candidateRevision: d("c") });
+    await expect(redispatch("dispatch-superseded", superseded)).rejects.toMatchObject({ code: "CONFLICT" });
+    // It is replaced at once, long before its four-minute deadline.
+    await f.executeRaw({ kind: "discard_runtime_candidate", commandId: "discard", expectedEventSequence: (await f.read()).eventSequence,
+      expectedCandidateRevision: d("c"), failureReceiptDigest: d("e") });
+    const reserved = await reserve("retry-2");
+    expect(reserved.permit.dispatchAttempt).toBe(2);
+    // Queueing and cancelling another turn does not supersede it.
+    await f.admit("queued");
+    await f.abort("queued", "cancel-queued");
+    expect((await redispatch("dispatch-2", reserved)).dispatchAttempt).toBe(2);
+    expect((await f.read()).activeEffect).toMatchObject({ phase: "dispatched", dispatchAttempt: 2 });
+  });
+});
+
 describe("broker abort entrypoints", () => {
   it("aborts an idle active turn at once and promotes the next queued turn with a fresh lease", async () => {
     const f = await fixture();
