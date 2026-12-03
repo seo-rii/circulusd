@@ -1785,7 +1785,7 @@ sweep 대상:
 
 GC는 active revision이나 in-flight workspace commit이 참조하는 object를 삭제해서는 안 된다.
 
-Workspace의 retained snapshot 집합은 Workspace DO hot state의 revision window(현재 revision을 포함한 최근 16개, §18.3)다. window 밖으로 archive된 revision은 mark root가 아니므로 그 object는 GC될 수 있고, 그 revision의 materialization은 `FAILED_PRECONDITION`으로 거부한다. live materialization ticket이 고정한 revision은 archive하지 않는다.
+Workspace의 retained snapshot 집합은 Workspace DO hot state의 revision window(현재 revision을 포함한 최근 최대 16개이며 크기 한도로 더 적을 수 있다, §18.3)다. window 밖으로 archive된 revision은 mark root가 아니므로 그 object는 GC될 수 있고, 그 revision의 materialization은 `FAILED_PRECONDITION`으로 거부한다. live materialization ticket이 고정한 revision은 archive하지 않는다.
 
 생성 시각 기반 grace만으로는 이 요구를 충족할 수 없다. 오래되어 현재 참조가 없는 blob을 동시에 진행 중인 Workspace commit이 dedup으로 다시 참조하면, grace는 그 blob을 보호하지 못한다. 따라서 GC는 다음 guard 모델을 사용한다([ADR-007]).
 
@@ -2210,7 +2210,7 @@ Workspace DO hot state는 command마다 decode·검증하는 하나의 host reco
 
 | Hot record | Window | 비고 |
 |---|---|---|
-| revision | 16개(현재 revision 포함) | retained snapshot 집합(§16.4). committed invocation의 ledger record는 그 revision과 함께 archive된다. live materialization ticket이 고정한 revision은 archive하지 않는다 |
+| revision | 최대 16개(현재 revision 포함), 그리고 ledger record를 포함해 canonical CBOR 48,000 item·2 MiB 이하 | retained snapshot 집합(§16.4). committed invocation의 ledger record는 그 revision과 함께 archive된다. live materialization ticket이 고정한 revision은 archive하지 않는다. revision은 root closure 전체와 object별 protection proof를 담으므로 개수만으로는 hot record 한도를 지킬 수 없다. 크기 한도를 넘으면 가장 오래된 revision부터 archive하며 현재 revision은 항상 hot에 남는다 |
 | commit 없이 종결된 invocation | 32개 | released, expired, canceled, timed out, admission expired, fail policy conflict receipt만 있는 invocation. active·queued invocation은 archive하지 않는다 |
 | 예약된 lease ID | 64개 | active lease와 queue가 참조하지 않는 ID |
 | 예약된 materialization ticket ID | 64개 | live ticket이 참조하지 않는 ID |
@@ -2219,6 +2219,7 @@ Workspace DO hot state는 command마다 decode·검증하는 하나의 host reco
 - commit되지 않은 archive invocation은 다음 attempt에서 hot state로 돌아온다.
 - active lease, 대기 중인 waiter, live ticket이 고정한 snapshot은 hot에 남는다. 만료된 read-only ticket은 mutation마다 trusted 시각 기준으로 제거한다.
 - hot window 밖 revision은 materialize할 수 없다(`FAILED_PRECONDITION`).
+- commit 하나의 revision과 ledger record는 revision 크기 한도의 절반(24,000 item, 1 MiB)을 넘을 수 없다. 넘는 commit은 state를 바꾸지 않고 `RESOURCE_EXHAUSTED`로 거부한다. 따라서 window에는 현재 revision과 그 parent가 항상 들어간다.
 - 한 command의 archive index 삽입은 최대 16개다. 그보다 큰 backlog(예: schema migration 직후)는 이후 command가 차례로 비운다. state schema 4는 schema 3 state를 migrate한다.
 
 ### 18.4 Cross-DO crash recovery
