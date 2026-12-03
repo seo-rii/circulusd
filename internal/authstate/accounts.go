@@ -164,9 +164,6 @@ func (store *AccountStore) CommitLoginAttempt(ctx context.Context, username stri
 			return false, auth.ErrAccountVersionConflict
 		}
 		current := state.accounts[index]
-		if event.At.Before(state.creationTimes[username]) {
-			return false, auth.ErrAuthenticationClock
-		}
 		if current.Version != version {
 			return false, auth.ErrAccountVersionConflict
 		}
@@ -294,7 +291,7 @@ func (store *AccountStore) transactWith(ctx context.Context, growth bool, apply 
 		if err != nil {
 			return err
 		}
-		changed, err := apply(tx, state, store.now().UTC())
+		changed, err := apply(tx, state, state.chain.clampNow(store.now().UTC()))
 		if err != nil {
 			return err
 		}
