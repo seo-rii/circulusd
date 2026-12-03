@@ -5,8 +5,11 @@ import {
   USER_STATE_MAX_BYTES,
   USER_VALUE_MAX_BYTES,
   assertEncodedSize,
+  assertWithinReceiptWindow,
   compareUtf8,
+  receiptWindowStart,
   semanticCommandDigest,
+  trimToReceiptWindow,
   validatedAuthority,
   validatedBoundedValue,
   validatedDataArray,
@@ -162,14 +165,18 @@ function assertUserState(state: UserAggregateState): void {
   validatedInteger(state.revision, "state.revision", 0);
   validatedInteger(state.eventSequence, "state.eventSequence", 0);
   if (
-    state.revision !== state.eventSequence ||
-    state.commandReceipts.length !== state.eventSequence
+    state.revision !== state.eventSequence
   ) {
     controlError(
       "FAILED_PRECONDITION",
-      "user revision, eventSequence, and receipt count must agree",
+      "user revision and eventSequence must agree",
     );
   }
+  const firstSequence = receiptWindowStart(
+    state.commandReceipts.length,
+    state.eventSequence,
+    "user",
+  );
   const commandIds = new Set<string>();
   for (const [index, receipt] of state.commandReceipts.entries()) {
     validatedExactFields(
@@ -185,7 +192,7 @@ function assertUserState(state: UserAggregateState): void {
     }
     commandIds.add(commandId);
     validatedDigest(receipt.commandDigest, `receipt[${index}].commandDigest`);
-    if (receipt.committedSequence !== index + 1) {
+    if (receipt.committedSequence !== firstSequence + index) {
       controlError("FAILED_PRECONDITION", "user receipt sequence is not contiguous");
     }
     const outcome = validatedExactFields(
@@ -412,6 +419,12 @@ export async function applyUserCommand(
       replayed: true,
     };
   }
+  assertWithinReceiptWindow(
+    commandId,
+    expectedRevision,
+    state.eventSequence,
+    state.commandReceipts.length,
+  );
   if (expectedRevision !== state.revision) {
     controlError(
       "CONFLICT",
@@ -446,6 +459,7 @@ export async function applyUserCommand(
     committedSequence: next.eventSequence,
     outcome,
   });
+  trimToReceiptWindow(next.commandReceipts);
   assertEncodedSize(next, "next state", USER_STATE_MAX_BYTES, "RESOURCE_EXHAUSTED");
   assertUserState(next);
   return { state: next, outcome: structuredClone(outcome), commandDigest, replayed: false };
