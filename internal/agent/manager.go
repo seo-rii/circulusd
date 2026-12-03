@@ -117,11 +117,11 @@ type Manager struct {
 	pendingSessions     map[identity.ID]*launchPending
 	pendingScopes       map[string]*launchPending
 	pendingStops        map[shardProcessKey]*stopPending
+	stopTimeout         time.Duration
 	retryShardIDs       map[string]string
 	nextShardSequence   uint64
 	nextShardGeneration ShardGeneration
 	closed              bool
-	stopTimeout         time.Duration
 }
 
 func NewManager(launcher Launcher, limits Limits) (*Manager, error) {
@@ -149,10 +149,10 @@ func NewManager(launcher Launcher, limits Limits) (*Manager, error) {
 		pendingSessions:     make(map[identity.ID]*launchPending),
 		pendingScopes:       make(map[string]*launchPending),
 		pendingStops:        make(map[shardProcessKey]*stopPending),
+		stopTimeout:         defaultManagerStopTimeout,
 		retryShardIDs:       make(map[string]string),
 		nextShardSequence:   1,
 		nextShardGeneration: 1,
-		stopTimeout:         defaultManagerStopTimeout,
 	}, nil
 }
 
