@@ -34,13 +34,13 @@ const (
 	ingressSchemaDigest = "sha256:6365dfa4e6e73b349508a46688cfcaacdeacece11cd11ed2d7f3e40af49ad3ee"
 
 	hostProtocol     = "circulus.v1alpha1"
-	hostSchemaDigest = "sha256:ae30369d3e9783d2ebdea73c4654faccac5762d7f76895b781f03748a0fcc773"
+	hostSchemaDigest = "sha256:3acc897d4ebb70ddbd37e87d4ff84cc9c5ba37a9bd2068516fcf5f67ae9d57cc"
 
 	dispatchStartIngressPath         = "/circulusd/state/v1/session-dispatch-start:claim"
 	dispatchStartIngressContentType  = "application/vnd.circulusd.state-dispatch-start-ingress+cbor"
 	dispatchStartIngressProtocol     = "circulus.state-dispatch-start-ingress.v1alpha1"
 	dispatchStartIngressSchemaDigest = "sha256:a86295cc9ad723e50c8729318e4ec4994faa7b4c64c30a718696de8fa6edc724"
-	dispatchStartHostSchemaDigest    = "sha256:aff38a85a2c4aef59f6fba0a28d6db83fea56bb77f3d8ea303e54f0418454ebc"
+	dispatchStartHostSchemaDigest    = "sha256:f1545d2a2d5233a78fecd0927988c80c74e3bc74fb809b269adf3b1db164d392"
 	dispatchStartRequestMACDomain    = "circulusd.state-dispatch-start-ingress.request.v1"
 	dispatchStartResponseMACDomain   = "circulusd.state-dispatch-start-ingress.response.v1"
 

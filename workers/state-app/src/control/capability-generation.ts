@@ -2,7 +2,10 @@ import { controlError } from "./errors.ts";
 import {
   GENERATION_STATE_MAX_BYTES,
   assertEncodedSize,
+  assertWithinReceiptWindow,
+  receiptWindowStart,
   semanticCommandDigest,
+  trimToReceiptWindow,
   validatedAuthority,
   validatedDataRecord,
   validatedDigest,
@@ -127,14 +130,19 @@ function assertGenerationState(state: CapabilityGenerationAggregateState): void 
   validatedInteger(state.eventSequence, "state.eventSequence", 0);
   if (
     state.revision !== state.eventSequence ||
-    state.history.length !== state.eventSequence ||
-    state.commandReceipts.length !== state.eventSequence
+    state.history.length !== state.commandReceipts.length
   ) {
     controlError(
       "FAILED_PRECONDITION",
       "generation revision, history, and receipt counts must agree",
     );
   }
+  // Every event is one rotation, so history and receipts share one window.
+  const firstSequence = receiptWindowStart(
+    state.commandReceipts.length,
+    state.eventSequence,
+    "generation",
+  );
   let expectedGeneration = state.currentGeneration - state.history.length + 1;
   let previousTimestamp = -1;
   for (const [index, candidate] of state.history.entries()) {
@@ -187,7 +195,7 @@ function assertGenerationState(state: CapabilityGenerationAggregateState): void 
     }
     commandIds.add(commandId);
     validatedDigest(receipt.commandDigest, `receipt[${index}].commandDigest`);
-    if (receipt.committedSequence !== index + 1) {
+    if (receipt.committedSequence !== firstSequence + index) {
       controlError("FAILED_PRECONDITION", "generation receipt sequence is not contiguous");
     }
     const outcomeField = `receipt[${index}].outcome`;
@@ -373,6 +381,12 @@ export async function applyCapabilityGenerationCommand(
       replayed: true,
     };
   }
+  assertWithinReceiptWindow(
+    commandId,
+    expectedRevision,
+    state.eventSequence,
+    state.commandReceipts.length,
+  );
   if (expectedRevision !== state.revision) {
     controlError(
       "CONFLICT",
@@ -414,6 +428,8 @@ export async function applyCapabilityGenerationCommand(
     committedSequence: next.eventSequence,
     outcome,
   });
+  trimToReceiptWindow(next.history);
+  trimToReceiptWindow(next.commandReceipts);
   assertEncodedSize(
     next,
     "next state",

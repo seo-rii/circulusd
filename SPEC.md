@@ -1652,6 +1652,8 @@ tenant / scope / extensionId / schemaVersion / stateGeneration
 
 Extension JavaScript 전역 변수는 ephemeral state다. 재시작 후 유지해야 하는 값만 ExtensionState API를 통해 저장한다.
 
+User, ExtensionState, CapabilityGeneration DO는 command 멱등 receipt를 최근 256개(현재 `eventSequence`에서 끝나는 window)만 보관한다. CapabilityGeneration의 rotation history도 같은 window를 쓴다. 따라서 state는 command 수에 따라 자라지 않는다. receipt가 window 밖에 있었을 command(`expectedRevision`이 window 시작보다 앞선 command)의 재시도는 commit 여부를 더 이상 답할 수 없으므로 Audit의 prune된 command와 같이 `FAILED_PRECONDITION`으로 거부한다. window 도입 전에 저장된, 모든 receipt를 가진 state는 그대로 load되고 다음 command에서 window로 줄어든다.
+
 ### 15.7 ACL과 quota
 
 최소 role:

@@ -9,7 +9,10 @@ import {
   EXTENSION_STATE_MAX_BYTES,
   EXTENSION_VALUE_MAX_BYTES,
   assertEncodedSize,
+  assertWithinReceiptWindow,
+  receiptWindowStart,
   semanticCommandDigest,
+  trimToReceiptWindow,
   validatedAuthority,
   validatedBoundedValue,
   validatedDataRecord,
@@ -149,14 +152,18 @@ function assertExtensionState(state: ExtensionStateAggregateState): void {
   validatedInteger(state.revision, "state.revision", 0);
   validatedInteger(state.eventSequence, "state.eventSequence", 0);
   if (
-    state.revision !== state.eventSequence ||
-    state.commandReceipts.length !== state.eventSequence
+    state.revision !== state.eventSequence
   ) {
     controlError(
       "FAILED_PRECONDITION",
-      "extension revision, eventSequence, and receipt count must agree",
+      "extension revision and eventSequence must agree",
     );
   }
+  const firstSequence = receiptWindowStart(
+    state.commandReceipts.length,
+    state.eventSequence,
+    "extension",
+  );
   const commandIds = new Set<string>();
   for (const [index, receipt] of state.commandReceipts.entries()) {
     validatedExactFields(
@@ -172,7 +179,7 @@ function assertExtensionState(state: ExtensionStateAggregateState): void {
     }
     commandIds.add(commandId);
     validatedDigest(receipt.commandDigest, `receipt[${index}].commandDigest`);
-    if (receipt.committedSequence !== index + 1) {
+    if (receipt.committedSequence !== firstSequence + index) {
       controlError("FAILED_PRECONDITION", "extension receipt sequence is not contiguous");
     }
     const outcome = validatedExactFields(
@@ -447,6 +454,12 @@ export async function applyExtensionStateCommand(
       replayed: true,
     };
   }
+  assertWithinReceiptWindow(
+    commandId,
+    expectedRevision,
+    state.eventSequence,
+    state.commandReceipts.length,
+  );
   if (expectedRevision !== state.revision) {
     controlError(
       "CONFLICT",
@@ -472,6 +485,7 @@ export async function applyExtensionStateCommand(
     committedSequence: next.eventSequence,
     outcome,
   });
+  trimToReceiptWindow(next.commandReceipts);
   assertEncodedSize(
     next,
     "next state",
