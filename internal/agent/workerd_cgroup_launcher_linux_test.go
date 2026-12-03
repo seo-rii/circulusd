@@ -1257,3 +1257,47 @@ func TestWorkerdCgroupLauncherStopEndsGraceWhenLeaderExitsOnTERM(t *testing.T) {
 	}
 	closeWorkerdCgroupIntegratedLauncher(t, launcher, nil)
 }
+
+func TestWorkerdCgroupLauncherKillsAGenerationThatNeverBecameReadyWithoutGrace(t *testing.T) {
+	const pid = 20_032
+	const grace = 10 * time.Second
+	_, backend, cgroups := newWorkerdCgroupLauncherController(t)
+	capture := newFakeWorkerdIdentityCapture()
+	process := newFakeWorkerdProcess(pid, true)
+	backend.killHook = func() { process.finishGroup(nil) }
+	inner := &recordingWorkerdStarter{processes: []*fakeWorkerdProcess{process}}
+	content := []byte("verified-cgroup-workerd-inode")
+	executablePath := t.TempDir() + "/workerd"
+	if err := os.WriteFile(executablePath, content, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(content)
+	launcher, err := newWorkerdProcessLauncherWithCgroup(WorkerdLauncherConfig{
+		ExecutablePath: executablePath, ExecutableDigest: fmt.Sprintf("sha256:%x", digest),
+		ReadinessTimeout: time.Second, StopGracePeriod: grace,
+		OutputLimitBytes: 1024, HistoryCapacity: 128,
+		ReadinessProbe: WorkerdReadinessProbeFunc(func(context.Context, WorkerdProcessInfo) error {
+			return errors.New("test: readiness endpoint refused")
+		}),
+	}, &cgroupObservingWorkerdStarter{backend: backend, inner: inner}, unix.MemfdCreate, cgroups, capture.capture)
+	if err != nil {
+		t.Fatalf("newWorkerdProcessLauncherWithCgroup() error = %v", err)
+	}
+	started := time.Now()
+	handle, err := launcher.Ensure(context.Background(), WorkerdEnsureRequest{AgentInstanceID: workerdTestAgentInstanceID(0),
+		ShardID: "cgroup-never-ready", ShardGeneration: 1,
+	})
+	if handle != nil || !errors.Is(err, ErrWorkerdNotReady) {
+		t.Fatalf("Ensure() = %v, %v; want ErrWorkerdNotReady", handle, err)
+	}
+	if elapsed := time.Since(started); elapsed >= grace/2 {
+		t.Fatalf("Ensure() took %v to clean up a generation that never served, want well under the %v grace", elapsed, grace)
+	}
+	if _, signals := capture.capturedForPID(pid).backend.sentSignals(); len(signals) != 0 {
+		t.Fatalf("pidfd signals = %v, want none before cgroup.kill", signals)
+	}
+	if backend.killCallCount() != 1 {
+		t.Fatalf("cgroup.kill calls = %d, want 1", backend.killCallCount())
+	}
+	closeWorkerdCgroupIntegratedLauncher(t, launcher, nil)
+}

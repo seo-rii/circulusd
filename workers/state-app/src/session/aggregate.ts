@@ -36,6 +36,7 @@ import {
   SESSION_STATE_MAX_ENCODED_ITEMS,
   SESSION_CAPACITY_RESERVE_UNIT_BYTES,
   SESSION_CAPACITY_RESERVE_UNIT_ITEMS,
+  SESSION_ACTIVE_TURN_PROGRESS_RESERVE_UNITS,
   SESSION_DISPATCH_START_GRACE_MS,
   SESSION_TURN_INPUT_DIGEST_DOMAIN,
   SESSION_TURN_INPUT_DIGEST_SCHEMA_VERSION,
@@ -239,9 +240,13 @@ function sessionCapacity(state: SessionAggregateState) {
   };
 }
 
-export function assertSessionCapacity(previous: SessionAggregateState, next: SessionAggregateState): void {
+export function assertSessionCapacity(previous: SessionAggregateState, next: SessionAggregateState, extraUnits = 0): void {
   const candidate = sessionCapacity(next);
-  if (candidate.bytes <= SESSION_STATE_MAX_ENCODED_BYTES && candidate.items <= SESSION_STATE_MAX_ENCODED_ITEMS) return;
+  if (candidate.bytes + extraUnits * SESSION_CAPACITY_RESERVE_UNIT_BYTES <= SESSION_STATE_MAX_ENCODED_BYTES &&
+    candidate.items + extraUnits * SESSION_CAPACITY_RESERVE_UNIT_ITEMS <= SESSION_STATE_MAX_ENCODED_ITEMS) return;
+  if (extraUnits > 0) {
+    sessionError("FAILED_PRECONDITION", "a queued turn would take the capacity the active turn needs to progress");
+  }
   const before = sessionCapacity(previous);
   // Old deployments did not reserve every pending completion. Permit draining an
   // already overcommitted legacy state, but never add new work to that deficit.
@@ -2446,6 +2451,9 @@ async function applySessionCoreCommand(
   brokerFinalize?: Parameters<SessionBrokerCoreApply>[1],
 ): Promise<ApplySessionCommandResult> {
   await validateSessionState(state);
+  if (command === null || typeof command !== "object" || Array.isArray(command)) {
+    sessionError("INVALID_ARGUMENT", "command must be an object");
+  }
   if (brokerFinalize === undefined && state.broker !== undefined &&
     (command.kind === "commit_engine_step" || "effectId" in command)) {
     sessionError("FAILED_PRECONDITION", "broker-owned Session boundaries require a persisted broker proof");
@@ -3196,12 +3204,16 @@ async function applySessionCoreCommand(
       next.knownTurnIds.push(turnId);
       const activated = next.activeTurn === null;
       if (activated) {
+        // Under a trusted lease policy the lease is granted here from trusted
+        // time, exactly as at promotion. The command's lease is the admission
+        // record only: its caller must not choose how long the turn may run
+        // without a renewal.
         const policy = context?.turnLeasePolicy;
         const wallClockDeadline = policy === undefined ? undefined : verificationTime + policy.maxTurnWallClockMs;
         next.activeTurn = {
           ...queuedTurn,
-          ...(wallClockDeadline === undefined ? {} : {
-            leaseExpiresAt: Math.min(leaseExpiresAt, wallClockDeadline), wallClockDeadline,
+          ...(policy === undefined || wallClockDeadline === undefined ? {} : {
+            leaseExpiresAt: Math.min(verificationTime + policy.turnLeaseTTLms, wallClockDeadline), wallClockDeadline,
           }),
           status: "active",
           abortRequested: false,
@@ -3715,6 +3727,20 @@ async function applySessionCoreCommand(
         sessionError(
           "FAILED_PRECONDITION",
           "dispatch start claim does not match the durable dispatch permit",
+        );
+      }
+      // The command fence was checked against the current generations above.
+      // The permit it claims must also have been issued under them: a rotation
+      // after dispatch revokes an unclaimed permit, as for a replayed one.
+      if (
+        lastDispatch.turnLeaseGeneration !== active.turnLeaseGeneration ||
+        lastDispatch.placementGeneration !== next.placementGeneration ||
+        lastDispatch.sandboxGeneration !== next.sandboxGeneration ||
+        lastDispatch.authorizationGeneration !== next.authorizationGeneration
+      ) {
+        sessionError(
+          "STALE_GENERATION",
+          "a dispatch permit cannot be claimed across a generation rotation",
         );
       }
       if (next.eventSequence === Number.MAX_SAFE_INTEGER) {
@@ -4303,6 +4329,19 @@ async function applySessionCoreCommand(
       if (nextLeaseExpiresAt <= verificationTime) {
         sessionError("FAILED_PRECONDITION", "the rotated turn lease must expire in the future");
       }
+      // A rotation hands the lease on under the same rules as a renewal: it
+      // does not revive an expired lease, does not grant an aborting turn new
+      // authority, and stays within one trusted TTL of host time.
+      if (verificationTime >= active.leaseExpiresAt) {
+        sessionError("FAILED_PRECONDITION", "turn lease has expired");
+      }
+      if (active.abortRequested) {
+        sessionError("FAILED_PRECONDITION", "turn abort blocks a lease rotation");
+      }
+      const policy = context?.turnLeasePolicy;
+      if (policy !== undefined && nextLeaseExpiresAt > verificationTime + policy.turnLeaseTTLms) {
+        sessionError("FAILED_PRECONDITION", "the rotated turn lease exceeds the trusted lease TTL");
+      }
       if (active.wallClockDeadline !== undefined && nextLeaseExpiresAt > active.wallClockDeadline) {
         sessionError("FAILED_PRECONDITION", "the rotated turn lease exceeds the turn wall-clock deadline");
       }
@@ -4695,6 +4734,15 @@ async function applySessionCoreCommand(
     committedEventSequence: next.eventSequence,
     outcome: structuredClone(outcome),
   });
+  // A command that only queues or cancels a waiting turn leaves the active turn
+  // exactly where its engine grant found it. The grant is bound to the event
+  // sequence to detect a change to that turn, so it moves with this command
+  // instead of being dropped as stale.
+  const engineGrant = next.broker?.engineGrant;
+  if (engineGrant !== null && engineGrant !== undefined && engineGrant.expectedEventSequence === state.eventSequence &&
+    (outcome.kind === "queued_turn_cancelled" || (outcome.kind === "turn_enqueued" && !outcome.activated))) {
+    engineGrant.expectedEventSequence = next.eventSequence;
+  }
   reconcileSessionBrokerState(next);
   if (brokerFinalize !== undefined) await brokerFinalize(next, outcome, ingestedPayloads);
   const beforeCompactionReferences = sessionReferencedBlobDigests(next);
@@ -4707,7 +4755,10 @@ async function applySessionCoreCommand(
     }
   }
   await validateSessionState(next);
-  assertSessionCapacity(state, next);
+  // A turn queued behind a live turn must not take the capacity that turn
+  // needs for its next steps: the queue drains only when it finishes.
+  assertSessionCapacity(state, next, outcome.kind === "turn_enqueued" && !outcome.activated &&
+    next.activeTurn !== null && !next.activeTurn.abortRequested ? SESSION_ACTIVE_TURN_PROGRESS_RESERVE_UNITS : 0);
   // Archive ownership is persisted by the host before hot references are pruned.
   // Include new payloads even if this same transition moves them into history.
   const referencedBlobs = sessionReferencedBlobDigests(next);

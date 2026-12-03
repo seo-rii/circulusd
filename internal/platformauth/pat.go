@@ -20,6 +20,7 @@ import (
 
 // PATAuthenticator is implemented by auth.PATService. Authentication includes
 // its atomic credential-version check and audit-outbox commit before returning.
+// Authenticator reduces its errors with classify.
 type PATAuthenticator interface {
 	Authenticate(context.Context, string, string) (auth.PATPrincipal, error)
 }
@@ -100,7 +101,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, request *http.Request)
 	clear(raw)
 	principal, err := a.pat.Authenticate(ctx, token, scope)
 	if err != nil {
-		return publicsession.Principal{}, auth.ErrInvalidCredential
+		return publicsession.Principal{}, classify(ctx, err)
 	}
 	if _, err := identity.Parse(identity.Tenant, principal.TenantID); err != nil {
 		return publicsession.Principal{}, auth.ErrInvalidCredential
@@ -112,6 +113,26 @@ func (a *Authenticator) Authenticate(ctx context.Context, request *http.Request)
 		return publicsession.Principal{}, auth.ErrInvalidCredential
 	}
 	return publicsession.Principal{TenantID: principal.TenantID, SubjectID: principal.UserID}, nil
+}
+
+// classify reduces a PAT service error to the classes the public handler
+// distinguishes, without passing any dependency detail through. A token that
+// is unknown, expired or revoked is an invalid credential (401). A valid token
+// that lacks the operation's scope is a denial (403). Anything else means the
+// credential could not be checked (store failure, contention): reporting that
+// as an invalid credential tells a client to discard a good token.
+func classify(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	switch {
+	case errors.Is(err, auth.ErrInsufficientScope):
+		return publicsession.ErrAccessDenied
+	case errors.Is(err, auth.ErrInvalidCredential), errors.Is(err, auth.ErrCredentialExpired), errors.Is(err, auth.ErrCredentialRevoked):
+		return auth.ErrInvalidCredential
+	default:
+		return publicsession.ErrRepositoryFailure
+	}
 }
 
 func validScope(scope string) bool {

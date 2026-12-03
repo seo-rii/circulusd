@@ -113,6 +113,29 @@ describe("signed immutable Pi genesis runtime mapping composition", () => {
     ]) await expect(piGenesisRuntimeArtifactDigest(value as PiGenesisRuntimeDefinition)).rejects.toThrow();
   });
 
+  it("reads module byte views through the intrinsic accessors, as the execution composition does", async () => {
+    const definition = await runtime();
+    const main = definition.modules[0]!;
+    const shared = new Uint8Array(new SharedArrayBuffer(main.bytes.byteLength));
+    shared.set(main.bytes);
+    // An own property must not make shared memory look like an owned buffer.
+    Object.defineProperty(shared, "buffer", { value: new ArrayBuffer(main.bytes.byteLength) });
+    await expect(piGenesisRuntimeArtifactDigest({ ...definition, modules: [{ ...main, bytes: shared }, definition.modules[1]!] }))
+      .rejects.toMatchObject({ code: "INVALID_CONFIGURATION", message: "Pi genesis runtime is invalid or unverified" });
+  });
+
+  it("reports every invalid runtime definition with the composition's own error", async () => {
+    const definition = await runtime();
+    for (const value of [
+      { ...definition, runtimeRevisionDigest: "sha256:not-a-digest" },
+      { ...definition, extra: true },
+      { ...definition, modules: [{ ...definition.modules[0]!, digest: "md5:0" }, definition.modules[1]!] },
+    ]) {
+      await expect(piGenesisRuntimeArtifactDigest(value as PiGenesisRuntimeDefinition))
+        .rejects.toMatchObject({ code: "INVALID_CONFIGURATION", message: "Pi genesis runtime is invalid or unverified" });
+    }
+  });
+
   it("connects real Ed25519 verification, actual Pi Loader bytes and HTTP to identical Go golden output and cold restore", async () => {
     const semantic = (decodeGenesisWire(fromHex(wireFixture.requestCBORHex), MAXIMUM_REQUEST_BYTES) as { body: PiGenesisRequest }).body;
     const definition = await runtime(semantic.runtime.runtimeRevisionDigest), mapping = await signedMapping(definition);

@@ -136,9 +136,13 @@ func validNativeSessionOperation(operation NativeSessionOperation) bool {
 }
 
 // Reconcile reads authenticated Session and native terminal facts internally.
-// Absence or unsupported recovery retains the reservation; only an exact
-// successful terminal receipt or dispatchAttempt=0 failed recovery can change
-// accounting. It never invokes a provider or mutates the canonical effect.
+// Absence of a Session settlement retains the reservation. A dispatchAttempt=0
+// failed recovery releases it, and an exact successful terminal receipt
+// consumes it with the verified usage. Any other Session settlement is final
+// but proves no usage (a failure after dispatch, an interruption, an error
+// settlement): it consumes the whole reservation, which never undercounts what
+// the provider may have used, and ends the reservation's outstanding charge.
+// It never invokes a provider or mutates the canonical effect.
 func (bridge *NativeSessionQuotaBridge) Reconcile(ctx context.Context, request QuotaRequest, operation NativeSessionOperation) (NativeSessionQuotaReceipt, error) {
 	if err := bridge.ready(ctx); err != nil {
 		return NativeSessionQuotaReceipt{}, err
@@ -185,6 +189,9 @@ func (bridge *NativeSessionQuotaBridge) Reconcile(ctx context.Context, request Q
 			if err := bridge.readSuccessfulTerminal(ctx, request, *settlement, &record); err != nil {
 				return NativeSessionQuotaReceipt{}, err
 			}
+		} else {
+			record.Receipt.Disposition = QuotaDispositionConsume
+			record.Receipt.Usage = Usage{InputTokens: request.ContextTokens, OutputTokens: request.OutputTokens}
 		}
 	}
 	record.Receipt.WitnessDigest, err = nativeSessionQuotaDigest(record, bridge.factory.stateOptions())
@@ -200,8 +207,12 @@ func (bridge *NativeSessionQuotaBridge) Reconcile(ctx context.Context, request Q
 			if reflect.DeepEqual(previous, record) {
 				return previous.Receipt, nil
 			}
+			// A hold recorded for this same Session settlement by an earlier
+			// build becomes final; any other settlement must be newer.
+			sameSettlement := previous.Found && previous.SessionReceiptDigest == record.SessionReceiptDigest &&
+				previous.Receipt.SessionEventSequence == record.Receipt.SessionEventSequence
 			if previous.Scope != record.Scope || previous.RouteDigest != record.RouteDigest || previous.Receipt.Disposition != QuotaDispositionHold ||
-				record.Receipt.Disposition == QuotaDispositionHold || (previous.Found && record.Receipt.SessionEventSequence <= previous.Receipt.SessionEventSequence) {
+				record.Receipt.Disposition == QuotaDispositionHold || (previous.Found && !sameSettlement && record.Receipt.SessionEventSequence <= previous.Receipt.SessionEventSequence) {
 				return NativeSessionQuotaReceipt{}, ErrQuotaConflict
 			}
 		}
@@ -369,6 +380,14 @@ func (factory *NativeFactory) validateProjection(record nativeSessionQuotaRecord
 	}
 	switch receipt.Disposition {
 	case QuotaDispositionConsume:
+		if record.Found && record.CommandDigest == (broker.Digest{}) {
+			// A final settlement without a verified result is charged the
+			// whole reservation and carries no provider result.
+			if receipt.Usage != (Usage{InputTokens: request.ContextTokens, OutputTokens: request.OutputTokens}) || receipt.ProviderRequestID != "" || record.ModelResultDigest != (Digest{}) {
+				return errNativeState
+			}
+			break
+		}
 		if !record.Found || receipt.Operation.Kind != broker.OperationSettlement || receipt.DispatchAttempt == 0 || receipt.DispatchAttempt > math.MaxUint32 || receipt.ExternalCommitID.Kind() != identity.Commit || receipt.ResultRef.Kind() != identity.Artifact ||
 			receipt.Usage != (Usage{InputTokens: request.ContextTokens, OutputTokens: request.OutputTokens}) || receipt.ProviderRequestID == "" || uint64(len(receipt.ProviderRequestID)) > factory.configuration.Bounds.MaxProviderRequestIDBytes ||
 			record.CommandDigest == (broker.Digest{}) || record.ModelResultDigest == (Digest{}) {

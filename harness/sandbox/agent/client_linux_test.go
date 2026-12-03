@@ -27,7 +27,7 @@ type harnessTransport struct {
 	environment string
 }
 
-func newHarnessTransport(t *testing.T) *harnessTransport {
+func newHarnessTransport(t *testing.T, configure ...func(*sandboxd.Config)) *harnessTransport {
 	t.Helper()
 	root, err := os.MkdirTemp("", "circulusd-harness-rpc-")
 	if err != nil {
@@ -44,7 +44,11 @@ func newHarnessTransport(t *testing.T) *harnessTransport {
 	}
 	fixture := &harnessTransport{runner: sandboxd.NewFakeRunner(), nonce: bytes.Repeat([]byte{0x5a}, 32)}
 	fixture.inst = &instance{ID: "sandbox-harness", Generation: 7, ServerUID: uint32(os.Geteuid()), SocketPath: filepath.Join(root, "control.sock"), done: make(chan struct{})}
-	supervisor, err := sandboxd.NewSupervisor(sandboxd.Config{Authority: sandboxd.LaunchAuthority{SandboxID: fixture.inst.ID, Generation: fixture.inst.Generation}, WorkspaceRoot: workspace, Commands: map[string]string{pythonCommand: "/bin/echo"}, Runner: fixture.runner, ReplayLimitBytes: 1 << 20, ReplayLimitEvents: 128, SubscriberBuffer: 16, ReadChunkBytes: 4096})
+	supervisorConfig := sandboxd.Config{Authority: sandboxd.LaunchAuthority{SandboxID: fixture.inst.ID, Generation: fixture.inst.Generation}, WorkspaceRoot: workspace, Commands: map[string]string{pythonCommand: "/bin/echo"}, Runner: fixture.runner, ReplayLimitBytes: 1 << 20, ReplayLimitEvents: 128, SubscriberBuffer: 16, ReadChunkBytes: 4096}
+	for _, apply := range configure {
+		apply(&supervisorConfig)
+	}
+	supervisor, err := sandboxd.NewSupervisor(supervisorConfig)
 	if err != nil {
 		t.Fatal(err)
 	}

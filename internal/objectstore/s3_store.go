@@ -27,6 +27,7 @@ var (
 	ErrUnavailable          = errors.New("objectstore: configured endpoint unavailable")
 	ErrInvalidConfiguration = errors.New("objectstore: invalid S3 configuration")
 	ErrClosed               = errors.New("objectstore: client closed")
+	ErrAccessDenied         = errors.New("objectstore: endpoint rejected the configured credentials")
 	errResponseTooLarge     = errors.New("objectstore: response exceeds limit")
 	s3BucketPattern         = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 	s3RegionPattern         = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -112,9 +113,19 @@ func NewS3Store(options S3StoreOptions) (*S3Store, error) {
 			}
 			address = net.JoinHostPort("127.0.0.1", port)
 		}
-		return dialer.DialContext(ctx, network, address)
+		connection, err := dialer.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &idleDeadlineConn{Conn: connection, timeout: timeout}, nil
 	}
-	httpClient := &http.Client{Transport: &s3BoundedTransport{base: transport, scheme: endpoint.Scheme, host: endpoint.Host, maximum: maximum}, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	// RequestTimeout bounds each phase and every pause in a transfer (see
+	// idleDeadlineConn); the whole exchange may also take as long as moving
+	// the largest object at minimumTransferBytesPerSecond. A single
+	// RequestTimeout for the whole exchange failed every object that could
+	// not move within it, for example 64 MiB in 5 s.
+	exchangeTimeout := timeout + time.Duration(float64(maximum)/minimumTransferBytesPerSecond*float64(time.Second))
+	httpClient := &http.Client{Transport: &s3BoundedTransport{base: transport, scheme: endpoint.Scheme, host: endpoint.Host, maximum: maximum}, Timeout: exchangeTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	client := s3.New(s3.Options{
 		Region: options.Region, BaseEndpoint: aws.String(strings.TrimSuffix(options.Endpoint, "/")), UsePathStyle: true,
 		Credentials: credentials.NewStaticCredentialsProvider(options.AccessKeyID, options.SecretAccessKey, options.SessionToken),
@@ -123,6 +134,35 @@ func NewS3Store(options S3StoreOptions) (*S3Store, error) {
 		RequestChecksumCalculation:  aws.RequestChecksumCalculationWhenRequired, ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	})
 	return &S3Store{client: client, bucket: options.Bucket, maximumObjectBytes: maximum, transport: transport}, nil
+}
+
+// minimumTransferBytesPerSecond is the slowest sustained transfer rate an
+// exchange may have before its overall timeout ends it.
+const minimumTransferBytesPerSecond = 1 << 20
+
+// idleDeadlineConn fails a read or write that makes no progress for timeout,
+// so a stalled peer is detected without bounding how long a transfer that
+// keeps moving may take.
+type idleDeadlineConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (connection *idleDeadlineConn) Read(buffer []byte) (int, error) {
+	if err := connection.Conn.SetReadDeadline(time.Now().Add(connection.timeout)); err != nil {
+		return 0, err
+	}
+	return connection.Conn.Read(buffer)
+}
+
+// Write also extends the read deadline: a pooled connection's transport has
+// a read pending from the time it went idle, and a deadline also applies to
+// pending I/O, so the response to a new request gets a full timeout too.
+func (connection *idleDeadlineConn) Write(buffer []byte) (int, error) {
+	if err := connection.Conn.SetDeadline(time.Now().Add(connection.timeout)); err != nil {
+		return 0, err
+	}
+	return connection.Conn.Write(buffer)
 }
 
 func validS3EndpointHost(host string) bool {
@@ -286,6 +326,8 @@ func s3Error(ctx context.Context, err error, operation string) error {
 	var response *smithyhttp.ResponseError
 	if errors.As(err, &response) {
 		switch response.HTTPStatusCode() {
+		case 401, 403:
+			return ErrAccessDenied
 		case 412, 409:
 			return ErrPreconditionFailed
 		case 404:
