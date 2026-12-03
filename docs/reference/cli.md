@@ -39,13 +39,15 @@ exists only in `_linux.go` files. The other three use
 - **Signals.** The daemons stop on `SIGINT` or `SIGTERM`. `platformd` and
   `platformd-dev` exit `0` only when that shutdown finishes cleanly; if cleanup
   fails (for example their own control socket cannot be removed) they exit
-  `1`. `agentd` and `executord` restore the default signal action after the
-  first signal, so a second `SIGINT` or `SIGTERM` ends a shutdown that hangs
-  and the process dies from that signal instead of returning an exit code.
-- **Help.** `-h` prints flag help and exits `2` for `platformd`,
-  `platformd-dev`, `agentd`, `executord`, `sandboxd` and each `platformctl`
-  subcommand. The other five commands discard flag help and print a one-line
-  error.
+  `1`. `platformd`, `platformd-dev`, `agentd` and `executord` restore the
+  default signal action after the first signal, so a second `SIGINT` or
+  `SIGTERM` ends a shutdown that hangs and the process dies from that signal
+  instead of returning an exit code.
+- **Help.** `-h` prints flag help and exits `0` for `platformd` and
+  `platformd-dev`, and `2` for `agentd`, `executord`, `sandboxd` and each
+  `platformctl` subcommand. The other five commands discard flag help and
+  print a one-line error. `platformd` and `platformd-dev` name a stray
+  positional argument on stderr and exit `2`.
 - **Observation and issuance exit codes.** `objectstore-qualify`,
   `native-storage-cas-observe`, `celld-storage-observe`, `native-owner-observe`
   and `celld-storage-issue` share one convention:
@@ -160,8 +162,10 @@ characters.
 
 **Startup.** `platformd` runs the production state bootstrap
 (`internal/statebootstrap`) with the configuration, release manifest and trust
-roots. The production graph is not composed yet, so this step always ends with
-`platformd: production graph is unavailable` on stderr. The daemon keeps
+roots. The production graph is not composed yet, so a bootstrap that succeeds
+logs `platformd: production state loaded; the production graph is not composed
+yet, serving the control socket only` on stderr, and a bootstrap that fails
+logs `platformd: production graph is unavailable`. Either way the daemon keeps
 running and serves only the control socket. It serves no public API.
 
 **Capabilities.** The control socket reports `control.protocol` as available.
