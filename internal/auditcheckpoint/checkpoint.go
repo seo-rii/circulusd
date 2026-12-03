@@ -227,14 +227,78 @@ func (publisher *Publisher) claims(page authstate.AuditSnapshot) (Claims, error)
 	return claims, nil
 }
 
+// receiptID is the first receipt slot of a checkpoint at sequence. A
+// checkpoint whose claims differ from the one already in that slot (another
+// signer key, or a source or signer identity after an upgrade, at an
+// unchanged head) is published in the slot named by its signing digest, so an
+// idle chain can still be checkpointed by the new identity.
 func receiptID(sequence uint64) string { return fmt.Sprintf("audit-checkpoint.v2/%d", sequence) }
+
+func identityReceiptID(sequence uint64, digest [32]byte) string {
+	return fmt.Sprintf("audit-checkpoint.v2/%d/%x", sequence, digest[:])
+}
+
+// lookupCheckpoint returns the published checkpoint with exactly these claims
+// and the receipt slot a new one with these claims would use. A receipt in the
+// first slot that carries other claims belongs to another identity and is
+// left alone. A receipt that carries these claims, or any receipt in the
+// identity slot, must be the exact verified checkpoint, else
+// ErrCheckpointConflict or ErrInvalidCheckpoint.
+func (publisher *Publisher) lookupCheckpoint(tx celld.Transaction, claims Claims, digest [32]byte) (Checkpoint, bool, string, error) {
+	first := receiptID(claims.HeadSequence)
+	receipt, exists, err := tx.LookupReceipt(first)
+	if err != nil {
+		return Checkpoint{}, false, "", err
+	}
+	if !exists {
+		return Checkpoint{}, false, first, nil
+	}
+	if len(receipt.Response) > MaximumCheckpointBytes || len(receipt.CapabilityClaims) != 0 {
+		return Checkpoint{}, false, "", ErrInvalidCheckpoint
+	}
+	frame, err := decodeFrame(receipt.Response)
+	if err != nil {
+		return Checkpoint{}, false, "", err
+	}
+	if frame.Claims == claims {
+		result, err := publisher.exactReceipt(receipt, claims)
+		return result, err == nil, "", err
+	}
+	slot := identityReceiptID(claims.HeadSequence, digest)
+	receipt, exists, err = tx.LookupReceipt(slot)
+	if err != nil {
+		return Checkpoint{}, false, "", err
+	}
+	if !exists {
+		return Checkpoint{}, false, slot, nil
+	}
+	result, err := publisher.exactReceipt(receipt, claims)
+	return result, err == nil, "", err
+}
+
+func (publisher *Publisher) exactReceipt(receipt celld.StoredReceipt, claims Claims) (Checkpoint, error) {
+	if len(receipt.Response) > MaximumCheckpointBytes || len(receipt.CapabilityClaims) != 0 {
+		return Checkpoint{}, ErrInvalidCheckpoint
+	}
+	result, err := Decode(receipt.Response, publisher.publicKey)
+	if err != nil {
+		return Checkpoint{}, err
+	}
+	if result.Claims != claims || receipt.CommandDigest != celld.Digest(result.SigningDigest) {
+		return Checkpoint{}, ErrCheckpointConflict
+	}
+	return result, nil
+}
 
 func (publisher *Publisher) transact(ctx context.Context, claims Claims, publish *Checkpoint) (Checkpoint, bool, error) {
 	var result Checkpoint
 	var found bool
 	started := 0
 	var complete bool
-	id := receiptID(claims.HeadSequence)
+	_, digest, err := signingPayload(claims)
+	if err != nil {
+		return Checkpoint{}, false, ErrInvalidCheckpoint
+	}
 	token, err := publisher.storage.Transaction(ctx, claims.ObjectID, func(tx celld.Transaction) error {
 		started++
 		result, found, complete = Checkpoint{}, false, false
@@ -247,22 +311,12 @@ func (publisher *Publisher) transact(ctx context.Context, claims Claims, publish
 		if err := verifyAnchor(tx, claims); err != nil {
 			return err
 		}
-		receipt, exists, err := tx.LookupReceipt(id)
+		existing, exists, id, err := publisher.lookupCheckpoint(tx, claims, digest)
 		if err != nil {
 			return err
 		}
 		if exists {
-			if len(receipt.Response) > MaximumCheckpointBytes || len(receipt.CapabilityClaims) != 0 {
-				return ErrInvalidCheckpoint
-			}
-			result, err = Decode(receipt.Response, publisher.publicKey)
-			if err != nil {
-				return err
-			}
-			if result.Claims != claims || receipt.CommandDigest != celld.Digest(result.SigningDigest) {
-				return ErrCheckpointConflict
-			}
-			found = true
+			result, found = existing, true
 		} else if publish != nil {
 			response, err := Encode(*publish)
 			if err != nil {
@@ -345,19 +399,14 @@ func (publisher *Publisher) Truncate(ctx context.Context, checkpoint Checkpoint)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		receipt, exists, err := tx.LookupReceipt(receiptID(claims.HeadSequence))
+		published, exists, _, err := publisher.lookupCheckpoint(tx, claims, checkpoint.SigningDigest)
 		if err != nil {
 			return err
 		}
-		if !exists || len(receipt.Response) > MaximumCheckpointBytes || len(receipt.CapabilityClaims) != 0 {
+		if !exists {
 			return ErrInvalidCheckpoint
 		}
-		published, err := Decode(receipt.Response, publisher.publicKey)
-		if err != nil {
-			return err
-		}
-		if published.Claims != claims || published.SigningDigest != checkpoint.SigningDigest || !bytes.Equal(published.Signature, checkpoint.Signature) ||
-			receipt.CommandDigest != celld.Digest(published.SigningDigest) {
+		if published.SigningDigest != checkpoint.SigningDigest || !bytes.Equal(published.Signature, checkpoint.Signature) {
 			return ErrCheckpointConflict
 		}
 		if err := verifyAnchor(tx, claims); err != nil {

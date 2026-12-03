@@ -238,6 +238,7 @@ type testSigner struct {
 	before        func(context.Context)
 	mutate        func(*SigningResponse)
 	err           error
+	keyID         string // accepted key ID; empty means "audit-key-v1"
 }
 
 func (s *testSigner) ProbeProduction(ctx context.Context, c dependency.ProbeChallenge) (dependency.ProbeResponse, error) {
@@ -253,7 +254,11 @@ func (s *testSigner) SignCheckpoint(ctx context.Context, r SigningRequest) (Sign
 		return SigningResponse{}, s.err
 	}
 	digest, err := SigningDigest(r.CanonicalClaims)
-	if err != nil || digest != r.SigningDigest || r.KeyID != "audit-key-v1" {
+	keyID := s.keyID
+	if keyID == "" {
+		keyID = "audit-key-v1"
+	}
+	if err != nil || digest != r.SigningDigest || r.KeyID != keyID {
 		return SigningResponse{}, testDiagnostic
 	}
 	response := SigningResponse{KeyID: r.KeyID, SigningDigest: digest, Signature: ed25519.Sign(s.private, digest[:])}
@@ -656,6 +661,16 @@ func TestImmutableReceiptCorruptionCannotBeReplaced(t *testing.T) {
 				frame.Receipts[id] = r
 			})
 			result, err := f.publisher.Publish(context.Background())
+			if mode == "claims" {
+				// A validly signed checkpoint with other claims in the first
+				// slot is another identity's (P-11). It stays in place and
+				// this identity publishes in its own slot.
+				if err != nil || Verify(result, f.config.PublicKey) != nil || result.Claims != first.Claims ||
+					f.signer.calls.Load() != 2 || f.source.receiptWrites.Load() != 2 {
+					t.Fatal("checkpoint of another identity blocked publication", err)
+				}
+				return
+			}
 			if err == nil || len(result.Signature) != 0 || f.signer.calls.Load() != 1 || f.source.receiptWrites.Load() != 1 {
 				t.Fatal("corrupt immutable receipt replaced", err)
 			}
