@@ -155,6 +155,12 @@ export function parseSessionBrokerRequest(value: unknown): SessionBrokerRequest 
   if (request.operation === "settle-recovery" && !["failed", "interrupted_unknown"].includes(body.kind as string)) {
     sessionError("INVALID_ARGUMENT", "unknown recovery settlement kind");
   }
+  // The core settle_effect command validates the settlement's fields; the
+  // broker reads its kind first, so it must at least be an object.
+  if (request.operation === "settle" && (body.settlement === null || typeof body.settlement !== "object" || Array.isArray(body.settlement))) {
+    sessionError("INVALID_ARGUMENT", "settlement must be an object");
+  }
+  if (request.operation === "settle-recovery" && body.error === null) sessionError("INVALID_ARGUMENT", "a recovery settlement requires its public error");
   return structuredClone(value) as SessionBrokerRequest;
 }
 
