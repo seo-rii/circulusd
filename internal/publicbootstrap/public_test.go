@@ -3,6 +3,7 @@ package publicbootstrap_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -114,6 +115,7 @@ type state struct {
 	authorizations []sessionevent.AuthorizationRequest
 	reads          []sessionevent.AuthorizedSessionEventPageRequest
 	wait           chan struct{}
+	outage         error
 }
 
 func (source *state) SessionEventReader() dependency.Verified[sessionevent.SessionEventPageReader] {
@@ -130,8 +132,11 @@ func (source *state) Authorize(ctx context.Context, request sessionevent.Authori
 		<-ctx.Done()
 		return sessionevent.AuthorizationPermit{}, ctx.Err()
 	}
+	if source.outage != nil {
+		return sessionevent.AuthorizationPermit{}, source.outage
+	}
 	if request.Principal != source.principal || request.SessionID != source.sessionID {
-		return sessionevent.AuthorizationPermit{}, errors.New("private current ACL diagnostic")
+		return sessionevent.AuthorizationPermit{}, fmt.Errorf("%w: private current ACL diagnostic", sessionevent.ErrAccessDenied)
 	}
 	return sessionevent.AuthorizationPermit{Operation: request.Operation, Principal: request.Principal, SessionID: request.SessionID, AuthorizationGeneration: 7, Proof: sessionevent.OpaqueAuthorizationProof{9}}, nil
 }
@@ -256,7 +261,7 @@ func TestInvalidQualificationFailsBeforeAdmissionFactory(t *testing.T) {
 }
 
 func TestAuthenticationAndCurrentACLFailuresPreventSessionIO(t *testing.T) {
-	for _, scenario := range []string{"invalid-token", "wrong-scope", "other-principal", "audit-failure", "revoked"} {
+	for _, scenario := range []string{"invalid-token", "wrong-scope", "other-principal", "acl-outage", "audit-failure", "revoked"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newFixture(t)
 			graph, err := publicbootstrap.New(context.Background(), f.config)
@@ -274,6 +279,10 @@ func TestAuthenticationAndCurrentACLFailuresPreventSessionIO(t *testing.T) {
 			case "other-principal":
 				token, _, err = f.pat.Issue(context.Background(), f.state.principal.TenantID, identifier(t, identity.Subject), []string{"turns:create"}, time.Hour)
 				want = http.StatusForbidden
+			case "acl-outage":
+				// The ACL source could not decide: not a denial (P-7).
+				f.state.outage = errors.New("private ACL source outage")
+				want = http.StatusInternalServerError
 			case "audit-failure":
 				f.store.err = errors.New("private audit storage diagnostic")
 			case "revoked":
