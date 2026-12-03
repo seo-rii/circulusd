@@ -1,6 +1,6 @@
 // Package audit defines the durable audit-sink conformance gate. It enumerates
 // the audit-record integrity properties a provisioned production audit sink must
-// prove (SPEC §48.4: a monotonic sequence is MUST, and a hash chain plus periodic
+// prove (SPEC §48.3: a monotonic sequence is MUST, and a hash chain plus periodic
 // signed checkpoint are the production integrity requirement), and produces one
 // conformance Result per property.
 //
@@ -44,13 +44,13 @@ func RequiredChecks() []Check {
 		{
 			ID:          "durable-chain",
 			Component:   "audit.durable-chain",
-			Reference:   "SPEC §48.4",
+			Reference:   "SPEC §48.3",
 			Description: "audit records form a durable, append-only, monotonic hash chain so a removed or reordered record is detectable",
 		},
 		{
 			ID:          "signed-checkpoint",
 			Component:   "audit.signed-checkpoint",
-			Reference:   "SPEC §48.4",
+			Reference:   "SPEC §48.3",
 			Description: "a periodic signed checkpoint over the audit chain is emitted and verifies against the sink signing identity",
 		},
 	}
