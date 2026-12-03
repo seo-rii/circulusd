@@ -3460,6 +3460,7 @@ provider가 durable request ID와 fetch semantics를 제공하면 `providerReque
 ### 28.4 Native admission state 보존
 
 - native quota limit은 tenant/user별 outstanding reservation 합의 상한이다. Session projection이 release 또는 consume한 reservation은 합에서 빠지므로 누적 예산이 아니다. 추론된 기본 예산이나 무제한 quota는 두지 않는다.
+- Session projection은 Session settlement가 없으면 held, dispatchAttempt 0의 failed recovery settlement면 release, 검증된 성공 terminal이면 그 usage로 consume이다. 그 밖의 settlement(dispatch 뒤 실패, interrupted, error settlement)는 final이지만 사용량을 증명하지 못하므로 reservation 전체를 consume한 것으로 기록한다. provider가 썼을 수 있는 양을 적게 세지 않으면서, 나중에 이를 정산할 경로가 없는 reservation이 outstanding으로 영구히 남지 않게 한다. 이전 build가 같은 settlement에 대해 기록한 held projection은 같은 settlement를 다시 Reconcile하면 consume으로 바뀐다.
 - invocation의 grant, reservation, projection은 그 invocation을 가리키는 모든 grant가 settled retention(기본 1시간, 최대 7일) 이상 전에 만료됐고, reservation이 있으면 그 projection이 final(release 또는 consume)일 때 함께 정리한다. held이거나 projection이 없는 reservation은 grant와 함께 남고 outstanding으로 계속 계산된다. retention 동안 settled reservation은 Admit replay, reservation 조회, Reconcile replay로 읽을 수 있다.
 - fence는 어떤 grant도 가리키지 않고, 마지막 기록 뒤 grant 최대 수명(24시간)과 settled retention을 합한 시간이 지난 경우에만 제거한다.
 - native state schema는 v3이며 exact v1/v2 state를 읽을 수 있다.
