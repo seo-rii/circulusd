@@ -45,6 +45,12 @@ export const AUDIT_CHECKPOINT_EVENT_TYPE = "audit.checkpoint";
 export const AUDIT_PRUNE_EVENT_TYPE = "audit.prune";
 /** Ordinary appends may not use this event type prefix. */
 const AUDIT_RESERVED_EVENT_TYPE_PREFIX = "audit.";
+/**
+ * How far past the cell's trusted time an event timestamp may lie, for callers
+ * whose clock runs ahead of the host. The timestamp is the caller's claim: the
+ * chain is ordered by sequence, so timestamps need not increase.
+ */
+export const AUDIT_EVENT_FUTURE_TOLERANCE_MS = 5 * 60_000;
 const ED25519_PUBLIC_KEY_BYTES = 32;
 const ED25519_SIGNATURE_BYTES = 64;
 
@@ -549,7 +555,6 @@ export interface AuditAppendHead {
   readonly tenantId: string;
   readonly sequence: number;
   readonly headHash: Digest;
-  readonly previousTimestamp: number | null;
   readonly retentionThroughSequence: number;
 }
 
@@ -603,7 +608,6 @@ export async function validateAuditEntryReceipt(
   tenantId: string,
   expectedSequence: number,
   expectedPreviousHash: Digest,
-  previousTimestamp: number | null,
   entry: AuditEntry,
   receipt: ControlCommandReceipt<AuditCommandOutcome>,
 ): Promise<void> {
@@ -627,9 +631,6 @@ export async function validateAuditEntryReceipt(
     `audit entry ${expectedSequence}.event`,
     null,
   );
-  if (previousTimestamp !== null && event.timestamp < previousTimestamp) {
-    controlError("FAILED_PRECONDITION", "audit timestamps must not decrease");
-  }
 
   validatedExactFields(
     receipt,
@@ -733,7 +734,6 @@ function assertAuditStateShape(state: AuditAggregateState): void {
     controlError("FAILED_PRECONDITION", "audit sequence, entries, and receipts must agree");
   }
   let expectedPreviousHash = retention.throughHash;
-  let previousTimestamp = -1;
   let latestPrune: Extract<AuditMaintenanceRecord, { kind: "prune" }> | null = null;
   for (const [index, entry] of state.entries.entries()) {
     validatedExactFields(
@@ -751,14 +751,7 @@ function assertAuditStateShape(state: AuditAggregateState): void {
     if (entry.previousHash !== expectedPreviousHash) {
       controlError("FAILED_PRECONDITION", "audit previousHash chain is broken");
     }
-    const validatedEvent = validatedAuditEvent(
-      entry.event,
-      `state.entries[${index}].event`,
-      null,
-    );
-    if (validatedEvent.timestamp < previousTimestamp) {
-      controlError("FAILED_PRECONDITION", "audit timestamps must not decrease");
-    }
+    validatedAuditEvent(entry.event, `state.entries[${index}].event`, null);
     const maintenance = auditMaintenanceRecord(entry);
     if (maintenance?.kind === "prune") {
       latestPrune = maintenance;
@@ -770,7 +763,6 @@ function assertAuditStateShape(state: AuditAggregateState): void {
     ) {
       controlError("FAILED_PRECONDITION", "audit checkpoint disagrees with the chain");
     }
-    previousTimestamp = validatedEvent.timestamp;
     expectedPreviousHash = entry.hash;
   }
   if (
@@ -847,7 +839,6 @@ export async function validateAuditState(state: AuditAggregateState): Promise<vo
   assertAuditStateShape(state);
   const base = state.retention.throughSequence;
   let expectedPreviousHash = state.retention.throughHash;
-  let previousTimestamp: number | null = null;
   for (const [index, entry] of state.entries.entries()) {
     const receipt = state.commandReceipts[index];
     if (receipt === undefined) {
@@ -860,12 +851,10 @@ export async function validateAuditState(state: AuditAggregateState): Promise<vo
       state.tenantId,
       base + index + 1,
       expectedPreviousHash,
-      previousTimestamp,
       entry,
       receipt,
     );
     expectedPreviousHash = entry.hash;
-    previousTimestamp = entry.event.timestamp;
   }
   if (state.headHash !== expectedPreviousHash) {
     controlError("FAILED_PRECONDITION", "audit head hash is invalid");
@@ -954,10 +943,16 @@ function maintenanceEvent(
   );
 }
 
+/**
+ * trustedTime is the host's transaction time. Authority validity, the future
+ * bound of an event timestamp and the timestamp of a checkpoint or prune entry
+ * use it; command.now stays validated and is used only without a host.
+ */
 export async function prepareAuditCommand(
   tenantId: string,
   command: AuditCommand,
   trust: AuditCheckpointTrust,
+  trustedTime?: number,
 ): Promise<PreparedAuditCommand> {
   const commandRecord = validatedDataRecord(command, "command");
   const kind = commandRecord.kind;
@@ -985,7 +980,8 @@ export async function prepareAuditCommand(
     "command.expectedSequence",
     0,
   );
-  const now = validatedInteger(commandRecord.now, "command.now", 0);
+  const commandNow = validatedInteger(commandRecord.now, "command.now", 0);
+  const now = trustedTime ?? commandNow;
   const authority = validatedAuthority(
     commandRecord.authority,
     { tenantId, subjectKind: "tenant", subjectId: tenantId },
@@ -998,7 +994,11 @@ export async function prepareAuditCommand(
   );
 
   if (kind === "append_audit_event") {
-    const event = validatedAuditEvent(commandRecord.event, "command.event", now);
+    const event = validatedAuditEvent(
+      commandRecord.event,
+      "command.event",
+      now + AUDIT_EVENT_FUTURE_TOLERANCE_MS,
+    );
     if (event.actorUserId !== authority.actorUserId) {
       controlError("PERMISSION_DENIED", "audit actor must match the authenticated actor");
     }
@@ -1185,12 +1185,6 @@ export async function applyPreparedAuditCommand(
       `expected sequence ${command.expectedSequence}, current is ${head.sequence}`,
     );
   }
-  if (
-    head.previousTimestamp !== null &&
-    command.event.timestamp < head.previousTimestamp
-  ) {
-    controlError("FAILED_PRECONDITION", "audit event timestamp cannot move backwards");
-  }
   const retention = command.maintenance === null
     ? null
     : await assertMaintenanceAllowed(command.maintenance, head, view, trust);
@@ -1240,15 +1234,17 @@ export function auditStateLimitBytes(command: PreparedAuditCommand): number {
 
 /**
  * trust is the pinned checkpoint signer keys; with none, checkpoint and prune
- * commands are refused and ordinary appends are unaffected.
+ * commands are refused and ordinary appends are unaffected. trustedTime is the
+ * host time, as in prepareAuditCommand.
  */
 export async function applyAuditCommand(
   state: AuditAggregateState,
   command: AuditCommand,
   trust: AuditCheckpointTrust = [],
+  trustedTime?: number,
 ): Promise<ApplyAuditCommandResult> {
   await validateAuditState(state);
-  const prepared = await prepareAuditCommand(state.tenantId, command, trust);
+  const prepared = await prepareAuditCommand(state.tenantId, command, trust, trustedTime);
   const receipt = state.commandReceipts.find(
     (candidate) => candidate.commandId === prepared.commandId,
   );
@@ -1265,7 +1261,6 @@ export async function applyAuditCommand(
       tenantId: state.tenantId,
       sequence: state.sequence,
       headHash: state.headHash,
-      previousTimestamp: state.entries.at(-1)?.event.timestamp ?? null,
       retentionThroughSequence: base,
     },
     prepared,

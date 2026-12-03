@@ -6068,6 +6068,7 @@ audit row는 그 row를 덮는 서명된 checkpoint가 있을 때에만 보존 �
 
 **State-app Audit cell** (Audit DO):
 
+- Audit cell은 host clock을 가진다. append, checkpoint, prune, read, status의 authority 유효성은 caller가 보낸 `now`가 아니라 cell의 trusted 시각으로 판정한다. event `timestamp`는 caller의 주장이며 trusted 시각보다 5분 넘게 앞서면 `FAILED_PRECONDITION`으로 거부한다. chain 순서는 sequence이므로 timestamp는 앞 entry보다 작아도 된다. 따라서 미래 시각으로 찍힌 한 event가 이후 append, checkpoint, prune을 막지 못한다. checkpoint와 prune entry의 timestamp는 cell의 trusted 시각이다.
 - aggregate 한도(3 MiB, 100,000 item)는 genesis 이후 전체가 아니라 retained segment에만 적용한다. 일반 append는 그보다 64 KiB / 1,024 item 낮은 append 한도에서 멈추므로 가득 찬 segment에도 checkpoint와 prune entry가 들어간다. `audit.` prefix event type은 일반 append에 쓸 수 없다.
 - `record_audit_checkpoint`(capability `audit.checkpoint`)는 retained chain의 한 위치(sequence, hash)에 대한 Ed25519 서명 checkpoint를 `audit.checkpoint` entry로 append한다. 서명 대상은 claims `{tenantId, throughSequence, throughHash, keyId}`의 `circulusd.state-app.audit-checkpoint` domain structured digest 32 bytes다. 이 domain은 credential audit checkpoint와 다르므로 같은 key를 두 stream에 써도 한쪽의 서명이 다른 쪽에서 유효하지 않다. 이미 prune된 위치나 chain과 다른 hash를 덮는 checkpoint는 거부한다.
 - `prune_audit_prefix`(capability `audit.prune`)는 retained checkpoint가 덮는 prefix를 한 번에 최대 1,000 entry까지 그 receipt, command index와 함께 제거하고 `audit.prune` entry를 append한다. 제거된 지점이 retention base가 되며, retained chain은 그 base부터 검증한다.

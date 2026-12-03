@@ -39,6 +39,7 @@ import {
   type HostRpcResponse,
 } from "../src/host/rpc.ts";
 import {
+  AUDIT_EVENT_FUTURE_TOLERANCE_MS,
   applyAuditCommand,
   auditCheckpointSigningMessage,
   auditCheckpointTrustPolicy,
@@ -597,6 +598,9 @@ function generationInitialization(): CreateCapabilityGenerationStateInput {
   };
 }
 
+/** The Audit cell clock: inside the fixture authorities' validity. */
+const auditClock = () => 10;
+
 function auditInitialization(): CreateAuditStateInput {
   return { tenantId: "tenant-1" };
 }
@@ -675,7 +679,11 @@ const AUDIT_CHECKPOINT_KEYS = JSON.stringify({
 });
 
 async function auditHarness(
-  options: { readonly checkpointKeys?: unknown; readonly signer?: CryptoKeyPair } = {},
+  options: {
+    readonly checkpointKeys?: unknown;
+    readonly signer?: CryptoKeyPair;
+    readonly clock?: () => number;
+  } = {},
 ) {
   const storage = new FakeTransactionalStorage();
   const route = routedCellContext(storage, "AUDIT_CELL", auditCellName("tenant-1"));
@@ -689,7 +697,7 @@ async function auditHarness(
     ...(checkpointKeys === undefined
       ? {}
       : { CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS: checkpointKeys }),
-  } as never);
+  } as never, options.clock ?? auditClock);
   await hostRpcResult(
     "audit.initialize",
     auditInitialization(),
@@ -2632,7 +2640,7 @@ describe("named aggregate cells", () => {
       "AUDIT_CELL",
       auditCellName("tenant-1"),
     );
-    const cell = new AuditCell(route.state, route.environment);
+    const cell = new AuditCell(route.state, route.environment, auditClock);
     await hostRpcResult(
       "audit.initialize",
       auditInitialization(),
@@ -2686,7 +2694,7 @@ describe("named aggregate cells", () => {
       "AUDIT_CELL",
       auditCellName("tenant-1"),
     );
-    const cell = new AuditCell(route.state, route.environment);
+    const cell = new AuditCell(route.state, route.environment, auditClock);
     await hostRpcResult(
       "audit.initialize",
       auditInitialization(),
@@ -2757,7 +2765,7 @@ describe("named aggregate cells", () => {
       "AUDIT_CELL",
       auditCellName("tenant-1"),
     );
-    const cell = new AuditCell(route.state, route.environment);
+    const cell = new AuditCell(route.state, route.environment, auditClock);
     await hostRpcResult(
       "audit.initialize",
       auditInitialization(),
@@ -2854,7 +2862,7 @@ describe("named aggregate cells", () => {
       "AUDIT_CELL",
       auditCellName("tenant-1"),
     );
-    const cell = new AuditCell(route.state, route.environment);
+    const cell = new AuditCell(route.state, route.environment, auditClock);
     await hostRpcResult(
       "audit.initialize",
       auditInitialization(),
@@ -2902,7 +2910,7 @@ describe("named aggregate cells", () => {
         "AUDIT_CELL",
         auditCellName("tenant-1"),
       );
-      const cell = new AuditCell(route.state, route.environment);
+      const cell = new AuditCell(route.state, route.environment, auditClock);
       await hostRpcResult(
         "audit.initialize",
         auditInitialization(),
@@ -2946,7 +2954,7 @@ describe("named aggregate cells", () => {
         "AUDIT_CELL",
         auditCellName("tenant-1"),
       );
-      const cell = new AuditCell(route.state, route.environment);
+      const cell = new AuditCell(route.state, route.environment, auditClock);
       await hostRpcResult(
         "audit.initialize",
         auditInitialization(),
@@ -3030,7 +3038,7 @@ describe("named aggregate cells", () => {
       "AUDIT_CELL",
       auditCellName("tenant-1"),
     );
-    const cell = new AuditCell(route.state, route.environment);
+    const cell = new AuditCell(route.state, route.environment, auditClock);
     await hostRpcResult(
       "audit.initialize",
       auditInitialization(),
@@ -3232,6 +3240,47 @@ describe("named aggregate cells", () => {
     await expect(harness.append(5)).resolves.toMatchObject({ replayed: false, version: 6 });
   });
 
+  it("bounds Audit event time by the cell clock and orders the chain by sequence", async () => {
+    let now = 1_000;
+    const harness = await auditHarness({ clock: () => now });
+    const future = 1_000 + AUDIT_EVENT_FUTURE_TOLERANCE_MS + 1;
+    // A caller-chosen now does not move the cell clock.
+    await expect(harness.execute({
+      ...harness.appendCommand(0),
+      now: future,
+      event: { ...auditEvent(), timestamp: future },
+    })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+
+    // An event stamped ahead within the tolerance does not lock out the
+    // callers whose clocks are behind it, nor checkpoint and prune.
+    await harness.execute({
+      ...harness.appendCommand(0),
+      event: { ...auditEvent(), timestamp: future - 1 },
+    });
+    await harness.execute({
+      ...harness.appendCommand(1),
+      event: { ...auditEvent(), timestamp: 1_000 },
+    });
+    const second = (await harness.read(0, 10))[1]!;
+    await harness.checkpoint(2, second.hash);
+    await harness.execute(harness.pruneCommand(3, 3, 2, second.hash));
+    await harness.append(4);
+    const entries = await harness.read(2, 10);
+    expect(entries.map((entry) => [entry.sequence, entry.event.eventType])).toEqual([
+      [3, "audit.checkpoint"],
+      [4, "audit.prune"],
+      [5, auditEvent().eventType],
+    ]);
+    // Maintenance entries carry the cell's time, not the command's.
+    expect(entries[0]!.event.timestamp).toBe(1_000);
+
+    // Authority validity is judged at the cell clock on every path.
+    now = 20_000;
+    await expect(harness.append(5)).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    await expect(harness.status()).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    await expect(harness.readResult(0, 10)).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  });
+
   it("refuses Audit checkpoints and prunes without a pinned checkpoint key", async () => {
     const unpinned = await auditHarness({ checkpointKeys: undefined });
     for (let sequence = 0; sequence < 3; sequence += 1) {
@@ -3315,18 +3364,18 @@ describe("named aggregate cells", () => {
     const trust = auditCheckpointTrustPolicy(AUDIT_CHECKPOINT_KEYS);
     for (const command of commands) {
       await harness.execute(command);
-      pure = (await applyAuditCommand(pure, command)).state;
+      pure = (await applyAuditCommand(pure, command, [], auditClock())).state;
     }
     const third = pure.entries[2]!;
     const checkpoint = await harness.checkpointCommand(4, 3, third.hash);
     await harness.execute(checkpoint);
-    pure = (await applyAuditCommand(pure, checkpoint, trust)).state;
+    pure = (await applyAuditCommand(pure, checkpoint, trust, auditClock())).state;
     const prune = harness.pruneCommand(5, 5, 3, third.hash);
     await harness.execute(prune);
-    pure = (await applyAuditCommand(pure, prune, trust)).state;
+    pure = (await applyAuditCommand(pure, prune, trust, auditClock())).state;
     const after = harness.appendCommand(6, { padding: "z" });
     await harness.execute(after);
-    pure = (await applyAuditCommand(pure, after)).state;
+    pure = (await applyAuditCommand(pure, after, [], auditClock())).state;
 
     const status = await harness.status();
     expect(status.sequence).toBe(pure.sequence);
