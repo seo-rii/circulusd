@@ -103,6 +103,21 @@ func (store *credentials) RevokePAT(_ context.Context, id string, at time.Time) 
 	return next, nil
 }
 
+func (store *credentials) ListPATsForUser(_ context.Context, userID string) ([]auth.PATRecord, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.err != nil {
+		return nil, store.err
+	}
+	var result []auth.PATRecord
+	for _, record := range store.records {
+		if record.UserID == userID {
+			result = append(result, record)
+		}
+	}
+	return result, nil
+}
+
 type state struct {
 	*contract.ProductionProofs
 	principal      sessionevent.Principal
