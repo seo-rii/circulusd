@@ -145,6 +145,10 @@ type Config struct {
 	// at once; the oldest is evicted first. Zero selects
 	// DefaultMaximumTerminalProcesses.
 	MaximumTerminalProcesses int
+	// MaximumTerminalReplayBytes bounds the replay output that finished
+	// process records retain together; the oldest is evicted first. Zero
+	// selects DefaultMaximumTerminalReplayBytes.
+	MaximumTerminalReplayBytes int
 	// Clock supplies the time used for terminal results and retention.
 	// Nil selects time.Now.
 	Clock func() time.Time
@@ -153,6 +157,10 @@ type Config struct {
 const (
 	DefaultTerminalRetention        = 10 * time.Minute
 	DefaultMaximumTerminalProcesses = 256
+	// DefaultMaximumTerminalReplayBytes keeps finished replay buffers well
+	// inside a sandbox memory limit: 16 full 1 MiB buffers at sandboxd's
+	// default replay limit, instead of up to 256.
+	DefaultMaximumTerminalReplayBytes = 16 << 20
 )
 
 // ProcessSignal always targets the runner's process group abstraction.
