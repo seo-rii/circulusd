@@ -350,9 +350,13 @@ func (store *PATStore) transact(ctx context.Context, growth bool, apply func(*du
 // operation (record creation) must leave growthReserve free, so use and
 // revocation of existing records can never be refused for state capacity.
 func (store *PATStore) transactWith(ctx context.Context, growth bool, apply func(celld.Transaction, *durableState, time.Time) (bool, error)) error {
-	started, completed := 0, 0
+	// A storage may re-invoke the callback (celldbridge does after a receipt
+	// read hits a snapshot conflict). Only the last invocation produced the
+	// commit, so only it must have completed.
+	started, complete := 0, false
 	token, err := store.source.Transaction(ctx, store.objectID, func(transaction celld.Transaction) error {
 		started++
+		complete = false
 		if nilInterface(transaction) {
 			return ErrUnavailable
 		}
@@ -389,13 +393,13 @@ func (store *PATStore) transactWith(ctx context.Context, growth bool, apply func
 				return safeError(ctx, err)
 			}
 		}
-		completed++
+		complete = true
 		return nil
 	})
 	if err != nil {
 		return safeError(ctx, err)
 	}
-	if started == 0 || completed != started || token.ObjectID != store.objectID || token.Revision == 0 {
+	if started == 0 || !complete || token.ObjectID != store.objectID || token.Revision == 0 {
 		return ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {

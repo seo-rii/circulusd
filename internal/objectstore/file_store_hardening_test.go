@@ -236,3 +236,91 @@ func TestFileStoreGetRacingDeleteReportsNotFound(t *testing.T) {
 		t.Fatalf("Get(racing delete) error = %v, want nil or ErrNotFound", raceErr)
 	}
 }
+
+// TestFileStoreAcceptsPrefixKeyAfterLongerKeysAreDeleted checks that the
+// directories deletes leave behind stop conflicting with the shorter key once
+// they hold no object, as on an S3 store, and still conflict while they do.
+func TestFileStoreAcceptsPrefixKeyAfterLongerKeysAreDeleted(t *testing.T) {
+	t.Parallel()
+	store := newTestFileStore(t)
+	defer store.Close()
+	ctx := context.Background()
+
+	first, err := store.PutIfAbsent(ctx, BucketCelldState, "a/b/c", []byte("first"))
+	if err != nil {
+		t.Fatalf("PutIfAbsent(a/b/c) error = %v", err)
+	}
+	second, err := store.PutIfAbsent(ctx, BucketCelldState, "a/d", []byte("second"))
+	if err != nil {
+		t.Fatalf("PutIfAbsent(a/d) error = %v", err)
+	}
+	if err := store.DeleteIfMatch(ctx, BucketCelldState, "a/b/c", first); err != nil {
+		t.Fatalf("DeleteIfMatch(a/b/c) error = %v", err)
+	}
+	if _, err := store.PutIfAbsent(ctx, BucketCelldState, "a", []byte("prefix")); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("PutIfAbsent(a) with a/d stored error = %v, want ErrInvalidKey", err)
+	}
+	if object, err := store.Get(ctx, BucketCelldState, "a/d"); err != nil || string(object.Data) != "second" {
+		t.Fatalf("Get(a/d) = %q, %v; want the stored object", object.Data, err)
+	}
+	if err := store.DeleteIfMatch(ctx, BucketCelldState, "a/d", second); err != nil {
+		t.Fatalf("DeleteIfMatch(a/d) error = %v", err)
+	}
+
+	etag, err := store.PutIfAbsent(ctx, BucketCelldState, "a", []byte("prefix"))
+	if err != nil {
+		t.Fatalf("PutIfAbsent(a) after every longer key was deleted error = %v", err)
+	}
+	if object, err := store.Get(ctx, BucketCelldState, "a"); err != nil || string(object.Data) != "prefix" || object.ETag != etag {
+		t.Fatalf("Get(a) = %q/%q, %v; want the new object", object.Data, object.ETag, err)
+	}
+	if _, err := store.PutIfAbsent(ctx, BucketCelldState, "a/b/c", []byte("again")); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("PutIfAbsent(a/b/c) below the new object error = %v, want ErrInvalidKey", err)
+	}
+}
+
+// TestFileStoreConcurrentPrefixAndLongerCreatesKeepOneLayout races creates of
+// a key and of a longer key under a directory that deletes left empty. The two
+// take different lock stripes; exactly one may be stored each round.
+func TestFileStoreConcurrentPrefixAndLongerCreatesKeepOneLayout(t *testing.T) {
+	t.Parallel()
+	store := newTestFileStore(t)
+	defer store.Close()
+	ctx := context.Background()
+
+	for round := 0; round < 200; round++ {
+		seeded, err := store.PutIfAbsent(ctx, BucketCelldState, "p/q/seed", []byte("seed"))
+		if err != nil {
+			t.Fatalf("round %d: seed error = %v", round, err)
+		}
+		if err := store.DeleteIfMatch(ctx, BucketCelldState, "p/q/seed", seeded); err != nil {
+			t.Fatalf("round %d: delete seed error = %v", round, err)
+		}
+		type result struct {
+			etag ETag
+			err  error
+		}
+		short, long := make(chan result, 1), make(chan result, 1)
+		go func() {
+			etag, err := store.PutIfAbsent(ctx, BucketCelldState, "p", []byte("short"))
+			short <- result{etag, err}
+		}()
+		go func() {
+			etag, err := store.PutIfAbsent(ctx, BucketCelldState, "p/q/r", []byte("long"))
+			long <- result{etag, err}
+		}()
+		shortResult, longResult := <-short, <-long
+		switch {
+		case shortResult.err == nil && errors.Is(longResult.err, ErrInvalidKey):
+			if err := store.DeleteIfMatch(ctx, BucketCelldState, "p", shortResult.etag); err != nil {
+				t.Fatalf("round %d: delete p error = %v", round, err)
+			}
+		case longResult.err == nil && errors.Is(shortResult.err, ErrInvalidKey):
+			if err := store.DeleteIfMatch(ctx, BucketCelldState, "p/q/r", longResult.etag); err != nil {
+				t.Fatalf("round %d: delete p/q/r error = %v", round, err)
+			}
+		default:
+			t.Fatalf("round %d: PutIfAbsent(p) = %v, PutIfAbsent(p/q/r) = %v; want exactly one stored and the other ErrInvalidKey", round, shortResult.err, longResult.err)
+		}
+	}
+}

@@ -201,8 +201,19 @@ func ListenServer(config ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("controlrpc: listen on Unix socket: %w", err)
 	}
-	unixListener.SetUnlinkOnClose(true)
-	cleanup := func() { _ = unixListener.Close() }
+	// The listener must not unlink by path when it closes: by then the path
+	// may name the socket of a newer instance. Close and every setup failure
+	// remove the path only while it still names the socket bound here.
+	unixListener.SetUnlinkOnClose(false)
+	bound, boundErr := inspectSocket(config.SocketPath)
+	if boundErr != nil {
+		_ = unixListener.Close()
+		return nil, boundErr
+	}
+	cleanup := func() {
+		_ = unixListener.Close()
+		_ = removeSocketIfUnchanged(config.SocketPath, bound)
+	}
 	if err := os.Chmod(config.SocketPath, 0o600); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("controlrpc: set socket permissions: %w", err)
@@ -328,6 +339,12 @@ func (server *Server) Close() error {
 	}
 	server.close.Do(func() {
 		server.closed.Store(true)
+		// Take the path out of service first, so no new peer can reach a
+		// server that is shutting down. A leftover socket would make the next
+		// ListenServer fail, so a removal failure is reported instead of
+		// exiting as if cleanup succeeded. A path that now names another
+		// socket belongs to a newer instance and is left alone.
+		removeError := removeSocketIfUnchanged(server.socketPath, server.socketID)
 		// Stop accepting and let in-flight responses finish, then force-close
 		// whatever is still running once the bound expires.
 		shutdownContext, cancel := context.WithTimeout(context.Background(), server.shutdownTimeout)
@@ -343,16 +360,8 @@ func (server *Server) Close() error {
 		if listenerError != nil && !errors.Is(listenerError, net.ErrClosed) {
 			server.closeError = errors.Join(server.closeError, listenerError)
 		}
-		// net.UnixListener ignores unlink errors. A leftover socket would make the
-		// next ListenServer fail, so retry removing this server's own socket and
-		// report the failure instead of exiting as if cleanup succeeded.
-		if info, err := os.Lstat(server.socketPath); err == nil {
-			stat, ok := info.Sys().(*syscall.Stat_t)
-			if ok && uint64(stat.Dev) == server.socketID.device && stat.Ino == server.socketID.inode {
-				if err := os.Remove(server.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-					server.closeError = errors.Join(server.closeError, fmt.Errorf("controlrpc: remove Unix socket: %w", err))
-				}
-			}
+		if removeError != nil {
+			server.closeError = errors.Join(server.closeError, removeError)
 		}
 	})
 	return server.closeError
@@ -748,6 +757,27 @@ func checkSocketOwner(identity socketIdentity, expectedServerUID *uint32) error 
 func checkServerPeer(before, after socketIdentity, credential peerCredential) error {
 	if after != before || credential.uid != before.uid {
 		return fmt.Errorf("controlrpc: Unix socket peer identity mismatch")
+	}
+	return nil
+}
+
+// removeSocketIfUnchanged unlinks path only while it still names the socket
+// with the given device and inode. A missing path, or one that was replaced by
+// another file, is not an error.
+func removeSocketIfUnchanged(path string, identity socketIdentity) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("controlrpc: inspect Unix socket for removal: %w", err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat == nil || uint64(stat.Dev) != identity.device || stat.Ino != identity.inode {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("controlrpc: remove Unix socket: %w", err)
 	}
 	return nil
 }

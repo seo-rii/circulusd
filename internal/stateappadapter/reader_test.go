@@ -372,6 +372,8 @@ func TestReaderRejectsMalformedCanonicalPageAndEventFamilies(t *testing.T) {
 		"prepared missing field":      canonical.Map{"snapshot": baseResult["snapshot"], "events": canonical.Array{canonical.Map{"sequence": int64(1), "type": "model.effect.prepared", "turnId": turnID, "turnSequence": int64(0), "effectId": "effect", "invocationId": "inv", "service": "model"}}},
 		"prepared extra family field": canonical.Map{"snapshot": baseResult["snapshot"], "events": canonical.Array{canonical.Map{"sequence": int64(1), "type": "model.effect.prepared", "turnId": turnID, "turnSequence": int64(0), "effectId": "effect", "invocationId": "inv", "service": "model", "operation": "complete", "resultRef": "result"}}},
 		"external missing result":     canonical.Map{"snapshot": baseResult["snapshot"], "events": canonical.Array{canonical.Map{"sequence": int64(1), "type": "tool.externally_committed", "turnId": turnID, "turnSequence": int64(0), "effectId": "effect", "invocationId": "inv", "service": "workspace", "operation": "write", "externalCommitId": "commit"}}},
+		"external empty result":       canonical.Map{"snapshot": baseResult["snapshot"], "events": canonical.Array{canonical.Map{"sequence": int64(1), "type": "tool.externally_committed", "turnId": turnID, "turnSequence": int64(0), "effectId": "effect", "invocationId": "inv", "service": "workspace", "operation": "write", "externalCommitId": "commit", "resultRef": ""}}},
+		"external non-text result":    canonical.Map{"snapshot": baseResult["snapshot"], "events": canonical.Array{canonical.Map{"sequence": int64(1), "type": "tool.externally_committed", "turnId": turnID, "turnSequence": int64(0), "effectId": "effect", "invocationId": "inv", "service": "workspace", "operation": "write", "externalCommitId": "commit", "resultRef": int64(1)}}},
 		"settled invalid kind":        canonical.Map{"snapshot": baseResult["snapshot"], "events": canonical.Array{canonical.Map{"sequence": int64(1), "type": "tool.settled", "turnId": turnID, "turnSequence": int64(0), "effectId": "effect", "invocationId": "inv", "service": "workspace", "operation": "write", "settlementKind": "unknown"}}},
 	}
 	tooMany := make(canonical.Array, 17)
@@ -526,4 +528,39 @@ func validTestID(prefix string, index uint64) string {
 	var entropy [16]byte
 	binary.BigEndian.PutUint64(entropy[8:], index)
 	return prefix + "_" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(entropy[:])
+}
+
+func TestReaderAcceptsExternalCommitWithoutResultRef(t *testing.T) {
+	t.Parallel()
+	tenantID := validTestID("tenant", 1)
+	subjectID := validTestID("subject", 1)
+	sessionID := validTestID("sess", 1)
+	turnID := validTestID("turn", 1)
+	effectID := validTestID("effect", 1)
+	invocationID := validTestID("inv", 1)
+	// The state app types resultRef as string | null and emits null when an
+	// effect is externally committed without a result artifact.
+	client := &recordingClient{read: func(context.Context, stateappclient.Request) (canonical.Value, error) {
+		return canonical.Map{
+			"snapshot": canonical.Map{
+				"sessionId": sessionID, "activeTurnId": turnID,
+				"turnStatus": "active", "lastEventSequence": int64(2),
+			},
+			"events": canonical.Array{
+				canonical.Map{"sequence": int64(1), "type": "tool.effect.prepared", "turnId": turnID, "turnSequence": int64(0), "effectId": effectID, "invocationId": invocationID, "service": "mcp", "operation": "call"},
+				canonical.Map{"sequence": int64(2), "type": "tool.externally_committed", "turnId": turnID, "turnSequence": int64(0), "effectId": effectID, "invocationId": invocationID, "service": "mcp", "operation": "call", "externalCommitId": "commit-one", "resultRef": nil},
+			},
+		}, nil
+	}}
+	reader := mustCandidateReader(t, client)
+	page, err := reader.ReadSessionEventPage(context.Background(), platformapi.AuthorizedSessionEventPageRequest{
+		Authorization: validTestPermit(tenantID, subjectID, sessionID, 1), SessionID: sessionID, AfterSequence: 0, Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("ReadSessionEventPage() error = %v", err)
+	}
+	if len(page.Events) != 2 || page.Events[1].Type != platformapi.EventToolExternallyCommit ||
+		page.Events[1].ExternalCommitID != "commit-one" || page.Events[1].ResultRef != "" {
+		t.Fatalf("converted page = %#v", page)
+	}
 }

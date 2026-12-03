@@ -138,6 +138,58 @@ function wrapToolSchemaNumbers(
   } as PiAgentCoreAdapterConfiguration;
 }
 
+function lastTranscriptTimestamp(messages: readonly NormalizedValue[]): number {
+  const last = messages.at(-1);
+  if (
+    last !== null && typeof last === "object" && !Array.isArray(last) &&
+    !(last instanceof Uint8Array) &&
+    typeof last.timestamp === "number" && Number.isSafeInteger(last.timestamp) && last.timestamp >= 0
+  ) {
+    return last.timestamp;
+  }
+  return 0;
+}
+
+/**
+ * The durable tool result for a call that did not succeed. A null settlement
+ * marks a call that was never dispatched because an earlier call of the same
+ * batch failed. The text is what the model reads; details keep the settlement
+ * fields for transcript consumers.
+ */
+function unsuccessfulToolResultMessage(
+  call: Record<string, unknown>,
+  settlement: Exclude<EffectSettlementOutcome, { readonly kind: "success" }> | null,
+  timestamp: number,
+): NormalizedValue {
+  if (typeof call.id !== "string" || typeof call.name !== "string") {
+    throw new Error("Pi pending tool call identity is invalid");
+  }
+  let text: string;
+  let details: NormalizedValue;
+  if (settlement === null) {
+    text = "The tool call was not executed because an earlier tool call in the same batch did not succeed.";
+    details = { kind: "not_executed" };
+  } else if (settlement.kind === "error") {
+    text = `The tool call failed (${settlement.code}): ${settlement.message}`;
+    details = { kind: "error", code: settlement.code, retryable: settlement.retryable };
+  } else if (settlement.kind === "interrupted_unknown") {
+    text = `The outcome of the tool call is unknown (${settlement.reason}). It may or may not have taken effect.`;
+    details = { kind: "interrupted_unknown", reason: settlement.reason };
+  } else {
+    text = `The tool call was abandoned and did not complete (${settlement.reason}).`;
+    details = { kind: "abandoned", reason: settlement.reason };
+  }
+  return normalizeProtocolValue({
+    role: "toolResult",
+    toolCallId: call.id,
+    toolName: call.name,
+    content: [{ type: "text", text }],
+    details: { toolSettlement: details },
+    isError: true,
+    timestamp,
+  });
+}
+
 export function createPiAgentCoreFactory(
   configuration: PiAgentCoreAdapterConfiguration,
 ): AgentCoreFactory {
@@ -971,18 +1023,21 @@ export function createPiAgentCoreFactory(
           };
         }
         const toolResultMessages: NormalizedValue[] = [];
+        // A synthesized result has no provider timestamp. It reuses the one of
+        // the message before it so that replay stays deterministic.
+        let lastTimestamp = lastTranscriptTimestamp(state.messages);
         for (const [index, entry] of context.input.results.entries()) {
           const expectedCall = state.pendingToolCalls[index];
           // beforeToolCall may patch operation/payload. The enclosing engine already
           // correlates that dispatched intent by digest and ordinal; the original
           // durable Pi call remains the transcript identity checked below.
-          if (entry.request.service !== "external-tool" || entry.settlement.kind !== "success") {
+          if (entry.request.service !== "external-tool") {
             return {
               kind: "turn_error",
               state: { ...state, phase: "failed" },
               error: {
                 code: "PI_TOOL_SETTLEMENT_MISMATCH",
-                message: "Pi tool settlement identity, input, or outcome is invalid",
+                message: "Pi tool settlement identity or input is invalid",
                 retryable: false,
               },
             };
@@ -994,6 +1049,18 @@ export function createPiAgentCoreFactory(
             `piAgentCore.state.pendingToolCalls[${index}]`,
             "CORE_OUTPUT_INVALID",
           );
+          if (entry.settlement.kind !== "success") {
+            // A tool that did not succeed is a result the model must see, not a
+            // reason to end the turn: the model can retry, pick another tool or
+            // answer without it.
+            const failure = unsuccessfulToolResultMessage(
+              expectedCallRecord,
+              entry.settlement,
+              lastTimestamp,
+            );
+            toolResultMessages.push(failure);
+            continue;
+          }
           const resultRecord = exactRecord(
             entry.settlement.result,
             ["version", "toolCallId", "toolName", "content", "isError", "timestamp"],
@@ -1024,6 +1091,7 @@ export function createPiAgentCoreFactory(
             `piAgentCore.toolSettlements[${index}].result.timestamp`,
             "CORE_OUTPUT_INVALID",
           );
+          lastTimestamp = timestamp;
           const content: NormalizedValue[] = [];
           let invalidContent = false;
           for (const [contentIndex, block] of resultRecord.content.entries()) {
@@ -1096,6 +1164,21 @@ export function createPiAgentCoreFactory(
             isError: resultRecord.isError,
             timestamp,
           }));
+        }
+        // Pi requires a result for every tool call of the assistant message. The
+        // calls after the failed one were never dispatched.
+        for (let index = results.length; index < state.pendingToolCalls.length; index += 1) {
+          toolResultMessages.push(unsuccessfulToolResultMessage(
+            exactRecord(
+              state.pendingToolCalls[index],
+              ["type", "id", "name", "arguments"],
+              ["thoughtSignature", "namespace"],
+              `piAgentCore.state.pendingToolCalls[${index}]`,
+              "CORE_OUTPUT_INVALID",
+            ),
+            null,
+            lastTimestamp,
+          ));
         }
         const continuationMessages = [...state.messages, ...toolResultMessages];
         let capturedContext: PiContext | undefined;

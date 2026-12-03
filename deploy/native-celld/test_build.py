@@ -112,6 +112,56 @@ class ReviewedSourceTests(unittest.TestCase):
             file.unlink()
         self.assertEqual(self.module.validate_source(self.source), expected)
 
+    def test_untracked_files_hidden_by_local_ignore_rules_are_rejected(self):
+        expected = self.module.validate_source(self.source)
+        with (self.source / ".git/info/exclude").open("a") as handle:
+            handle.write(".cargo/\nbuild.rs\n")
+        for name in (".cargo/config.toml", "build.rs"):
+            file = self.source / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("# ignored by .git/info/exclude\n")
+            with self.assertRaisesRegex(ValueError, "unexpected untracked source files"):
+                self.module.validate_source(self.source)
+            file.unlink()
+        self.assertEqual(self.module.validate_source(self.source), expected)
+
+    def test_tracked_edits_hidden_by_index_flags_are_rejected(self):
+        expected = self.module.validate_source(self.source)
+        file = self.source / "crates/celld/js/other.js"
+        original = file.read_text()
+        for flag in ("assume-unchanged", "skip-worktree"):
+            self.git("update-index", "--" + flag, "crates/celld/js/other.js")
+            file.write_text("const injected = true;\n")
+            with self.assertRaisesRegex(ValueError, "hidden from comparison"):
+                self.module.validate_source(self.source)
+            file.write_text(original)
+            self.git("update-index", "--no-" + flag, "crates/celld/js/other.js")
+        self.assertEqual(self.module.validate_source(self.source), expected)
+
+    def test_cargo_configuration_above_the_checkout_is_rejected(self):
+        expected = self.module.validate_source(self.source)
+        for name in ("config.toml", "config"):
+            file = self.root / ".cargo" / name
+            file.parent.mkdir(exist_ok=True)
+            file.write_text("[build]\nrustflags = ['--cfg', 'injected']\n")
+            with self.assertRaisesRegex(ValueError, "Cargo configuration above the source checkout"):
+                self.module.validate_source(self.source)
+            file.unlink()
+        self.assertEqual(self.module.validate_source(self.source), expected)
+
+    def test_inherited_git_environment_and_work_tree_do_not_redirect_validation(self):
+        expected = self.module.validate_source(self.source)
+        decoy = self.root / "decoy"
+        shutil.copytree(self.source, decoy, ignore=shutil.ignore_patterns(".git"))
+        (self.source / "crates/celld/js/other.js").write_text("const injected = true;\n")
+        self.git("config", "core.worktree", str(decoy))
+        with mock.patch.dict(os.environ, {"GIT_WORK_TREE": str(decoy)}):
+            with self.assertRaisesRegex(ValueError, "unexpected source edits"):
+                self.module.validate_source(self.source)
+        self.git("config", "--unset", "core.worktree")
+        self.git("checkout", "--", "crates/celld/js/other.js")
+        self.assertEqual(self.module.validate_source(self.source), expected)
+
 
 class BuildEnvironmentTests(unittest.TestCase):
     def setUp(self):
