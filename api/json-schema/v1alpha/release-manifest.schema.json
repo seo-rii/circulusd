@@ -114,7 +114,12 @@
                 "artifacts": {
                   "minItems": 1,
                   "items": {
-                    "required": ["signature"]
+                    "required": ["signature", "sizeBytes"],
+                    "properties": {
+                      "sizeBytes": {
+                        "minimum": 1
+                      }
+                    }
                   }
                 }
               }
@@ -175,6 +180,36 @@
                   "properties": {
                     "name": {
                       "const": "celld"
+                    }
+                  },
+                  "required": ["name"]
+                }
+              },
+              {
+                "contains": {
+                  "properties": {
+                    "name": {
+                      "const": "session-host"
+                    }
+                  },
+                  "required": ["name"]
+                }
+              },
+              {
+                "contains": {
+                  "properties": {
+                    "name": {
+                      "const": "pi-runtime"
+                    }
+                  },
+                  "required": ["name"]
+                }
+              },
+              {
+                "contains": {
+                  "properties": {
+                    "name": {
+                      "const": "state-app"
                     }
                   },
                   "required": ["name"]

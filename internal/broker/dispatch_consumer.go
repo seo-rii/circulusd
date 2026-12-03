@@ -20,8 +20,10 @@ const dispatchStartFactAllowance = time.Minute
 // DispatchStartGrace is how long after a dispatch permit deadline a claimed
 // attempt may still reach its provider or record ledger facts. A fresh start
 // claim requires now < permit deadline, and StartExactAttempt then runs the
-// starter on a detached timeout of at most maximumDispatchStartTimeout, so a
-// claim made just before the deadline may call its provider shortly after it.
+// starter on a detached timeout. That timeout and the time StartExactAttempt
+// spent obtaining the claim together never exceed maximumDispatchStartTimeout,
+// so a claim made just before the deadline may call its provider shortly
+// after it but never later than maximumDispatchStartTimeout past it.
 // Once deadline+grace has passed, an absent or unknown ledger record can no
 // longer turn into a provider start, and recovery may close that attempt as
 // unknown without ever starting the same attempt again. The Session store
@@ -42,6 +44,9 @@ type DispatchConsumer struct {
 	claimer  DispatchStartClaimer
 	starters map[EffectService]dispatchStarterBinding
 	timeout  time.Duration
+	// now measures elapsed time only; its readings are never compared with a
+	// permit or lease instant.
+	now func() time.Time
 }
 
 // DispatchStartClaimer binds the narrow durable-claim operation to the live
@@ -102,13 +107,21 @@ func NewDispatchConsumer(
 		}
 		registry[service] = dispatchStarterBinding{starter: starter, routeDigest: routeDigest}
 	}
-	return &DispatchConsumer{claimer: claimer, starters: registry, timeout: timeout}, nil
+	return &DispatchConsumer{claimer: claimer, starters: registry, timeout: timeout, now: time.Now}, nil
 }
 
 // StartExactAttempt makes no provider retry. Once the durable store returns a
 // fresh claim, caller cancellation is detached and replaced with the finite
 // consumer timeout so authority expiry cannot interrupt already-admitted
 // external progress. Any starter error leaves the exact attempt unknown.
+//
+// The store commits a claim only before the permit deadline, but its reply can
+// arrive late (a slow commit, a paused process). The time spent obtaining the
+// claim is therefore taken out of the starter's budget, and the starter is not
+// called at all when that budget is used up or when the caller's own request
+// time plus the elapsed time has reached the permit deadline. Such an attempt
+// stays claimed and unstarted, returns ErrDispatchStartExpired, and is closed
+// by recovery after the start grace.
 func (consumer *DispatchConsumer) StartExactAttempt(
 	ctx context.Context,
 	request DispatchStartRequest,
@@ -126,6 +139,7 @@ func (consumer *DispatchConsumer) StartExactAttempt(
 	if request.Dispatch.ProviderRouteDigest != binding.routeDigest {
 		return DispatchStartExecution{}, ErrFenceMismatch
 	}
+	entered := consumer.now()
 	claim, err := consumer.claimer.ClaimDispatchStart(ctx, request)
 	if err != nil {
 		return DispatchStartExecution{}, err
@@ -139,7 +153,17 @@ func (consumer *DispatchConsumer) StartExactAttempt(
 	if !claim.Fresh {
 		return execution, ErrDispatchAlreadyStarted
 	}
-	startContext, cancelStart := context.WithTimeout(context.WithoutCancel(ctx), consumer.timeout)
+	elapsed := consumer.now().Sub(entered)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	budget := maximumDispatchStartTimeout - elapsed
+	// A claimer that takes no caller time leaves request.Now zero; the budget
+	// rule alone applies to it. Production claimers reject a zero time.
+	if budget <= 0 || !request.Now.IsZero() && !request.Now.Add(elapsed).Before(request.Dispatch.Deadline) {
+		return execution, ErrDispatchStartExpired
+	}
+	startContext, cancelStart := context.WithTimeout(context.WithoutCancel(ctx), min(consumer.timeout, budget))
 	defer cancelStart()
 	claimedStart := ClaimedDispatchStart{permit: claim.Permit, seal: dispatchStartClaimSeal}
 	if err := binding.starter.Start(startContext, claimedStart); err != nil {

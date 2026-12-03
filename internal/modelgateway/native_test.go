@@ -598,3 +598,34 @@ func TestNativeModelExactFactorySealStillFailsClosedForUnimplementedPaths(t *tes
 		t.Fatal("configuration binding changed")
 	}
 }
+
+type cancelAfterBarrierSource struct {
+	nativeModelSource
+	cancel func()
+}
+
+func (source cancelAfterBarrierSource) DurabilityBarrier(ctx context.Context, commit celld.CommitToken) error {
+	err := source.nativeModelSource.DurabilityBarrier(ctx, commit)
+	source.cancel()
+	return err
+}
+
+func TestNativeModelReturnsDurableResultWhenContextEndsAfterBarrier(t *testing.T) {
+	factory, _, _, reference := nativeModelSetup(t)
+	if err := factory.ProvisionGrant(context.Background(), nativeModelGrant(t, reference, reference.scope, "fixture-after-barrier")); err != nil {
+		t.Fatal(err)
+	}
+	request := nativeModelQuotaRequest(reference, reference.scope)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	original := factory.source
+	factory.source = cancelAfterBarrierSource{original, cancel}
+	permit, err := factory.Candidates().Quota.Admit(ctx, request)
+	factory.source = original
+	if err != nil || permit != nativeQuotaPermit(request) {
+		t.Fatalf("durable reservation reported as failed: %v", err)
+	}
+	if stored, found, err := factory.InspectReservation(context.Background(), request); err != nil || !found || stored != permit {
+		t.Fatalf("reservation was not durable: %v", err)
+	}
+}

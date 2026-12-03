@@ -30,7 +30,7 @@ export interface SandboxLaunchOptions {
   readonly maxSessions?: number;
   /** Go duration (e.g. "1h", "30m", "0" = never) after which an idle session's sandbox is stopped. */
   readonly sessionIdle?: string;
-  /** Keyed RPCs per sandboxd generation before the agent relaunches it (testing knob). */
+  /** Passed through as --ledger-budget and echoed by the agent; it no longer relaunches a generation by RPC count. */
   readonly ledgerBudget?: number;
   readonly log: (line: string) => void;
   readonly startupTimeoutMs?: number;
@@ -206,12 +206,43 @@ export async function waitForApi(ready: SandboxReady, timeoutMs: number): Promis
   }
 }
 
-async function closeChild(child: ChildProcess, exited: Promise<number | null>, hasExited: () => boolean): Promise<void> {
+/** How long the agent gets to exit after each step of closeChild before the next one. */
+export interface CloseGrace {
+  readonly stdinMs: number;
+  readonly terminateMs: number;
+  readonly killMs: number;
+}
+
+export const DEFAULT_CLOSE_GRACE: CloseGrace = { stdinMs: 8_000, terminateMs: 3_000, killMs: 2_000 };
+
+/**
+ * Stops the agent and returns once it is gone: stdin end (its orderly stop),
+ * then SIGTERM, then SIGKILL. An agent that ignores the first two would
+ * otherwise outlive the backend with its sandboxes.
+ */
+export async function closeChild(
+  child: ChildProcess,
+  exited: Promise<number | null>,
+  hasExited: () => boolean,
+  grace: CloseGrace = DEFAULT_CLOSE_GRACE,
+): Promise<void> {
+  const exitedWithin = async (milliseconds: number): Promise<boolean> => {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((resolveTimeout) => {
+      timer = setTimeout(resolveTimeout, milliseconds);
+      timer.unref();
+    });
+    await Promise.race([exited.then(() => undefined), timeout]);
+    clearTimeout(timer);
+    return hasExited();
+  };
   // exitCode stays null for a signal death, so ask the exit tracker instead.
   if (hasExited()) return;
   // Closing stdin tells the agent to stop every sandbox and exit.
   child.stdin?.end();
-  const timeout = new Promise<void>((resolveTimeout) => setTimeout(resolveTimeout, 8_000).unref());
-  await Promise.race([exited.then(() => undefined), timeout]);
-  if (!hasExited()) child.kill();
+  if (await exitedWithin(grace.stdinMs)) return;
+  child.kill();
+  if (await exitedWithin(grace.terminateMs)) return;
+  child.kill("SIGKILL");
+  await exitedWithin(grace.killMs);
 }
