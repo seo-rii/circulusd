@@ -234,5 +234,59 @@ class BuildRootCleanupTests(unittest.TestCase):
         self.assertNotIn("buildRootRemoved", status)
 
 
+class LaunchFailureCleanupTests(unittest.TestCase):
+    """A failure before the builder starts leaves nothing that blocks a rerun."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="circulusd-native-build-launch-")
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.module = load_build_module()
+        self.source = self.root / "source"
+        self.source.mkdir()
+        (self.source / "Cargo.lock").write_text(
+            'version = 4\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
+        # A home with no ~/.cargo/registry/index: the tmpfs cache cannot be seeded.
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.output = self.root / "output"
+        self.tmpfs = self.root / "tmpfs"
+        self.tmpfs.mkdir()
+
+    def run_main(self, *extra):
+        create = tempfile.mkdtemp
+
+        def mkdtemp(prefix, dir):
+            return create(prefix=prefix, dir=self.tmpfs)
+
+        argv = ["build.py", "--source", str(self.source), "--output", str(self.output), *extra]
+        with mock.patch.object(self.module.sys, "argv", argv), \
+                mock.patch.object(self.module, "validate_source", return_value={}), \
+                mock.patch.object(self.module.Path, "home", return_value=self.home), \
+                mock.patch.object(self.module.tempfile, "mkdtemp", side_effect=mkdtemp), \
+                mock.patch.object(self.module.subprocess, "Popen") as popen, \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                self.module.main()
+            finally:
+                self.assertEqual(popen.call_count, 0)
+
+    def test_missing_registry_index_removes_the_output_and_tmpfs_cache(self):
+        with self.assertRaises(FileNotFoundError):
+            self.run_main()
+        self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.tmpfs.iterdir()), [])
+
+    def test_rejected_build_root_removes_the_output(self):
+        build_root = self.root / "circulusd-native-celld-build-public"
+        build_root.mkdir(mode=0o755)
+        build_root.chmod(0o755)
+        with self.assertRaises(SystemExit):
+            self.run_main("--build-root", str(build_root))
+        self.assertFalse(self.output.exists())
+        self.assertTrue(build_root.is_dir(), "a caller's build root is never removed")
+
+
 if __name__ == "__main__":
     unittest.main()
