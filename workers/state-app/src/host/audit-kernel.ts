@@ -623,12 +623,7 @@ export class AuditCellKernel {
       const cache = new Map<number, StoredAuditEntry>();
       const retention = await this.#loadRetention(transaction, head, cache);
       await this.#assertHeadEdge(transaction, head, retention, cache);
-      const prepared = await prepareAuditCommand(
-        head.tenantId,
-        commandSnapshot,
-        this.#checkpointTrust,
-        this.#trustedTime(),
-      );
+      const prepared = await prepareAuditCommand(head.tenantId, commandSnapshot, this.#trustedTime());
       const appendHead = {
         tenantId: head.tenantId,
         sequence: head.sequence,
