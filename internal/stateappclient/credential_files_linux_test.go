@@ -168,6 +168,12 @@ func TestLoadRootKeyFileNamesTheRuleItBreaks(t *testing.T) {
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			if test.owner != ownerUID && ownerUID != 0 {
+				// The temporary directory is owned by this user, so the
+				// parent check rejects another expected owner first. As
+				// root, parents owned by root pass and the file check runs.
+				t.Skip("isolating the file owner check needs root")
+			}
 
 			_, err := loadRootKeyFile(test.path(t), test.owner)
 			if !errors.Is(err, ErrInvalidCredentialFile) || !strings.Contains(err.Error(), test.want) {
