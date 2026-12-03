@@ -1814,7 +1814,7 @@ interface ObjectGuard {
 | 현재 | 다음 | 조건 |
 |---|---|---|
 | `live` | `candidate` | 완전한 root export를 가진 GC epoch에서 mark되지 않음 |
-| `candidate` | `live` | 이후 epoch의 mark 또는 protection 성공 |
+| `candidate` | `live` | 이후 epoch의 mark, protection 성공, 또는 같은 bytes의 upload 성공(중복 제거된 upload 포함). generation 증가, incarnation 유지 |
 | `candidate` | `deleting` | 후보가 된 epoch보다 뒤의 epoch이고, 후보가 된 뒤 grace(최소 `workspaceBlobGcGrace`)가 지났고, 그 epoch의 두 번째 완전한 root export에서도 mark되지 않았으며, candidate generation에 대한 CAS가 성공 |
 | `deleting` | `deleted` | 물리 삭제 완료 |
 | `deleting` | `candidate` | 물리 삭제를 끝내지 못하고 deletion claim을 해제. generation과 incarnation 증가 |

@@ -158,7 +158,16 @@ func (table *GuardTable) register(key Key, createdAt time.Time) error {
 		return nil
 	}
 	switch record.state {
-	case Live, Candidate:
+	case Live:
+		return nil
+	case Candidate:
+		// The caller just stored or verified these bytes and is about to
+		// reference them. Left a candidate, the object could be claimed by the
+		// next sweep before that reference is protected.
+		record.state = Live
+		record.generation++
+		record.candidateEpoch = 0
+		record.candidateSince = time.Time{}
 		return nil
 	case Deleting:
 		return fmt.Errorf("register %s: %w", key.Digest, ErrObjectDeleting)
