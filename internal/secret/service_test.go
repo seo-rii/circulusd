@@ -372,6 +372,10 @@ func (*observingStore) EndUse(context.Context, secret.UseLease) error { return n
 
 func (*observingStore) HoldUseForRecovery(context.Context, secret.UseRecoveryHold) error { return nil }
 
+func (*observingStore) MarkUseForRecovery(context.Context, secret.UseLease, secret.UseRecoveryBinding) error {
+	return nil
+}
+
 func (store *observingStore) ReserveUse(
 	ctx context.Context,
 	request secret.ReserveUseRequest,

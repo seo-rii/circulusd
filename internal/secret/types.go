@@ -95,7 +95,12 @@ func (Record) MarshalJSON() ([]byte, error) {
 // Store is the secret service's durability and linearization boundary.
 // Production adapters must authenticate and atomically validate Admission,
 // install Recovery before returning raw material, retain completed recovery-ID
-// tombstones, and durably enumerate pending recoveries in bounded pages.
+// tombstones, and durably enumerate pending recoveries in bounded pages. A
+// recovery is pending once its use was held or marked for recovery, or its
+// authority deadline has passed; a lease that is none of these may belong to a
+// running use and must not be enumerated. ValidateUseRecovery and
+// CompleteUseRecovery still accept any bound lease, for a caller that was
+// handed the exact binding.
 // ReserveUse must install the same fence without reading raw material, and
 // AcquireReservedUse must revalidate and return material at most once. Get,
 // BeginUse, and AcquireReservedUse return caller-owned Value buffers even when
@@ -113,6 +118,8 @@ func (Record) MarshalJSON() ([]byte, error) {
 // BeginUse, ReserveUse, and AcquireReservedUse answer ErrSecretNotFound for it
 // from then on, so the leases that already exist are the only ones the retried
 // revocation waits for. Replacing the record ends that state.
+// MarkUseForRecovery makes a lease that is knowingly left active pending at
+// once, without changing how long it fences rotation.
 type Store interface {
 	Capabilities() StoreCapabilities
 	Get(context.Context, string, string) (Record, error)
@@ -121,6 +128,7 @@ type Store interface {
 	AcquireReservedUse(context.Context, AcquireReservedUseRequest) (Record, error)
 	EndUse(context.Context, UseLease) error
 	HoldUseForRecovery(context.Context, UseRecoveryHold) error
+	MarkUseForRecovery(context.Context, UseLease, UseRecoveryBinding) error
 	ValidateUseRecovery(context.Context, UseRecoveryBinding) error
 	CompleteUseRecovery(context.Context, UseRecoveryBinding) error
 	ListPendingUseRecoveries(context.Context, PendingUseRecoveryQuery) (PendingUseRecoveryPage, error)

@@ -293,3 +293,108 @@ func TestMemoryStoreRevocationRefusesReservedAcquisition(t *testing.T) {
 		t.Fatalf("CompareAndSwap(revoke after release) error = %v", err)
 	}
 }
+
+// A running use has a lease and a recovery binding like an uncertain one. Only
+// uses that were held or marked, or whose authority has ended, may be handed
+// to a reconciler.
+func TestMemoryStoreEnumeratesOnlyUsesThatNeedRecovery(t *testing.T) {
+	ctx := context.Background()
+	clock := &leaseTestClock{now: time.Now().Round(0).UTC().Add(time.Second)}
+	store := NewMemoryStoreWithClock(clock.Now)
+	record := Record{
+		SecretID: "secret_pending_scope", TenantID: "tenant_AAAAAAAAAAAAAAAAAAAAAAAAAA", Version: 1,
+		Exposure: ExposureGatewayHeader, Value: []byte("shared-value"), InjectionName: "Authorization",
+		Endpoint: "https://gateway.internal", Audience: "gateway.internal", Active: true,
+	}
+	if err := store.CompareAndSwap(ctx, 0, record); err != nil {
+		t.Fatalf("CompareAndSwap(create) error = %v", err)
+	}
+	begin := func(recoveryID string, authorityExpiresAt time.Time) (UseLease, UseRecoveryBinding) {
+		t.Helper()
+		recovery := gatewayLeaseRecovery(record, recoveryID)
+		if !authorityExpiresAt.IsZero() {
+			recovery.AuthorityExpiresAt = authorityExpiresAt
+		}
+		admission := testUseAdmission(record, recovery)
+		if !authorityExpiresAt.IsZero() {
+			admission.HandleExpiresAt = authorityExpiresAt
+			admission.ExpiresAt = authorityExpiresAt
+		}
+		_, lease, err := store.BeginUse(ctx, BeginUseRequest{
+			TenantID: record.TenantID, SecretID: record.SecretID, ExpectedVersion: 1,
+			Recovery: recovery, Admission: admission,
+		})
+		if err != nil {
+			t.Fatalf("BeginUse(%s) error = %v", recoveryID, err)
+		}
+		return lease, recovery
+	}
+	pending := func() []string {
+		t.Helper()
+		page, err := store.ListPendingUseRecoveries(ctx, PendingUseRecoveryQuery{TenantID: record.TenantID, Limit: 10})
+		if err != nil {
+			t.Fatalf("ListPendingUseRecoveries() error = %v", err)
+		}
+		ids := make([]string, 0, len(page.Recoveries))
+		for _, recovery := range page.Recoveries {
+			ids = append(ids, recovery.RecoveryID)
+		}
+		return ids
+	}
+
+	runningLease, running := begin("op_AAAAAAAAAAAAAAAAAAAAAAAAAA", time.Time{})
+	heldLease, held := begin("op_BBBBBBBBBBBBBBBBBBBBBBBBBA", time.Time{})
+	markedLease, marked := begin("op_CCCCCCCCCCCCCCCCCCCCCCCCCA", time.Time{})
+	_, expiring := begin("op_DDDDDDDDDDDDDDDDDDDDDDDDDA", clock.Now().Add(30*time.Second))
+	if ids := pending(); len(ids) != 0 {
+		t.Fatalf("pending recoveries with four running uses = %v, want none", ids)
+	}
+
+	if err := store.HoldUseForRecovery(ctx, UseRecoveryHold{
+		Lease: heldLease, Recovery: held, HoldUntil: clock.Now().Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("HoldUseForRecovery() error = %v", err)
+	}
+	if err := store.MarkUseForRecovery(ctx, markedLease, running); !errors.Is(err, ErrUseLeaseInvalid) {
+		t.Fatalf("MarkUseForRecovery(another lease's binding) error = %v, want ErrUseLeaseInvalid", err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := store.MarkUseForRecovery(ctx, markedLease, marked); err != nil {
+			t.Fatalf("MarkUseForRecovery(attempt %d) error = %v", attempt, err)
+		}
+	}
+	if ids := pending(); len(ids) != 2 || ids[0] != held.RecoveryID || ids[1] != marked.RecoveryID {
+		t.Fatalf("pending recoveries = %v, want the held and the marked use", ids)
+	}
+
+	// A use that is still unfinished after its authority ended is abandoned,
+	// whatever happened to the process that started it.
+	clock.Advance(30 * time.Second)
+	if ids := pending(); len(ids) != 3 || ids[2] != expiring.RecoveryID {
+		t.Fatalf("pending recoveries after one authority deadline = %v, want the expired use as well", ids)
+	}
+
+	// A mark does not shorten the fence the way an expired hold does.
+	clock.Advance(time.Minute)
+	if err := store.EndUse(ctx, runningLease); err != nil {
+		t.Fatalf("EndUse(running) error = %v", err)
+	}
+	if err := store.CompleteUseRecovery(ctx, expiring); err != nil {
+		t.Fatalf("CompleteUseRecovery(expired authority) error = %v", err)
+	}
+	next := record
+	next.Version = 2
+	next.Value = []byte("rotated-value")
+	if err := store.CompareAndSwap(ctx, 1, next); !errors.Is(err, ErrStoreInUse) {
+		t.Fatalf("CompareAndSwap(marked use outstanding) error = %v, want ErrStoreInUse", err)
+	}
+	if err := store.CompleteUseRecovery(ctx, marked); err != nil {
+		t.Fatalf("CompleteUseRecovery(marked) error = %v", err)
+	}
+	if err := store.CompareAndSwap(ctx, 1, next); err != nil {
+		t.Fatalf("CompareAndSwap(only an expired hold left) error = %v", err)
+	}
+	if len(store.markedByLease) != 0 {
+		t.Fatalf("completed recovery left %d mark(s)", len(store.markedByLease))
+	}
+}

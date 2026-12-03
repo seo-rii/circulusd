@@ -21,6 +21,7 @@ type MemoryStore struct {
 	leases              map[string]UseLease
 	leasesByKey         map[string]map[string]struct{}
 	heldUntilByLease    map[string]time.Time
+	markedByLease       map[string]struct{}
 	recoveryByLease     map[string]UseRecoveryBinding
 	leaseByRecoveryID   map[string]string
 	completedRecoveries map[string]UseRecoveryBinding
@@ -45,6 +46,7 @@ func NewMemoryStoreWithClock(now func() time.Time) *MemoryStore {
 		records: make(map[string]Record), leases: make(map[string]UseLease),
 		leasesByKey:         make(map[string]map[string]struct{}),
 		heldUntilByLease:    make(map[string]time.Time),
+		markedByLease:       make(map[string]struct{}),
 		recoveryByLease:     make(map[string]UseRecoveryBinding),
 		leaseByRecoveryID:   make(map[string]string),
 		completedRecoveries: make(map[string]UseRecoveryBinding),
@@ -360,6 +362,35 @@ func (store *MemoryStore) HoldUseForRecovery(ctx context.Context, hold UseRecove
 	return nil
 }
 
+// MarkUseForRecovery records that an active lease was knowingly left without
+// a confirmed end, so it is enumerated as pending at once. Unlike a hold it
+// keeps fencing rotation until the recovery completes. Repeating it is
+// idempotent.
+func (store *MemoryStore) MarkUseForRecovery(ctx context.Context, lease UseLease, recovery UseRecoveryBinding) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if validateRecoveryBinding(recovery) != nil || lease.TenantID != recovery.TenantID ||
+		lease.SecretID != recovery.SecretID || lease.Version != recovery.SecretVersion {
+		return ErrUseLeaseInvalid
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, found := store.leases[lease.LeaseID]
+	if !found || current != lease {
+		return ErrUseLeaseInvalid
+	}
+	if bound, found := store.recoveryByLease[lease.LeaseID]; !found || bound != recovery ||
+		store.leaseByRecoveryID[recovery.RecoveryID] != lease.LeaseID {
+		return ErrUseLeaseInvalid
+	}
+	store.markedByLease[lease.LeaseID] = struct{}{}
+	return nil
+}
+
 // rotationFencesLocked counts leases that still forbid replacing the record:
 // every in-flight use, and every recovery hold that has not yet expired.
 func (store *MemoryStore) rotationFencesLocked(key string, now time.Time) int {
@@ -396,6 +427,7 @@ func (store *MemoryStore) removeLeaseLocked(lease UseLease) {
 	delete(store.acquiredByLease, lease.LeaseID)
 	delete(store.recoveryByLease, lease.LeaseID)
 	delete(store.heldUntilByLease, lease.LeaseID)
+	delete(store.markedByLease, lease.LeaseID)
 	delete(store.leasesByKey[key], lease.LeaseID)
 	if len(store.leasesByKey[key]) == 0 {
 		delete(store.leasesByKey, key)
@@ -488,8 +520,17 @@ func (store *MemoryStore) ListPendingUseRecoveries(
 		store.mu.RUnlock()
 		return PendingUseRecoveryPage{}, err
 	}
+	now := store.now().Round(0).UTC()
 	recoveries := make([]UseRecoveryBinding, 0, query.Limit+1)
-	for _, recovery := range store.recoveryByLease {
+	for leaseID, recovery := range store.recoveryByLease {
+		// A lease that was neither held nor marked and whose authority is still
+		// valid may belong to a running use. Reconciling it would release the
+		// fence under a live dispatch or quarantine a healthy sandbox.
+		_, held := store.heldUntilByLease[leaseID]
+		_, marked := store.markedByLease[leaseID]
+		if !held && !marked && now.Before(recovery.AuthorityExpiresAt) {
+			continue
+		}
 		if recovery.TenantID == query.TenantID && recovery.RecoveryID > query.AfterRecoveryID {
 			recoveries = append(recoveries, recovery)
 			sort.Slice(recoveries, func(left int, right int) bool {

@@ -262,12 +262,17 @@ func (service *Service) UseGateway(
 		return GatewayResponse{}, err
 	}
 	releaseLease := true
+	held := false
 	defer func() {
 		if releaseLease {
 			if err := service.releaseUse(ctx, lease); err != nil {
 				result.Recovery = recovery
 				resultErr = errors.Join(resultErr, err)
+				service.markUseForRecovery(ctx, lease, recovery)
 			}
+		} else if !held {
+			// A dependency panic or a failed hold write leaves the lease active.
+			service.markUseForRecovery(ctx, lease, recovery)
 		}
 	}()
 	defer clear(record.Value)
@@ -330,7 +335,7 @@ func (service *Service) UseGateway(
 		// Only this recovery ID stays pending. Other uses proceed, and the hold
 		// stops fencing rotation once it expires; a failed hold write leaves the
 		// stricter active fence in place until RecoverGateway.
-		service.holdUseForRecovery(ctx, lease, recovery)
+		held = service.holdUseForRecovery(ctx, lease, recovery)
 		failure := withContextCause(ctx, ErrGatewayFailed)
 		if ctx.Err() == nil && dispatchErr != nil &&
 			(errors.Is(dispatchErr, context.DeadlineExceeded) || errors.Is(dispatchErr, context.Canceled)) {
@@ -439,7 +444,12 @@ func (service *Service) UseSandbox(
 				result.InvocationID = request.InvocationID
 				result.Recovery = recovery
 				resultErr = errors.Join(resultErr, err)
+				service.markUseForRecovery(ctx, lease, recovery)
 			}
+		} else {
+			// Containment is unconfirmed: the lease stays as the fence and must
+			// be reconciled.
+			service.markUseForRecovery(ctx, lease, recovery)
 		}
 	}()
 	var record Record
@@ -800,16 +810,25 @@ func (service *Service) releaseUse(ctx context.Context, lease UseLease) error {
 	return nil
 }
 
-func (service *Service) holdUseForRecovery(ctx context.Context, lease UseLease, recovery UseRecoveryBinding) {
+func (service *Service) holdUseForRecovery(ctx context.Context, lease UseLease, recovery UseRecoveryBinding) bool {
 	holdUntil := service.now().Round(0).UTC().Add(service.recoveryHold)
 	if holdUntil.After(recovery.AuthorityExpiresAt) {
 		holdUntil = recovery.AuthorityExpiresAt
 	}
 	holdContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), service.recoveryTimeout)
 	defer cancel()
-	_ = service.store.HoldUseForRecovery(holdContext, UseRecoveryHold{
+	return service.store.HoldUseForRecovery(holdContext, UseRecoveryHold{
 		Lease: lease, Recovery: recovery, HoldUntil: holdUntil,
-	})
+	}) == nil
+}
+
+// markUseForRecovery makes a lease that stays active after its call returned
+// visible to reconciliation. It is best effort: if the store cannot record it,
+// the lease is enumerated once its authority deadline has passed.
+func (service *Service) markUseForRecovery(ctx context.Context, lease UseLease, recovery UseRecoveryBinding) {
+	markContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), service.recoveryTimeout)
+	defer cancel()
+	_ = service.store.MarkUseForRecovery(markContext, lease, recovery)
 }
 
 // classifyUseStoreError maps a Store use-admission failure to a public
