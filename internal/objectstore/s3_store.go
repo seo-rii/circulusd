@@ -27,6 +27,7 @@ var (
 	ErrUnavailable          = errors.New("objectstore: configured endpoint unavailable")
 	ErrInvalidConfiguration = errors.New("objectstore: invalid S3 configuration")
 	ErrClosed               = errors.New("objectstore: client closed")
+	ErrAccessDenied         = errors.New("objectstore: endpoint rejected the configured credentials")
 	errResponseTooLarge     = errors.New("objectstore: response exceeds limit")
 	s3BucketPattern         = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 	s3RegionPattern         = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -286,6 +287,8 @@ func s3Error(ctx context.Context, err error, operation string) error {
 	var response *smithyhttp.ResponseError
 	if errors.As(err, &response) {
 		switch response.HTTPStatusCode() {
+		case 401, 403:
+			return ErrAccessDenied
 		case 412, 409:
 			return ErrPreconditionFailed
 		case 404:
