@@ -3383,11 +3383,13 @@ ledger limit은 adapter 생성 시 거부한다.
 
 celld에 저장하는 shared native MCP aggregate는 traffic에 비례해 자라서는 안 된다. 각 transaction은 먼저 어떤 현재 authority도 닿을 수 없는 record를 정리한다.
 
-- invocation은 그 invocation을 가리키는 모든 grant가 settled retention(기본 1시간, 최대 7일) 이상 전에 만료됐고 결과가 settle된 경우에만 정리한다. admission된 effect는 terminal이고 turn slot을 반납했어야 하며, Session claimed wire row는 start claim이 없거나 `committed`여야 한다. `uncertain` 또는 `unknown` 실패, in-flight, server request reconciliation, parent cancellation, 진행 중인 server request가 남은 invocation은 grant를 포함한 모든 record를 유지한다. 정리할 때는 그 invocation의 effect, claim, provider start, cancellation claim, server request와 그 permit, grant, tool permit, wire row를 함께 제거한다. retention 동안 settled invocation은 Load, Recover, Admit replay로 읽을 수 있다.
+- invocation은 그 invocation을 가리키는 모든 grant가 settled retention(기본 1시간, 최대 7일) 이상 전에 만료됐고 결과가 settle된 경우에만 정리한다. admission된 effect는 terminal이고 turn slot을 반납했어야 하며, Session claimed wire row는 start claim이 없거나 `committed`여야 한다. 정리할 때는 그 invocation의 effect, claim, provider start, cancellation claim, server request와 그 permit, grant, tool permit, wire row를 함께 제거한다. retention 동안 settled invocation은 Load, Recover, Admit replay로 읽을 수 있다.
+- `uncertain` 또는 `unknown` 실패, in-flight, 중단된 채 남은 비terminal 상태, server request reconciliation, parent cancellation, 진행 중인 server request가 남은 invocation은 settle되지 않은 것이다. gateway에는 이런 invocation을 나중에 settle할 경로가 없으므로 무기한 보존하지 않는다. 그 invocation을 가리키는 모든 grant가 unsettled retention(기본 24시간, 최대 30일) 이상 전에 만료됐고 provider start, cancellation, server request lease가 하나도 남아 있지 않으면 turn slot을 포함한 모든 record를 함께 정리한다. 그 전까지는 grant를 포함한 모든 record를 유지한다.
+- effect나 wire row가 있던 invocation을 정리하면 payload가 없는 retired record(정리 시각, unsettled 여부)를 남긴다. retired record가 있는 동안 같은 invocation에 대한 grant provisioning은 `ErrInvocationRetired`로 거부하므로, 정리된 invocation을 replay해도 다시 dispatch되지 않는다. retired record는 정리 뒤 grant 최대 수명(24시간)과 settled retention을 합한 시간이 지나면 제거하고, `maximumRecords / 2`개를 넘으면 오래된 것부터 제거한다. 한 번도 쓰이지 않은 grant만 있던 invocation은 retired record를 남기지 않는다. 이 기간이 지난 뒤의 replay는 호출자의 settlement 기록으로 막아야 한다.
 - turn fence는 남은 record가 가리키지 않고, 마지막 기록 뒤 grant 최대 수명(24시간)과 settled retention을 합한 시간이 지난 경우에만 제거한다. 따라서 fence보다 앞선 stale provisioning replay는 계속 그 fence에 거부된다.
 - 전달된 audit row는 acknowledge된 것만 `min(256, maximumRecords / 2)`개까지 ring으로 유지한다. acknowledge되지 않은 row는 버리지 않는다.
 - 한 exchange에서 ping이 아닌 server request는 최대 16개까지 audit된 거부를 만든다. 그다음 요청은 limit 초과로 audit하고 응답 없이 exchange를 포기하므로 그 call은 완료로 보고되지 않는다.
-- native state schema는 v3이며 exact v2 state를 읽을 수 있다.
+- native state schema는 v4이며 exact v2, v3 state를 읽을 수 있다.
 
 ## 28. Model Gateway
 
