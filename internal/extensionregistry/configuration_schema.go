@@ -227,10 +227,14 @@ func portableECMAScriptPattern(pattern string) string {
 				index += len(`\uD83D\uDE00`) - 1
 				continue
 			}
+			// A quantified assertion is a syntax error in Unicode mode, and
+			// regexp2 refuses \b and \B followed by one. The group the rewrite
+			// would emit could be quantified, so such an escape is left as is.
+			quantified := index+2 < len(pattern) && strings.IndexByte("*+?{", pattern[index+2]) >= 0
 			switch {
-			case pattern[index+1] == 'b' && !inClass:
+			case pattern[index+1] == 'b' && !inClass && !quantified:
 				portable.WriteString(ecmaScriptWordBoundary)
-			case pattern[index+1] == 'B' && !inClass:
+			case pattern[index+1] == 'B' && !inClass && !quantified:
 				portable.WriteString(ecmaScriptNonWordBoundary)
 			default:
 				portable.WriteString(pattern[index : index+2])

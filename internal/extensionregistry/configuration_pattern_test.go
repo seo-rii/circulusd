@@ -68,3 +68,21 @@ func TestSchemaPatternDotFollowsModifierGroups(t *testing.T) {
 		}
 	}
 }
+
+// A quantified \b or \B is a syntax error in Unicode mode. The rewrite emits a
+// group, which could be quantified, so it must not turn a rejected pattern
+// into an accepted one.
+func TestSchemaPatternQuantifiedWordBoundaryStaysRejected(t *testing.T) {
+	t.Parallel()
+	compiled := &compiledConfigurationSchema{}
+	for _, pattern := range []string{`\b+`, `\b*`, `\b?`, `\b{2}`, `\B{1,2}`, `a\b?c`, `x\B+y`} {
+		if _, err := compiled.compileRegexp(pattern); err == nil {
+			t.Errorf("compileRegexp(%q) error = nil, want the Unicode-mode syntax error", pattern)
+		}
+	}
+	for _, pattern := range []string{`[\b]+`, `\\b+`, `\b\w+\b`} {
+		if _, err := compiled.compileRegexp(pattern); err != nil {
+			t.Errorf("compileRegexp(%q) error = %v", pattern, err)
+		}
+	}
+}
