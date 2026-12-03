@@ -114,7 +114,18 @@ func QualifyReport(ctx context.Context, probe CredentialProbe) conformance.Repor
 		default:
 			result.Status = conformance.Pass
 		}
-		_ = collector.Add(result)
+		if err := collector.Add(result); err != nil {
+			// The probe's provenance does not validate (a digest that is not
+			// canonical sha256, for one). Dropping the result would leave the
+			// component missing with no cause; report it instead, without the
+			// rejected evidence.
+			_ = collector.Add(conformance.Result{
+				Component: check.Component,
+				Status:    conformance.Fail,
+				Reason:    fmt.Sprintf("check %q returned invalid evidence: %v", check.ID, err),
+				Evidence:  evidence(Provenance{Reference: provenance.Reference}),
+			})
+		}
 	}
 	return collector.Report()
 }

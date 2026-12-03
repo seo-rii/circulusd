@@ -65,6 +65,33 @@ func mustCollect(t *testing.T, report conformance.Report) {
 	}
 }
 
+func TestQualifyReportReportsInvalidProbeEvidencePerComponent(t *testing.T) {
+	t.Parallel()
+	// Not a canonical sha256 digest, so the collector rejects every result.
+	report := QualifyReport(context.Background(), fakeProbe{provenance: Provenance{Version: "1", BinaryDigest: "sha256:ABCDEF"}})
+	checks := RequiredChecks()
+	if len(report.Results) != len(checks) {
+		t.Fatalf("report has %d results for %d required checks: %+v", len(report.Results), len(checks), report.Results)
+	}
+	byComponent := make(map[string]conformance.Result, len(report.Results))
+	for _, result := range report.Results {
+		byComponent[result.Component] = result
+	}
+	for _, check := range checks {
+		result, found := byComponent[check.Component]
+		if !found {
+			t.Fatalf("component %q is missing from the report", check.Component)
+		}
+		if result.Status != conformance.Fail || !strings.Contains(result.Reason, "invalid evidence") ||
+			!strings.Contains(result.Reason, check.ID) {
+			t.Fatalf("component %q = %s %q, want FAIL naming the invalid evidence and the check", check.Component, result.Status, result.Reason)
+		}
+		if result.Evidence.BinaryDigest != "" {
+			t.Fatalf("component %q kept the rejected digest %q", check.Component, result.Evidence.BinaryDigest)
+		}
+	}
+}
+
 func TestQualifyReportWithoutProbeIsUnavailablePerComponent(t *testing.T) {
 	t.Parallel()
 	report := QualifyReport(context.Background(), nil)
