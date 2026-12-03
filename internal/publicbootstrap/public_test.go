@@ -3,6 +3,7 @@ package publicbootstrap_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -103,6 +104,21 @@ func (store *credentials) RevokePAT(_ context.Context, id string, at time.Time) 
 	return next, nil
 }
 
+func (store *credentials) ListPATsForUser(_ context.Context, userID string) ([]auth.PATRecord, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.err != nil {
+		return nil, store.err
+	}
+	var result []auth.PATRecord
+	for _, record := range store.records {
+		if record.UserID == userID {
+			result = append(result, record)
+		}
+	}
+	return result, nil
+}
+
 type state struct {
 	*contract.ProductionProofs
 	principal      sessionevent.Principal
@@ -114,6 +130,7 @@ type state struct {
 	authorizations []sessionevent.AuthorizationRequest
 	reads          []sessionevent.AuthorizedSessionEventPageRequest
 	wait           chan struct{}
+	outage         error
 }
 
 func (source *state) SessionEventReader() dependency.Verified[sessionevent.SessionEventPageReader] {
@@ -130,8 +147,11 @@ func (source *state) Authorize(ctx context.Context, request sessionevent.Authori
 		<-ctx.Done()
 		return sessionevent.AuthorizationPermit{}, ctx.Err()
 	}
+	if source.outage != nil {
+		return sessionevent.AuthorizationPermit{}, source.outage
+	}
 	if request.Principal != source.principal || request.SessionID != source.sessionID {
-		return sessionevent.AuthorizationPermit{}, errors.New("private current ACL diagnostic")
+		return sessionevent.AuthorizationPermit{}, fmt.Errorf("%w: private current ACL diagnostic", sessionevent.ErrAccessDenied)
 	}
 	return sessionevent.AuthorizationPermit{Operation: request.Operation, Principal: request.Principal, SessionID: request.SessionID, AuthorizationGeneration: 7, Proof: sessionevent.OpaqueAuthorizationProof{9}}, nil
 }
@@ -225,7 +245,10 @@ func TestQualifiedPublicGraphConnectsPATAdmissionReplayAndSSE(t *testing.T) {
 	if response.Code != 200 || !strings.Contains(response.Body.String(), "id: 1\nevent: turn.accepted\n") || len(f.state.reads) != 1 {
 		t.Fatalf("SSE=%d/%s", response.Code, response.Body)
 	}
-	if f.state.factories != 1 || len(f.store.audits) != 2 || f.store.audits[1].Kind != auth.PATAuditUsed || f.store.audits[1].Scope != "turns:create" ||
+	// Two admissions inside one audit window write one "used" row; the first
+	// read writes its own, so the read scope is audited as well.
+	if f.state.factories != 1 || len(f.store.audits) != 3 || f.store.audits[1].Kind != auth.PATAuditUsed || f.store.audits[1].Scope != "turns:create" ||
+		f.store.audits[2].Kind != auth.PATAuditUsed || f.store.audits[2].Scope != f.config.ReadEventsScope ||
 		f.state.reads[0].Authorization.Operation != sessionevent.OperationReadEvents {
 		t.Fatal("actual credential/audit/ACL paths not used")
 	}
@@ -253,7 +276,7 @@ func TestInvalidQualificationFailsBeforeAdmissionFactory(t *testing.T) {
 }
 
 func TestAuthenticationAndCurrentACLFailuresPreventSessionIO(t *testing.T) {
-	for _, scenario := range []string{"invalid-token", "wrong-scope", "other-principal", "audit-failure", "revoked"} {
+	for _, scenario := range []string{"invalid-token", "wrong-scope", "other-principal", "acl-outage", "audit-failure", "revoked"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newFixture(t)
 			graph, err := publicbootstrap.New(context.Background(), f.config)
@@ -267,12 +290,21 @@ func TestAuthenticationAndCurrentACLFailuresPreventSessionIO(t *testing.T) {
 			case "invalid-token":
 				token = "invalid"
 			case "wrong-scope":
+				// A valid token without the operation's scope is a denial,
+				// not an invalid credential.
 				token, _, err = f.pat.Issue(context.Background(), f.state.principal.TenantID, f.state.principal.SubjectID, []string{"events:read"}, time.Hour)
+				want = http.StatusForbidden
 			case "other-principal":
 				token, _, err = f.pat.Issue(context.Background(), f.state.principal.TenantID, identifier(t, identity.Subject), []string{"turns:create"}, time.Hour)
 				want = http.StatusForbidden
+			case "acl-outage":
+				// The ACL source could not decide: not a denial (P-7).
+				f.state.outage = errors.New("private ACL source outage")
+				want = http.StatusInternalServerError
 			case "audit-failure":
+				// The credential could not be checked: not "token invalid".
 				f.store.err = errors.New("private audit storage diagnostic")
+				want = http.StatusInternalServerError
 			case "revoked":
 				_, err = f.pat.Revoke(context.Background(), f.record.ID)
 			}
@@ -283,8 +315,8 @@ func TestAuthenticationAndCurrentACLFailuresPreventSessionIO(t *testing.T) {
 			if response.Code != want || len(f.state.admissions) != 0 || len(f.state.reads) != 0 || strings.Contains(response.Body.String(), "private") {
 				t.Fatalf("denial=%d/%s, admissions=%d", response.Code, response.Body, len(f.state.admissions))
 			}
-			if want == http.StatusUnauthorized && len(f.state.authorizations) != 0 {
-				t.Fatal("authentication denial reached ACL")
+			if scenario != "other-principal" && scenario != "acl-outage" && len(f.state.authorizations) != 0 {
+				t.Fatal("authentication refusal reached ACL")
 			}
 		})
 	}

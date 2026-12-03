@@ -283,7 +283,10 @@ func (transport *StreamableHTTPTransport) exchangeWithServerRequests(ctx context
 	reader := &io.LimitedReader{R: response.Body, N: int64(transport.config.MaximumResponseBytes) + 1}
 	if id == "" {
 		body, err := io.ReadAll(reader)
-		if err != nil || response.StatusCode != http.StatusAccepted || len(body) != 0 {
+		if err != nil {
+			return MCPWireResponse{}, ErrProviderUnavailable
+		}
+		if response.StatusCode != http.StatusAccepted || len(body) != 0 {
 			return MCPWireResponse{}, ErrProtocolMismatch
 		}
 		return MCPWireResponse{ConnectionRef: session}, nil
@@ -297,7 +300,10 @@ func (transport *StreamableHTTPTransport) exchangeWithServerRequests(ctx context
 	}
 	if media == "application/json" {
 		data, err := io.ReadAll(reader)
-		if err != nil || len(data) > transport.config.MaximumResponseBytes {
+		if err != nil {
+			return MCPWireResponse{}, ErrProviderUnavailable
+		}
+		if len(data) > transport.config.MaximumResponseBytes {
 			return MCPWireResponse{}, ErrProtocolMismatch
 		}
 		if validMCPResponse(data, id) != nil {
@@ -392,6 +398,11 @@ func (transport *StreamableHTTPTransport) exchangeWithServerRequests(ctx context
 			}
 		}
 	}
+	// A failed body read is a transport failure. An over-long line is the
+	// server's, and so is a stream that ended without the response.
+	if err := scanner.Err(); err != nil && !errors.Is(err, bufio.ErrTooLong) {
+		return MCPWireResponse{}, ErrProviderUnavailable
+	}
 	return MCPWireResponse{}, ErrProtocolMismatch
 }
 
@@ -449,8 +460,17 @@ func (transport *StreamableHTTPTransport) sendServerResponse(ctx context.Context
 
 func validMCPResponse(data []byte, id string) error {
 	message, err := decodeMCPMessage(data)
+	if err != nil {
+		return ErrProtocolMismatch
+	}
+	return validMCPResponseMessage(message, id)
+}
+
+// validMCPResponseMessage checks an already decoded message, for callers that
+// also need its fields.
+func validMCPResponseMessage(message mcpRPCMessage, id string) error {
 	var responseID string
-	if err != nil || message.Method != "" || len(message.Params) != 0 || json.Unmarshal(message.ID, &responseID) != nil || responseID != id ||
+	if message.Method != "" || len(message.Params) != 0 || json.Unmarshal(message.ID, &responseID) != nil || responseID != id ||
 		(len(message.Result) == 0) == (len(message.Error) == 0) {
 		return ErrProtocolMismatch
 	}

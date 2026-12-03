@@ -140,8 +140,9 @@ helm template circ deploy/helm/circulusd --set image.tag=0.3.0-dev | kubectl app
 - `profile=development-reference` (default) — runs `platformd-dev`. Clean
   bring-up, loopback `/v1/status`, diagnostic control socket.
 - `profile=production-diagnostic` — runs `platformd`. Its production graph is
-  intentionally incomplete, so it logs `production graph is unavailable` and
-  degrades to serving only the diagnostic control socket. Provide operator files
+  intentionally incomplete, so it logs `production graph is unavailable` (or,
+  when the production bootstrap itself succeeds, `the production graph is not
+  composed yet`) and degrades to serving only the diagnostic control socket. Provide operator files
   (`config.yaml`, `release-manifest.json`, `release-trust-roots.json`) through a
   pre-created Secret if you want it to *attempt* (and honestly fail) the
   production bootstrap:

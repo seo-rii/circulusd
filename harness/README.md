@@ -68,9 +68,9 @@ circulusd 의 코드는 그대로 쓰고(수정 없음), 이 저장소는 circul
   작업 디렉터리 `/workspace` 는 세션 안에서 호출 사이에 유지됩니다. 한 시간(`CIRCULUSD_TEST_SANDBOX_SESSION_IDLE`) 놀면 회수되고,
   동시 세션 상한(`CIRCULUSD_TEST_SANDBOX_MAX_SESSIONS`, 기본 16)을 넘으면 가장 오래 쉰 세션이 먼저 회수됩니다. 세션을
   `DELETE /v1/sessions/{id}` 하면 그 샌드박스도 내려갑니다. 회수·삭제·재기동 시 그 세션의 `/workspace` 는 사라집니다.
-- sandboxd 의 idempotency 원장은 세대(generation)마다 4096 키가 상한이고 비워지지 않습니다. 에이전트는 키가 붙은 RPC(spawn, stdin,
-  cancel …)를 세며 예산(기본 3800)에 닿으면, 또는 sandboxd 가 죽거나 `ResourceExhausted` 를 돌려주거나 응답을 멈추면(단항 RPC 는
-  35 초에 끊김) 그 세션의 sandboxd 만 다음 세대로 다시 띄웁니다. 그 호출은 sandboxd 가 spawn 을 받아들이기 전에 실패한 경우에만
+- sandboxd 의 idempotency 원장은 동시에 4096 키가 상한이지만 receipt 가 만료되므로(성공한 stdin·wait 는 남기지 않고 나머지는
+  10 분 뒤 삭제) 에이전트는 RPC 횟수로 세대(generation)를 바꾸지 않습니다(`--ledger-budget` 은 받기만 하고 무시합니다). sandboxd 가
+  죽거나 `ResourceExhausted` 를 돌려주거나 응답을 멈추면(단항 RPC 는 35 초에 끊김) 그 세션의 sandboxd 만 다음 세대로 다시 띄웁니다. 그 호출은 sandboxd 가 spawn 을 받아들이기 전에 실패한 경우에만
   한 번 다시 실행합니다(결과 앞에 `note:` 로 재기동과 workspace 초기화 사실이 적힘). spawn 뒤에 끊겼다면 스크립트가 이미 돌았을 수
   있으므로(`python` 의 replay 정책은 `never`) 다시 돌리지 않고 실패로 보고하며, 새 샌드박스는 다음 호출을 기다립니다.
 - 기동 시 에이전트는 일회용 샌드박스를 띄워 `print('ok')` 를 실제로 돌려 보고(probe) 실패하면 종료하므로, 런처가 깨진 채로
@@ -87,7 +87,7 @@ circulusd 의 코드는 그대로 쓰고(수정 없음), 이 저장소는 circul
 | launcher | sandboxd `--backend` | 격리 | 이전 개발 환경 기록¹ |
 |---|---|---|---|
 | `nsjail` | `nsjail` | NsJail 이 tmpfs 루트에 `/usr` 읽기 전용 bind, user/mount/pid/net/ipc/uts 네임스페이스, uid 매핑은 newuidmap, rlimit, no_new_privs. sandboxd 는 내부 root 로 CAP_SETUID/SETGID/KILL 만 가지고, 파이썬은 `setpriv` 로 subuid 에 매핑된 uid 1000 으로 실행 | O |
-| `docker` | `docker` | 세션당 컨테이너: `--network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 512m --user <uid>`, tmpfs `/workspace`, 이미지 기본 `python:3.14-slim`(`CIRCULUSD_TEST_SANDBOX_IMAGE`). nonce 는 컨테이너 stdin → fd 3. 제어 소켓은 `/mnt/wsl` 공유 tmpfs. **주의**: 비root `--user` 는 setuid 능력이 없어 sandboxd 와 파이썬이 같은 uid 로 돌며, 파이썬이 자기 세션의 sandboxd 를 죽이거나 제어 소켓을 건드릴 수는 있습니다(다른 세션·호스트에는 닿지 않음). 격리가 중요하면 nsjail 을 쓰세요 | O (WSL 안 docker.io 29.1.3) |
+| `docker` | `docker` | 세션당 컨테이너: `--network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 512m --memory-swap 512m --user <uid>`, tmpfs `/workspace`, 이미지 기본 `python:3.14-slim`(`CIRCULUSD_TEST_SANDBOX_IMAGE`). nonce 는 컨테이너 stdin → fd 3. 제어 소켓은 `/mnt/wsl` 공유 tmpfs. **주의**: 비root `--user` 는 setuid 능력이 없어 sandboxd 와 파이썬이 같은 uid 로 돌며, 파이썬이 자기 세션의 sandboxd 를 죽이거나 제어 소켓을 건드릴 수는 있습니다(다른 세션·호스트에는 닿지 않음). 격리가 중요하면 nsjail 을 쓰세요 | O (WSL 안 docker.io 29.1.3) |
 | `unshare` | `nsjail` (라벨) | util-linux `unshare` 네임스페이스 + 에이전트의 `jail-init`(mount(2)/pivot_root). 파이썬은 `prlimit`(nproc 256, as 2 GiB, fsize 512 MiB, nofile 512, core 0) 아래 `setpriv` 로 uid 1000 으로 실행, `/tmp` 는 64 MiB. nsjail 이 없을 때의 대역이며 seccomp 등은 없음 | O |
 
 ¹ 가져온 하네스의 개발 환경 기록입니다. 현재 호스트의 실행 증거나 production qualification을 뜻하지 않습니다.
@@ -107,8 +107,8 @@ CIRCULUSD_TEST_SANDBOX_LIVE=1 CIRCULUSD_TEST_SANDBOX_LAUNCHER=nsjail node --test
 # Windows/WSL2에서는 CIRCULUSD_TEST_SANDBOX_DISTRO=Ubuntu-24.04 로 준비된 배포판을 선택할 수 있습니다.
 ```
 
-라이브 테스트는 격리(uid, cwd `/workspace`, 호스트 파일·네트워크·환경 없음), 세션 간 workspace 분리, 제한 시간, 원장 예산에 따른
-세대 재기동, abort 취소를 선택한 launcher에서 검사합니다. 실행하려면 바이너리와 해당 launcher가 준비된 호스트가 필요합니다.
+라이브 테스트는 격리(uid, cwd `/workspace`, 호스트 파일·네트워크·환경 없음), 세션 간 workspace 분리, 제한 시간, 키가 붙은 RPC 횟수와
+무관한 workspace 유지, abort 취소를 선택한 launcher에서 검사합니다. 실행하려면 바이너리와 해당 launcher가 준비된 호스트가 필요합니다.
 테스트 전용 `CIRCULUSD_TEST_SANDBOX_LIVE=1` 또는 명시적인 `CIRCULUSD_TEST_SANDBOX_LAUNCHER`/`DISTRO` 설정이 실행을 선택합니다.
 이 설정이 모두 없으면 sandbox를 시작하거나 가용성을 probe하지 않고 이유와 함께 skip합니다. 명시적으로 선택한 경우 바이너리 누락,
 기동 실패, probe 실패는 **테스트 실패와 nonzero 종료 코드**를 반환합니다. 진단은 최대 8개의 분류된 로그와 종료 코드만 포함하고,
@@ -147,7 +147,7 @@ DELETE /v1/sessions/{id}                             -> 204
 ```
 
 SSE 이벤트: `turn.accepted`, `checkpoint`, `model.started`, `model.thinking`(ephemeral), `model.delta`(ephemeral), `model.settled`,
-`tool.started`, `tool.stdout`(ephemeral), `tool.completed`, `turn.completed` / `turn.failed` / `turn.aborted`.
+`tool.started`, `tool.completed`(도구 출력 전체 포함), `turn.completed` / `turn.failed` / `turn.aborted`.
 durable 이벤트에만 `id:` 가 붙고, 재접속 시 `Last-Event-ID` 이후만 다시 보냅니다.
 
 ## 알아둘 것

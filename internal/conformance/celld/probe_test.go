@@ -72,7 +72,7 @@ func TestQualifyReferenceProbePassesButIsNotPromotable(t *testing.T) {
 
 func TestQualifyNonReferenceProbeCarriesExternalEvidence(t *testing.T) {
 	t.Parallel()
-	result := Qualify(context.Background(), fakeProbe{provenance: Provenance{Version: "0.3.0", Reference: false}})
+	result := Qualify(context.Background(), fakeProbe{provenance: Provenance{Version: "0.3.0", BinaryDigest: "sha256:" + strings.Repeat("ab", 32), Reference: false}})
 	if result.Status != conformance.Pass {
 		t.Fatalf("result = %+v, want PASS", result)
 	}
@@ -131,5 +131,25 @@ func TestRequiredChecksCoverDurabilityContract(t *testing.T) {
 		if !covered {
 			t.Fatalf("required durability check %q is missing", id)
 		}
+	}
+}
+
+func TestQualifyProbeWithoutBinaryDigestIsNotPromotable(t *testing.T) {
+	t.Parallel()
+	// The zero Provenance is what a test double returns when it sets nothing.
+	result := Qualify(context.Background(), fakeProbe{})
+	if result.Status != conformance.Pass {
+		t.Fatalf("result = %+v, want PASS", result)
+	}
+	if result.Evidence.Class != conformance.EvidenceClassReferenceOnly {
+		t.Fatalf("evidence = %+v, want reference-only without a binary digest", result.Evidence)
+	}
+	collector := conformance.NewCollector()
+	if err := collector.Add(result); err != nil {
+		t.Fatalf("Add() error = %v", err)
+	}
+	profile := conformance.Profile{Name: "production", Production: true, Required: []string{result.Component}}
+	if err := collector.Evaluate(profile); err == nil {
+		t.Fatal("production profile accepted a PASS from a probe that named no binary")
 	}
 }

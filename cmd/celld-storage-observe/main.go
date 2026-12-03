@@ -29,7 +29,7 @@ import (
 
 	"github.com/hancomac/circulusd/internal/celldbridge"
 	celldconformance "github.com/hancomac/circulusd/internal/conformance/celld"
-	"golang.org/x/sys/unix"
+	"github.com/hancomac/circulusd/internal/privatefile"
 )
 
 type observationConfig struct {
@@ -60,12 +60,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		(*phase != "seed" && *phase != "verify" && *phase != "stale-cas" && *phase != "response-loss") ||
 		(*phase == "seed" && *seedPath != "") || (*phase != "seed" && *seedPath == "") {
 		fmt.Fprintln(stderr, "storage observation: --config, --phase and --output required; non-seed phases also require --seed")
-		return 1
+		return 2
 	}
 	var config observationConfig
 	if readPrivateJSON(*configPath, &config) != nil || !validConfig(config) {
 		fmt.Fprintln(stderr, "storage observation: invalid private configuration")
-		return 1
+		return 2
 	}
 	rootKey, _ := hex.DecodeString(config.RootKeyHex)
 	defer clear(rootKey)
@@ -73,13 +73,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	client, err := celldbridge.NewClient(clientConfig)
 	if err != nil {
 		fmt.Fprintln(stderr, "storage observation: invalid loopback endpoint or authentication configuration")
-		return 1
+		return 2
 	}
 	defer client.Close()
 	var seed celldconformance.ObservationReport
 	if *phase != "seed" && readPrivateJSON(*seedPath, &seed) != nil {
 		fmt.Fprintln(stderr, "storage observation: invalid private seed report")
-		return 1
+		return 2
 	}
 	output, err := openPrivateReport(*outputPath)
 	if err != nil {
@@ -278,40 +278,13 @@ func openPrivateReport(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	parent, err := unix.Open(filepath.Dir(absolute), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer unix.Close(parent)
-	var stat unix.Stat_t
-	if unix.Fstat(parent, &stat) != nil || stat.Uid != uint32(os.Geteuid()) || stat.Mode&0077 != 0 {
-		return nil, errors.New("report parent not private")
-	}
-	fd, err := unix.Openat(parent, filepath.Base(absolute), unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, err
-	}
-	return os.NewFile(uintptr(fd), "raw-observation-report"), nil
+	return privatefile.Create(absolute, "raw-observation-report")
 }
 
 func readPrivateJSON(path string, destination any) error {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	data, err := privatefile.ReadOwned(path, 65536)
 	if err != nil {
 		return err
-	}
-	file := os.NewFile(uintptr(fd), "raw-observation-input")
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
-		return errors.New("invalid input file")
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 || info.Mode().Perm()&0077 != 0 {
-		return errors.New("input must be private owned regular file")
-	}
-	data, err := io.ReadAll(io.LimitReader(file, 65537))
-	if err != nil || len(data) > 65536 {
-		return errors.New("input exceeds limit")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()

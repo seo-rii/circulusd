@@ -8,8 +8,10 @@
 // that UID only the protocol roles configured for it. The socket is owner-only
 // (0600) unless the server is given a socket group, which makes it 0660 so
 // peers under other UIDs can reach it; the UID check still decides admission.
-// A client accepts group access only for the group it expects and can pin the
-// socket owner to the expected server UID. Handshake requires the
+// A client accepts group access only for the group it expects. It accepts a
+// socket owned by the server UID it was told to expect, or else only one owned
+// by its own UID or root, and it refuses a socket path whose ancestors another
+// user could rearrange. Handshake requires the
 // peer to support protocol version 1.0, the same descriptor digest and a
 // 32-byte client nonce. It returns a nonce proof and an HMAC-signed session
 // token, bound to the peer UID and role, that expires after five minutes.

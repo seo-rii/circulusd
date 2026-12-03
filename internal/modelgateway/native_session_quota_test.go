@@ -78,7 +78,7 @@ func (host *sessionQuotaHost) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	host.mu.Lock()
 	defer host.mu.Unlock()
 	id := request["requestId"].(string)
-	response, _ := canonical.Encode(canonical.Map{"protocol": "circulus.v1alpha1", "major": int64(1), "minor": int64(0), "schemaDigest": "sha256:3d561be71af59af3212c6acb094f01568d59786d8c99c32f707c26bbedab2970", "requestId": id, "payload": canonical.Map{"ok": true, "result": host.result}}, canonical.DefaultOptions())
+	response, _ := canonical.Encode(canonical.Map{"protocol": "circulus.v1alpha1", "major": int64(1), "minor": int64(0), "schemaDigest": "sha256:38589e1afd413a3e7a0c5a9560d52fb2c31da0993d5631a75477d0a3ac118da0", "requestId": id, "payload": canonical.Map{"ok": true, "result": host.result}}, canonical.DefaultOptions())
 	const contentType = "application/vnd.circulusd.state-broker-ingress+cbor"
 	requestDigest, bodyDigest := sha256.Sum256(body), sha256.Sum256(response)
 	keyMAC := hmac.New(sha256.New, bytes.Repeat([]byte{4}, 32))
@@ -395,35 +395,175 @@ func TestNativeSessionQuotaReleaseRequiresAuthenticatedPreDispatchReceiptAndRepl
 	}
 }
 
-func TestNativeSessionQuotaHoldsMissingInterruptedAndDispatchedFailedFacts(t *testing.T) {
-	for _, mode := range []string{"missing", "interrupted", "failed-after-start", "normal-failure"} {
+func TestNativeSessionQuotaHoldsMissingSettlement(t *testing.T) {
+	f := newSessionQuotaFixture(t)
+	receipt, err := f.bridge.Reconcile(context.Background(), f.request, f.operation)
+	if err != nil || receipt.Disposition != QuotaDispositionHold {
+		t.Fatalf("unsettled reservation was not held: %v", err)
+	}
+	_, err = nativeModelOperation(context.Background(), f.factory, func(state *nativeModelState) (bool, error) {
+		if nativeReservationCharge(state, state.Reservations[f.request.InvocationID.String()]) != 28 {
+			t.Fatal("held reservation undercharged")
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setSettledFailure stores a final Session settlement that proves no usage.
+func (f *sessionQuotaFixture) setSettledFailure(mode string) {
+	switch mode {
+	case "interrupted":
+		f.setReceipt(f.settlement(1, broker.RecoverySettlementInterrupted, effectledger.Terminal{}))
+	case "failed-after-start":
+		f.setReceipt(f.settlement(1, broker.RecoverySettlementFailed, effectledger.Terminal{}))
+	case "normal-failure":
+		f.operation.Kind = broker.OperationSettlement
+		r := f.settlement(1, "", effectledger.Terminal{})
+		r["error"] = canonical.Map{"code": uint64(v1.ErrorCode_ERROR_CODE_UNAVAILABLE), "reason": "provider.failed", "message": "failed", "retryable": false, "retryAfterMs": uint64(0), "metadata": canonical.Map{}, "requestId": nil}
+		f.setReceipt(r)
+	}
+}
+
+// admitExtra reserves another invocation of the fixture's size.
+func (f *sessionQuotaFixture) admitExtra(t *testing.T, seed byte) (QuotaPermit, error) {
+	t.Helper()
+	scope := f.reference.scope
+	scope.EffectID = mustID(t, identity.Effect, 40+seed)
+	scope.InvocationID = mustID(t, identity.Invocation, 50+seed)
+	if err := f.factory.ProvisionGrant(context.Background(), nativeModelGrant(t, f.reference, scope, "fixture-extra-"+scope.InvocationID.String())); err != nil {
+		t.Fatal(err)
+	}
+	request := f.request
+	request.EffectID, request.InvocationID = scope.EffectID, scope.InvocationID
+	return f.factory.Candidates().Quota.Admit(context.Background(), request)
+}
+
+// A final Session settlement that proves no usage consumes the whole
+// reservation: the provider may have used it, and nothing can settle it later.
+func TestNativeSessionQuotaChargesSettledFailuresAtTheReservation(t *testing.T) {
+	for _, mode := range []string{"interrupted", "failed-after-start", "normal-failure"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSessionQuotaFixture(t)
-			switch mode {
-			case "interrupted":
-				f.setReceipt(f.settlement(1, broker.RecoverySettlementInterrupted, effectledger.Terminal{}))
-			case "failed-after-start":
-				f.setReceipt(f.settlement(1, broker.RecoverySettlementFailed, effectledger.Terminal{}))
-			case "normal-failure":
-				f.operation.Kind = broker.OperationSettlement
-				r := f.settlement(1, "", effectledger.Terminal{})
-				r["error"] = canonical.Map{"code": uint64(v1.ErrorCode_ERROR_CODE_UNAVAILABLE), "reason": "provider.failed", "message": "failed", "retryable": false, "retryAfterMs": uint64(0), "metadata": canonical.Map{}, "requestId": nil}
-				f.setReceipt(r)
-			}
+			f.setSettledFailure(mode)
 			receipt, err := f.bridge.Reconcile(context.Background(), f.request, f.operation)
-			if err != nil || receipt.Disposition != QuotaDispositionHold {
-				t.Fatalf("unknown start was released: %v", err)
+			if err != nil || receipt.Disposition != QuotaDispositionConsume || receipt.Usage != (Usage{InputTokens: 11, OutputTokens: 17}) ||
+				receipt.ProviderRequestID != "" || receipt.SessionEventSequence != 11 || receipt.DispatchAttempt != 1 {
+				t.Fatalf("settled failure was not charged at the reservation: disposition=%s usage=%v error=%v", receipt.Disposition, receipt.Usage, err)
 			}
-			_, err = nativeModelOperation(context.Background(), f.factory, func(state *nativeModelState) (bool, error) {
-				if nativeReservationCharge(state, state.Reservations[f.request.InvocationID.String()]) != 28 {
-					t.Fatal("held reservation undercharged")
+			if replay, err := f.bridge.Reconcile(context.Background(), f.request, f.operation); err != nil || replay != receipt {
+				t.Fatalf("replay changed the settlement: %v", err)
+			}
+			// The aggregate reopens with the projection.
+			if _, err := nativeModelOperation(context.Background(), f.factory, func(state *nativeModelState) (bool, error) {
+				if charge := nativeReservationCharge(state, state.Reservations[f.request.InvocationID.String()]); charge != 0 {
+					t.Fatalf("settled reservation still charges %d", charge)
 				}
 				return true, nil
-			})
-			if err != nil {
+			}); err != nil {
 				t.Fatal(err)
 			}
+			// Limit 100, 28 per reservation: three more fit, a fourth does not.
+			for index := range byte(4) {
+				permit, err := f.admitExtra(t, index)
+				if index < 3 && err != nil {
+					t.Fatalf("settled reservation kept its capacity: %v", err)
+				}
+				if index == 3 && (!errors.Is(err, ErrQuotaExceeded) || permit != (QuotaPermit{})) {
+					t.Fatal("settled capacity permitted overspend")
+				}
+			}
 		})
+	}
+}
+
+// A hold that an earlier build recorded for a final settlement becomes final
+// when the same settlement is reconciled again.
+func TestNativeSessionQuotaStoredHoldForSettledFailureBecomesFinal(t *testing.T) {
+	f := newSessionQuotaFixture(t)
+	f.setSettledFailure("failed-after-start")
+	consumed, err := f.bridge.Reconcile(context.Background(), f.request, f.operation)
+	if err != nil || consumed.Disposition != QuotaDispositionConsume {
+		t.Fatalf("reconcile: %v", err)
+	}
+	key := f.request.InvocationID.String()
+	if _, err := nativeModelOperation(context.Background(), f.factory, func(state *nativeModelState) (bool, error) {
+		held := state.Projections[key]
+		held.Receipt.Disposition, held.Receipt.Usage = QuotaDispositionHold, Usage{}
+		digest, err := nativeSessionQuotaDigest(held, f.factory.stateOptions())
+		if err != nil {
+			return false, err
+		}
+		held.Receipt.WitnessDigest = digest
+		state.Projections[key] = held
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nativeModelOperation(context.Background(), f.factory, func(state *nativeModelState) (bool, error) {
+		if nativeReservationCharge(state, state.Reservations[key]) != 28 {
+			t.Fatal("stored hold was not outstanding")
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A different settlement with the same sequence cannot replace the hold.
+	f.setSettledFailure("interrupted")
+	if _, err := f.bridge.Reconcile(context.Background(), f.request, f.operation); !errors.Is(err, ErrQuotaConflict) {
+		t.Fatalf("stored hold replaced by another settlement: %v", err)
+	}
+	f.setSettledFailure("failed-after-start")
+	receipt, err := f.bridge.Reconcile(context.Background(), f.request, f.operation)
+	if err != nil || receipt != consumed {
+		t.Fatalf("stored hold for a settled failure stayed outstanding: disposition=%s error=%v", receipt.Disposition, err)
+	}
+	if _, err := f.admitExtra(t, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A charge without a verified result must be exactly the reservation and
+// carry nothing that only a verified result has, even with a valid witness.
+func TestNativeSessionQuotaRejectsMalformedSettledFailureCharge(t *testing.T) {
+	f := newSessionQuotaFixture(t)
+	f.setSettledFailure("failed-after-start")
+	if _, err := f.bridge.Reconcile(context.Background(), f.request, f.operation); err != nil {
+		t.Fatal(err)
+	}
+	f.source.mu.Lock()
+	encoded := f.source.objects[f.factory.objectID].State
+	f.source.mu.Unlock()
+	key := f.request.InvocationID.String()
+	for name, mutate := range map[string]func(*nativeSessionQuotaRecord){
+		"partial usage":       func(r *nativeSessionQuotaRecord) { r.Receipt.Usage.OutputTokens-- },
+		"provider request ID": func(r *nativeSessionQuotaRecord) { r.Receipt.ProviderRequestID = "request" },
+		"model result":        func(r *nativeSessionQuotaRecord) { r.ModelResultDigest[0] = 1 },
+		"not found":           func(r *nativeSessionQuotaRecord) { r.Found = false },
+	} {
+		state, err := f.factory.decodeState(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record := state.Projections[key]
+		mutate(&record)
+		if record.Receipt.WitnessDigest, err = nativeSessionQuotaDigest(record, f.factory.stateOptions()); err != nil {
+			t.Fatal(err)
+		}
+		state.Projections[key] = record
+		value, err := nativeEncodeValue(reflect.ValueOf(*state))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := canonical.Encode(value, f.factory.stateOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.factory.decodeState(body); err == nil {
+			t.Fatalf("%s: malformed charge reopened", name)
+		}
 	}
 }
 

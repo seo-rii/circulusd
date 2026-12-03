@@ -35,6 +35,61 @@ export const AUDIT_APPEND_MAX_STATE_BYTES =
   AUDIT_STATE_MAX_BYTES - AUDIT_MAINTENANCE_RESERVE_BYTES;
 /** Entries one prune may remove, bounding the work of its transaction. */
 export const AUDIT_PRUNE_MAX_ENTRIES = 1_000;
+/**
+ * Command receipts a User, ExtensionState or CapabilityGeneration cell keeps:
+ * the newest ones, ending at its eventSequence. A command whose receipt would
+ * be older than the window cannot be told apart from one that never committed,
+ * so it is refused with FAILED_PRECONDITION, as Audit refuses a retry of a
+ * pruned command. A state written before the window existed keeps every
+ * receipt and is trimmed by its next command.
+ */
+export const CONTROL_RECEIPT_WINDOW = 256;
+
+/**
+ * Checks the receipt window bounds of a stored control state and returns the
+ * committed sequence of its first receipt.
+ */
+export function receiptWindowStart(
+  receiptCount: number,
+  eventSequence: number,
+  label: string,
+): number {
+  if (
+    receiptCount > eventSequence ||
+    receiptCount < Math.min(eventSequence, CONTROL_RECEIPT_WINDOW)
+  ) {
+    controlError(
+      "FAILED_PRECONDITION",
+      `${label} receipts do not form the window ending at eventSequence`,
+    );
+  }
+  return eventSequence - receiptCount + 1;
+}
+
+/**
+ * Refuses a command without a receipt whose expectedRevision lies before the
+ * receipt window: had it committed, its receipt would have been dropped.
+ */
+export function assertWithinReceiptWindow(
+  commandId: string,
+  expectedRevision: number,
+  eventSequence: number,
+  receiptCount: number,
+): void {
+  if (expectedRevision < eventSequence - receiptCount) {
+    controlError(
+      "FAILED_PRECONDITION",
+      `commandId ${commandId} is older than the receipt window; its outcome is no longer known`,
+    );
+  }
+}
+
+/** Drops the oldest entries beyond CONTROL_RECEIPT_WINDOW. */
+export function trimToReceiptWindow(entries: unknown[]): void {
+  if (entries.length > CONTROL_RECEIPT_WINDOW) {
+    entries.splice(0, entries.length - CONTROL_RECEIPT_WINDOW);
+  }
+}
 
 const textEncoder = new TextEncoder();
 

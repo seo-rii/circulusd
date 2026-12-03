@@ -18,7 +18,7 @@
     "harness:sandbox:build": "node harness/sandbox/build.mjs",
     "harness:sandbox:test": "node harness/sandbox/build.mjs --test",
     "harness:start": "pnpm --filter @circulusd/harness-backend start",
-    "lint": "oxlint --deny-warnings --no-error-on-unmatched-pattern packages workers harness",
+    "lint": "oxlint --deny-warnings --no-error-on-unmatched-pattern packages workers harness scripts",
     "test": "pnpm -r --if-present test",
     "test:unit": "pnpm -r --if-present test:unit"
   },

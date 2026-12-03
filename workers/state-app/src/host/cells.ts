@@ -271,6 +271,38 @@ function cellRoute(
   };
 }
 
+/**
+ * The trusted time of one query. Authority validity is decided against the
+ * cell clock; the `now` field of a query payload stays part of the wire schema
+ * but no longer selects the time an authority is judged at.
+ */
+function trustedQueryTime(clock: () => number): number {
+  const now = clock();
+  if (!Number.isSafeInteger(now) || now < 0) {
+    throw new HostContractError(
+      "INVALID_AGGREGATE_OUTPUT",
+      "host query time must be a non-negative safe integer",
+    );
+  }
+  return now;
+}
+
+
+/**
+ * Parses one trusted host binding. A malformed binding must not take the whole
+ * cell down: it is reported as not `ok`, and only the routes that use it fail,
+ * with FAILED_PRECONDITION.
+ */
+function parsedHostBinding<Value>(
+  parse: () => Value,
+): { readonly ok: true; readonly value: Value } | { readonly ok: false } {
+  try {
+    return { ok: true, value: parse() };
+  } catch {
+    return { ok: false };
+  }
+}
+
 function typedPayload<Payload>(value: unknown): Payload {
   return value as Payload;
 }
@@ -356,10 +388,16 @@ interface AuditEntriesQuery extends AuthorizedControlQuery {
   readonly limit: number;
 }
 
+function invalidSessionAdmissionPolicy(): never {
+  sessionError("FAILED_PRECONDITION", "trusted Session admission policy is invalid");
+}
+
 export class SessionCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
   private readonly brokerPolicy: SessionBrokerPolicy | null;
+  private readonly brokerPolicyInvalid: boolean;
   private readonly turnLeasePolicy: SessionTurnLeasePolicy | null;
+  private readonly turnLeasePolicyInvalid: boolean;
   private readonly admissionClock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     SessionAggregateState,
@@ -377,13 +415,27 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
     clock: () => number = Date.now,
   ) {
     super(state, environment);
-    const turnLeasePolicy = sessionAdmissionHostPolicy(environment.CIRCULUSD_STATE_ADMISSION_POLICY);
+    // A malformed policy fails only what uses it: the admission policy every
+    // Session command (any of which may grant or renew a turn lease) and turn
+    // planning, the broker policy the broker route. Reads keep working.
+    const admissionPolicy = parsedHostBinding(
+      () => sessionAdmissionHostPolicy(environment.CIRCULUSD_STATE_ADMISSION_POLICY),
+    );
+    const turnLeasePolicy = admissionPolicy.ok ? admissionPolicy.value : null;
     this.turnLeasePolicy = turnLeasePolicy;
+    this.turnLeasePolicyInvalid = !admissionPolicy.ok;
     this.admissionClock = clock;
-    this.brokerPolicy = sessionBrokerHostPolicy(environment.CIRCULUSD_STATE_BROKER_POLICY);
+    const brokerPolicy = parsedHostBinding(
+      () => sessionBrokerHostPolicy(environment.CIRCULUSD_STATE_BROKER_POLICY),
+    );
+    this.brokerPolicy = brokerPolicy.ok ? brokerPolicy.value : null;
+    this.brokerPolicyInvalid = !brokerPolicy.ok;
     this.kernel = new TransactionalAggregateKernel(
       state,
-      turnLeasePolicy === null ? sessionAdapter : {
+      !admissionPolicy.ok ? {
+        ...sessionAdapter,
+        apply: async () => invalidSessionAdmissionPolicy(),
+      } : turnLeasePolicy === null ? sessionAdapter : {
         ...sessionAdapter,
         // Lease grants at activation and renewals use only this trusted policy.
         apply: (current, command, context) => applySessionCommand(current, command, { ...context, turnLeasePolicy }),
@@ -405,6 +457,7 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
 
   planSessionTurnAdmission(request: unknown): Promise<HostRpcResponse<unknown>> {
     return invokeHostRpc("session.execute", request, parseSessionAdmissionPlanningRequest, async (input) => {
+      if (this.turnLeasePolicyInvalid) invalidSessionAdmissionPolicy();
       const ttl = this.turnLeasePolicy?.turnLeaseTTLms ?? null;
       if (ttl === null) sessionError("FAILED_PRECONDITION", "trusted Session admission policy is unavailable");
       return this.kernel.query(input, async (state, query, context) => {
@@ -420,6 +473,7 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
 
   brokerSession(request: unknown): Promise<HostRpcResponse<SessionBrokerTurn | SessionBrokerOperationReceipt | SessionBrokerReceiptValue>> {
     return invokeHostRpc("session.execute", request, parseTypedBrokerPayload, async (input) => {
+      if (this.brokerPolicyInvalid) sessionError("FAILED_PRECONDITION", "trusted Session broker runtime policy is invalid");
       const policy = this.brokerPolicy;
       if (policy === null) sessionError("FAILED_PRECONDITION", "trusted Session broker runtime policy is unavailable");
       if (input.operation === "read-turn" || input.operation === "lookup-operation") {
@@ -536,6 +590,7 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
 
 export class WorkspaceCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
+  private readonly clock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     WorkspaceAggregateState,
     CreateWorkspaceStateInput,
@@ -552,6 +607,7 @@ export class WorkspaceCell extends DurableObject<StateHostEnvironment> {
     clock: () => number = Date.now,
   ) {
     super(state, environment);
+    this.clock = clock;
     this.kernel = new TransactionalAggregateKernel(
       state,
       workspaceAdapter,
@@ -598,7 +654,7 @@ export class WorkspaceCell extends DurableObject<StateHostEnvironment> {
           query.invocationId,
           query.requestDigest,
           query.authority,
-          query.now,
+          trustedQueryTime(this.clock),
           await readArchivedWorkspaceInvocation(
             state,
             new WorkspaceArchive(context.transaction, state.archive),
@@ -612,6 +668,7 @@ export class WorkspaceCell extends DurableObject<StateHostEnvironment> {
 
 export class UserCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
+  private readonly clock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     UserAggregateState,
     CreateUserStateInput,
@@ -619,12 +676,18 @@ export class UserCell extends DurableObject<StateHostEnvironment> {
     UserCommandOutcome
   >;
 
-  constructor(state: StateHostContext, environment: StateHostEnvironment) {
+  constructor(
+    state: StateHostContext,
+    environment: StateHostEnvironment,
+    clock: () => number = Date.now,
+  ) {
     super(state, environment);
+    this.clock = clock;
     this.kernel = new TransactionalAggregateKernel(
       state,
       userAdapter,
       cellRoute(state, environment, "USER_CELL"),
+      clock,
     );
   }
 
@@ -660,7 +723,7 @@ export class UserCell extends DurableObject<StateHostEnvironment> {
       ),
       (input) => this.kernel.query(
         input,
-        (state, query) => readUserState(state, query.authority, query.now),
+        (state, query) => readUserState(state, query.authority, trustedQueryTime(this.clock)),
       ),
     );
   }
@@ -668,6 +731,7 @@ export class UserCell extends DurableObject<StateHostEnvironment> {
 
 export class ExtensionStateCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
+  private readonly clock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     ExtensionStateAggregateState,
     CreateExtensionStateInput,
@@ -675,12 +739,18 @@ export class ExtensionStateCell extends DurableObject<StateHostEnvironment> {
     ExtensionStateCommandOutcome
   >;
 
-  constructor(state: StateHostContext, environment: StateHostEnvironment) {
+  constructor(
+    state: StateHostContext,
+    environment: StateHostEnvironment,
+    clock: () => number = Date.now,
+  ) {
     super(state, environment);
+    this.clock = clock;
     this.kernel = new TransactionalAggregateKernel(
       state,
       extensionStateAdapter,
       cellRoute(state, environment, "EXTENSION_STATE_CELL"),
+      clock,
     );
   }
 
@@ -718,7 +788,8 @@ export class ExtensionStateCell extends DurableObject<StateHostEnvironment> {
       ),
       (input) => this.kernel.query(
         input,
-        (state, query) => readExtensionState(state, query.authority, query.now),
+        (state, query) =>
+          readExtensionState(state, query.authority, trustedQueryTime(this.clock)),
       ),
     );
   }
@@ -726,6 +797,7 @@ export class ExtensionStateCell extends DurableObject<StateHostEnvironment> {
 
 export class CapabilityGenerationCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
+  private readonly clock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     CapabilityGenerationAggregateState,
     CreateCapabilityGenerationStateInput,
@@ -733,12 +805,18 @@ export class CapabilityGenerationCell extends DurableObject<StateHostEnvironment
     CapabilityGenerationCommandOutcome
   >;
 
-  constructor(state: StateHostContext, environment: StateHostEnvironment) {
+  constructor(
+    state: StateHostContext,
+    environment: StateHostEnvironment,
+    clock: () => number = Date.now,
+  ) {
     super(state, environment);
+    this.clock = clock;
     this.kernel = new TransactionalAggregateKernel(
       state,
       capabilityGenerationAdapter,
       cellRoute(state, environment, "CAPABILITY_GENERATION_CELL"),
+      clock,
     );
   }
 
@@ -781,7 +859,7 @@ export class CapabilityGenerationCell extends DurableObject<StateHostEnvironment
             state,
             query.candidateGeneration,
             query.authority,
-            query.now,
+            trustedQueryTime(this.clock),
           );
           return { current: true as const, version: state.revision };
         },
@@ -793,15 +871,26 @@ export class CapabilityGenerationCell extends DurableObject<StateHostEnvironment
 export class AuditCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
   private readonly kernel: AuditCellKernel;
+  private readonly checkpointKeysInvalid: boolean;
 
-  constructor(state: StateHostContext, environment: StateHostEnvironment) {
+  constructor(
+    state: StateHostContext,
+    environment: StateHostEnvironment,
+    clock: () => number = Date.now,
+  ) {
     super(state, environment);
-    // A malformed key binding fails every Audit request, as a malformed
-    // Session host policy does; an absent one only disables retention.
+    // An absent key binding disables retention; a malformed one fails the
+    // checkpoint and prune commands that need it, while appends and reads,
+    // which never use a key, keep working.
+    const checkpointTrust = parsedHostBinding(
+      () => auditCheckpointTrustPolicy(environment.CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS),
+    );
+    this.checkpointKeysInvalid = !checkpointTrust.ok;
     this.kernel = new AuditCellKernel(
       state,
       cellRoute(state, environment, "AUDIT_CELL"),
-      auditCheckpointTrustPolicy(environment.CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS),
+      checkpointTrust.ok ? checkpointTrust.value : [],
+      clock,
     );
   }
 
@@ -821,7 +910,17 @@ export class AuditCell extends DurableObject<StateHostEnvironment> {
       "audit.execute",
       request,
       typedPayload<AuditCommand>,
-      (command) => this.kernel.execute(command),
+      (command) => {
+        if (
+          this.checkpointKeysInvalid &&
+          command !== null &&
+          typeof command === "object" &&
+          (command.kind === "record_audit_checkpoint" || command.kind === "prune_audit_prefix")
+        ) {
+          controlError("FAILED_PRECONDITION", "the audit checkpoint key binding is invalid");
+        }
+        return this.kernel.execute(command);
+      },
     );
   }
 

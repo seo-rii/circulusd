@@ -13,14 +13,16 @@ import (
 	"github.com/hancomac/circulusd/internal/identity"
 )
 
+// accountAuditUnlocked is the audit kind of AccountStore.UnlockAccount.
+const accountAuditUnlocked = "unlocked"
+
 // accountState is one decoded account object: every account and the open
 // audit tail. Attempts against unknown usernames are not part of this object.
 type accountState struct {
-	tenantID      string
-	accounts      []auth.Account
-	chain         auditChain
-	audit         []AccountAuditEntry
-	creationTimes map[string]time.Time // accounts whose creation row is still open
+	tenantID string
+	accounts []auth.Account
+	chain    auditChain
+	audit    []AccountAuditEntry
 }
 
 func (state *accountState) appendAudit(kind string, event auth.LoginAuditEvent, account auth.Account, now time.Time) error {
@@ -83,7 +85,7 @@ func (store *AccountStore) encodeState(state *accountState) ([]byte, error) {
 
 func (store *AccountStore) decodeState(bytes []byte) (*accountState, error) {
 	if len(bytes) == 0 {
-		return &accountState{tenantID: store.tenantID, chain: newChain(store.limits.segmentEntries), creationTimes: map[string]time.Time{}}, nil
+		return &accountState{tenantID: store.tenantID, chain: newChain(store.limits.segmentEntries)}, nil
 	}
 	if len(bytes) > store.limits.stateBytes {
 		return nil, ErrCapacity
@@ -134,7 +136,8 @@ func (store *AccountStore) decodeState(bytes []byte) (*accountState, error) {
 
 // validateState checks every account and the open audit tail. Each account's
 // latest open row must bind its exact current state; sealed rows are verified
-// when read.
+// when read. A row's event time is the caller's clock reading and is not
+// ordered against other rows: only the commit times are monotonic.
 func (store *AccountStore) validateState(state *accountState) error {
 	if state.tenantID != store.tenantID || len(state.accounts) > store.limits.records {
 		return ErrCapacity
@@ -151,7 +154,6 @@ func (store *AccountStore) validateState(state *accountState) error {
 		accounts[account.Username], users[account.UserID] = account, true
 	}
 	latest := make(map[string]AccountAuditEntry, len(accounts))
-	creationTimes := make(map[string]time.Time)
 	previous := state.chain.sealedDigest
 	var committed time.Time
 	for i, entry := range state.audit {
@@ -172,11 +174,7 @@ func (store *AccountStore) validateState(state *accountState) error {
 			if seen || entry.AccountVersion != 1 || entry.Event.Status != "" {
 				return ErrCorruptState
 			}
-			creationTimes[entry.Event.Username] = entry.Event.At
 		case "login":
-			if created, ok := creationTimes[entry.Event.Username]; ok && entry.Event.At.Before(created) {
-				return ErrCorruptState
-			}
 			advance := uint64(0)
 			if seen {
 				advance = entry.AccountVersion - min(entry.AccountVersion, prior.AccountVersion)
@@ -200,6 +198,12 @@ func (store *AccountStore) validateState(state *accountState) error {
 			default:
 				return ErrCorruptState
 			}
+		case accountAuditUnlocked:
+			// Operator recovery clears failures and lockout; it is one
+			// version step and carries no login status.
+			if (seen && entry.AccountVersion != prior.AccountVersion+1) || entry.AccountVersion < 2 || entry.Event.Status != "" {
+				return ErrCorruptState
+			}
 		default:
 			return ErrCorruptState
 		}
@@ -216,7 +220,6 @@ func (store *AccountStore) validateState(state *accountState) error {
 			return ErrCorruptState
 		}
 	}
-	state.creationTimes = creationTimes
 	return nil
 }
 

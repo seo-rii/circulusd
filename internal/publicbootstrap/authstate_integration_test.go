@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -107,8 +108,10 @@ func TestConcreteCredentialAuditAndACLAdaptersComposeWithPublicHTTP(t *testing.T
 		t.Fatal(err)
 	}
 	// A failed durable-read barrier cannot expose a PAT principal or reach ACL.
+	// It is a failure to check the credential, not an invalid credential.
 	source.barrierError = errors.New("private credential barrier details")
-	if response := post(graph, f.state.sessionID, token); response.Code != http.StatusUnauthorized || len(f.state.authorizations) != 0 || len(f.state.admissions) != 0 {
+	if response := post(graph, f.state.sessionID, token); response.Code != http.StatusInternalServerError || strings.Contains(response.Body.String(), "private") ||
+		len(f.state.authorizations) != 0 || len(f.state.admissions) != 0 {
 		t.Fatal("failed credential barrier reached Session authority")
 	}
 	source.barrierError = nil
@@ -134,16 +137,18 @@ func TestConcreteCredentialAuditAndACLAdaptersComposeWithPublicHTTP(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The replayed POST falls inside the use audit interval of the first one:
-	// it is verified against the reconstructed record but writes nothing.
-	if page.HeadSequence != 2 || len(page.Entries) != 2 || page.HeadDigest != page.Entries[1].Digest || page.Entries[1].PreviousDigest != page.Entries[0].Digest {
+	// The replayed POST falls inside the use audit interval of the first one,
+	// but which scopes were recorded is process memory: the reconstructed
+	// service records the scope once more, against the reconstructed record.
+	if page.HeadSequence != 3 || len(page.Entries) != 3 || page.HeadDigest != page.Entries[2].Digest || page.Entries[1].PreviousDigest != page.Entries[0].Digest ||
+		page.Entries[2].PreviousDigest != page.Entries[1].Digest || page.Entries[2].Event.Scope != f.config.CreateTurnScope {
 		t.Fatal("credential audit did not survive reconstruction")
 	}
 	loaded, err := reopened.LoadPATByID(context.Background(), record.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.UseCount != 1 || loaded.Version != 2 {
+	if loaded.UseCount != 2 || loaded.Version != 3 {
 		t.Fatal("public requests bypassed concrete credential CAS")
 	}
 	pat, err = auth.NewPATService(auth.PATServiceConfig{Store: reopened, Now: f.config.Now, MaximumCASRetries: 4})

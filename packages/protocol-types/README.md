@@ -34,10 +34,11 @@ consumers import the TypeScript sources directly.
   that `internal/canonical` and `test/cbor.test.ts` check. Some fixtures are
   written by a test when an update variable is set. Grep for
   `CIRCULUSD_UPDATE_` and `UPDATE_ADMISSION_PLAN_FIXTURE`.
-- **State-app digests.** Several files in `src/` are inputs to the state-app
-  host RPC schema digests (`SCHEMA_SOURCE_FILES` in
-  `workers/state-app/scripts/generate-rpc-digests.mjs`). Editing one of them,
-  even a comment, changes every pinned host RPC digest.
+- **State-app digests.** Every file in `src/` that the state-app host RPC
+  cells import (`SCHEMA_SOURCE_FILES`, derived from the import graph by
+  `workers/state-app/scripts/generate-rpc-digests.mjs`) is an input to the
+  host RPC schema digests. Editing one of them, even a comment, changes every
+  pinned host RPC digest.
 
 ## Test
 

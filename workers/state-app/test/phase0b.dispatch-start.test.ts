@@ -340,6 +340,30 @@ describe("Phase 0B durable dispatch start claim", () => {
     expect(unchanged.effects[0]?.lastDispatch?.start).toBeNull();
   });
 
+  it("rejects a dispatch permit issued before a lease rotation even with the rotated fence", async () => {
+    const { storage, permit, state } = await prepareDispatchedStorage();
+    await kernel(storage.restart()).execute({
+      kind: "rotate_turn_lease",
+      commandId: "rotate-lease-before-current-fence-start",
+      expectedEventSequence: state.eventSequence,
+      turnId: "dispatch-start-turn",
+      fence: fence(state),
+      transactionTime: TRANSACTION_TIME + 1,
+      nextTurnLeaseGeneration: 11,
+      nextLeaseExpiresAt: DEADLINE + 2,
+    });
+    const rotated = await kernel(storage.restart()).query(null, (value) => value);
+
+    await expect(
+      kernel(storage.restart()).execute(
+        startCommand(state, permit, "start-with-rotated-fence", { fence: fence(rotated) }),
+      ),
+    ).rejects.toMatchObject({ code: "STALE_GENERATION" });
+    const unchanged = await kernel(storage.restart()).query(null, (value) => value);
+    expect(unchanged.eventSequence).toBe(rotated.eventSequence);
+    expect(unchanged.effects[0]?.lastDispatch?.start).toBeNull();
+  });
+
   it("reuses the exact proof after response loss and rejects every relabel", async () => {
     const { storage, permit, state } = await prepareDispatchedStorage();
     storage.injectCrashOnce("after-commit-before-result");

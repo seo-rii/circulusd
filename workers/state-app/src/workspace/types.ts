@@ -16,13 +16,39 @@ export const WORKSPACE_COMMAND_SCHEMA_VERSION = 3 as const;
  */
 export const WORKSPACE_HOT_RETENTION = Object.freeze({
   /**
-   * Revisions kept hot, the current one included. This is also the retained
+   * Most revisions kept hot, the current one included; fewer stay hot when
+   * they are large (see `revisionItems`). This is also the retained
    * snapshot set: only these revisions can be materialized, because an archived
    * revision is no longer a GC mark root (SPEC §16.4). A committed invocation's
    * ledger record leaves together with its revision. A revision that a live
-   * materialization ticket still pins is never archived.
+   * materialization ticket still pins stays hot, within `pinnedRevisions`.
    */
   revisions: 16,
+  /**
+   * Size bound of the hot revisions together with their ledger records, in
+   * canonical CBOR items and bytes. A revision stores its whole root closure
+   * (twice, with one protection proof per object), so sixteen of them can exceed
+   * the host record on their own. The oldest unpinned revisions are archived
+   * until the rest fits, down to the current revision, and one commit may use at
+   * most half of either bound, so the window always holds a revision's parent.
+   */
+  revisionItems: 48_000,
+  revisionBytes: 2 * 1_048_576,
+  /**
+
+   * Revisions behind the current one, the current one included, that a live
+   * read-only ticket can pin. A read-only ticket is issued only on these, and a
+   * mutation revokes the read-only tickets of older revisions so that their
+   * revisions can be archived: a principal holding only `workspace.read` cannot
+   * hold the hot window open for writers. Write tickets pin only the base of the
+   * active lease, which is the current revision.
+   */
+  pinnedRevisions: 32,
+  /**
+   * Live read-only materialization tickets. A further read-only ticket is refused
+   * with `RESOURCE_EXHAUSTED` until one expires.
+   */
+  liveReadOnlyTickets: 32,
   /**
    * Terminal invocations without a commit (released, expired, canceled, timed out,
    * admission expired, or only fail-policy conflict receipts). Active and queued
@@ -41,6 +67,15 @@ export const WORKSPACE_HOT_RETENTION = Object.freeze({
    */
   archiveMovesPerCommand: 16,
 });
+
+/**
+ * Waiters one Workspace write queue may hold, canceled and expired ones that
+ * have not yet reached the head included. Every waiter carries its admission
+ * authority in the hot record, so an unbounded queue would overflow it and
+ * stop every command; a further `queue` admission is refused with
+ * `RESOURCE_EXHAUSTED` and changes nothing.
+ */
+export const WORKSPACE_WRITE_QUEUE_LIMIT = 64;
 
 /** Authenticated archive index anchor; same shape as the Session history root. */
 export interface WorkspaceArchiveAnchor {

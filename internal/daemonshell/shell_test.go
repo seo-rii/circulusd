@@ -1,3 +1,5 @@
+//go:build linux
+
 package daemonshell
 
 import (
@@ -299,6 +301,8 @@ func TestExecuteRejectsInvalidAndDuplicateFlagsBeforeListening(t *testing.T) {
 		{name: "negative UID", arguments: []string{"--allow-platformd-uid", "-1"}},
 		{name: "noncanonical UID", arguments: []string{"--allow-platformctl-uid", "01"}},
 		{name: "overflow UID", arguments: []string{"--allow-platformd-uid", "4294967296"}},
+		{name: "no-ID peer UID", arguments: []string{"--allow-platformd-uid", "4294967295"}},
+		{name: "kernel overflow peer UID", arguments: []string{"--allow-platformctl-uid", "65534"}},
 		{name: "duplicate platformd UID", arguments: []string{"--allow-platformd-uid", "7", "--allow-platformd-uid", "7"}},
 		{name: "duplicate platformctl UID", arguments: []string{"--allow-platformctl-uid", "8", "--allow-platformctl-uid", "8"}},
 		{name: "socket group name", arguments: []string{"--allow-platformd-uid", "1", "--socket-group", "pi-platform"}},

@@ -80,7 +80,7 @@ func sid(kind identity.Kind) identity.ID {
 	}
 	return id
 }
-func makeStore(t *testing.T) (*Store, *testState, *testResults) {
+func makeStore(t testing.TB) (*Store, *testState, *testResults) {
 	t.Helper()
 	groups := []dependency.AtomicGroup{dependency.AtomicEffectLifecycle}
 	p := proof.NewProductionProofs(t, groups)
@@ -98,7 +98,7 @@ type codecFixture struct {
 	Settlements []struct{ Name, WireHex, StoredHex, PayloadHex, Digest string }
 }
 
-func loadCodec(t *testing.T) codecFixture {
+func loadCodec(t testing.TB) codecFixture {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("..", "..", "packages", "protocol-types", "fixtures", "stateapp-pi-codec-v1.json"))
 	if err != nil {
@@ -110,7 +110,7 @@ func loadCodec(t *testing.T) codecFixture {
 	}
 	return fixture
 }
-func decodeHex(t *testing.T, s string) canonical.Value {
+func decodeHex(t testing.TB, s string) canonical.Value {
 	t.Helper()
 	data, err := hex.DecodeString(s)
 	if err != nil {

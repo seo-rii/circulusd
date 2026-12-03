@@ -170,3 +170,92 @@ func TestSupervisorEvictsFinishedProcessAfterRetention(t *testing.T) {
 		t.Fatalf("Wait(unissued) error = %v, want only ErrUnknownProcess", err)
 	}
 }
+
+func (supervisor *Supervisor) retainedReplayBytes() int {
+	supervisor.mu.Lock()
+	records := make([]*processRecord, 0, len(supervisor.processes))
+	for _, record := range supervisor.processes {
+		records = append(records, record)
+	}
+	supervisor.mu.Unlock()
+	total := 0
+	for _, record := range records {
+		record.mu.Lock()
+		total += record.replayBytes
+		record.mu.Unlock()
+	}
+	return total
+}
+
+// Finished records keep their replay buffers inside the sandbox's own memory
+// limit, so their total size is bounded, not only their number (review
+// 2026-12-02, X-10).
+func TestSupervisorBoundsFinishedReplayBytes(t *testing.T) {
+	t.Parallel()
+	// Read the output in 64 KiB chunks: eight events per process fit the
+	// 128-event replay window, so a process writing with no client attached
+	// finishes instead of pausing until a client attaches.
+	supervisor, runner := newRetentionSupervisor(t, func(config *Config) {
+		config.ReadChunkBytes = 64 << 10
+	})
+	const runs = 64
+	output := make([]byte, 512<<10)
+	var handles []ProcessHandle
+	for index := range runs {
+		created, err := supervisor.Spawn(context.Background(), retentionSpawnRequest(index))
+		if err != nil {
+			t.Fatalf("Spawn(%d) error = %v", index, err)
+		}
+		process := <-runner.Started()
+		if err := process.EmitStdout(output); err != nil {
+			t.Fatal(err)
+		}
+		process.Complete(RunResult{ExitCode: 0})
+		if _, err := supervisor.Wait(context.Background(), created.Handle); err != nil {
+			t.Fatalf("Wait(%d) error = %v", index, err)
+		}
+		handles = append(handles, created.Handle)
+	}
+	if retained := supervisor.retainedReplayBytes(); retained > DefaultMaximumTerminalReplayBytes {
+		t.Fatalf("after %d finished processes with %d output bytes each the supervisor retains %d replay bytes, want at most %d",
+			runs, len(output), retained, DefaultMaximumTerminalReplayBytes)
+	}
+	if _, err := supervisor.Wait(context.Background(), handles[runs-1]); err != nil {
+		t.Fatalf("Wait(newest) error = %v", err)
+	}
+	if _, err := supervisor.Wait(context.Background(), handles[0]); !errors.Is(err, ErrProcessExpired) {
+		t.Fatalf("Wait(oldest) error = %v, want ErrProcessExpired", err)
+	}
+}
+
+// A single finished record larger than the byte bound stays readable.
+func TestSupervisorKeepsNewestFinishedRecordAboveReplayByteBound(t *testing.T) {
+	t.Parallel()
+	supervisor, runner := newRetentionSupervisor(t, func(config *Config) {
+		config.MaximumTerminalReplayBytes = 1
+	})
+	first := runToCompletion(t, supervisor, runner, 0)
+	if _, err := supervisor.Wait(context.Background(), first); err != nil {
+		t.Fatalf("Wait(only finished record) error = %v", err)
+	}
+	second := runToCompletion(t, supervisor, runner, 1)
+	if _, err := supervisor.Wait(context.Background(), second); err != nil {
+		t.Fatalf("Wait(newest) error = %v", err)
+	}
+	if !supervisor.Expired(first) {
+		t.Fatal("older finished record above the byte bound was kept")
+	}
+}
+
+func TestNewSupervisorRejectsNegativeTerminalReplayBytes(t *testing.T) {
+	t.Parallel()
+	_, err := NewSupervisor(Config{
+		Authority:     LaunchAuthority{SandboxID: "retention", Generation: 1},
+		WorkspaceRoot: "/workspace", Commands: map[string]string{"tool": "/bin/tool"},
+		Runner: NewFakeRunner(), ReplayLimitBytes: 1 << 20, ReplayLimitEvents: 128,
+		SubscriberBuffer: 4, ReadChunkBytes: 4096, MaximumTerminalReplayBytes: -1,
+	})
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewSupervisor(negative terminal replay bytes) error = %v, want ErrInvalidConfig", err)
+	}
+}

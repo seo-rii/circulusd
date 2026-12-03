@@ -613,6 +613,9 @@ func (handles *generationHandles) cleanup(sandboxID, generationName string) erro
 		if err := verifyDirectoryEntry(handles.cgroupIdentityFD, generationName, handles.cgroupGenerationFD); err != nil {
 			return fmt.Errorf("verify cgroup generation entry: %w", err)
 		}
+		if err := removeNestedCgroups(handles.cgroupGenerationFD, 0); err != nil {
+			return fmt.Errorf("remove nested cgroups: %w", err)
+		}
 		if err := unix.Unlinkat(handles.cgroupIdentityFD, generationName, unix.AT_REMOVEDIR); err != nil {
 			return fmt.Errorf("remove cgroup generation: %w", err)
 		}
@@ -1288,6 +1291,70 @@ func removeTreeBeneath(rootFD int, identityName, generationName string) error {
 	if err := unix.Unlinkat(rootFD, identityName, unix.AT_REMOVEDIR); err != nil &&
 		!errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTEMPTY) && !errors.Is(err, unix.EEXIST) {
 		return err
+	}
+	return nil
+}
+
+// maximumNestedCgroupDepth bounds how deep removeNestedCgroups descends.
+const maximumNestedCgroupDepth = 32
+
+// removeNestedCgroups removes the directories below directoryFD, deepest
+// first, and nothing else. NsJail creates NSJAIL.<pid> below the generation
+// cgroup and removes it only when it exits normally, so Kill's SIGKILL leaves
+// it behind, and rmdir of a cgroup is not recursive. Regular files are never
+// unlinked: on cgroupfs they are interface files that go with their
+// directory, and anywhere else they keep the generation from being removed.
+func removeNestedCgroups(directoryFD int, depth int) error {
+	if depth > maximumNestedCgroupDepth {
+		return errors.New("nested cgroups exceed the depth bound")
+	}
+	listFD, err := unix.Openat2(directoryFD, ".", &unix.OpenHow{
+		Flags:   uint64(unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC),
+		Resolve: secureResolveFlags,
+	})
+	if err != nil {
+		return err
+	}
+	listing := os.NewFile(uintptr(listFD), "cgroup-generation")
+	if listing == nil {
+		_ = unix.Close(listFD)
+		return errors.New("invalid cgroup descriptor")
+	}
+	entries, err := listing.ReadDir(-1)
+	_ = listing.Close()
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		var status unix.Stat_t
+		if err := unix.Fstatat(directoryFD, name, &status, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return err
+		}
+		if status.Mode&unix.S_IFMT != unix.S_IFDIR {
+			continue
+		}
+		childFD, err := unix.Openat2(directoryFD, name, &unix.OpenHow{
+			Flags:   uint64(unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC),
+			Resolve: secureResolveFlags | unix.RESOLVE_NO_XDEV,
+		})
+		if errors.Is(err, unix.ENOENT) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		err = removeNestedCgroups(childFD, depth+1)
+		_ = unix.Close(childFD)
+		if err != nil {
+			return err
+		}
+		if err := unix.Unlinkat(directoryFD, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("remove %s: %w", name, err)
+		}
 	}
 	return nil
 }
