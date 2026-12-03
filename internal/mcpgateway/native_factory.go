@@ -56,7 +56,8 @@ func (NativeFactoryConfig) GoString() string { return "native-mcp-factory-config
 // Current validation ignores admission TTL after an effect was admitted, but
 // always checks the currently persisted native fence and exact request identity.
 // A settled invocation's grants are pruned with its records once the
-// repository's settled retention has passed after the latest of them expired.
+// repository's settled retention has passed after the latest of them expired;
+// an unsettled invocation's once its unsettled retention has passed.
 type NativeAuthorityGrant struct {
 	BearerDigest      Digest
 	Scope             ValidatedAuthority
@@ -250,6 +251,11 @@ func (factory *NativeFactory) ProvisionGrant(ctx context.Context, grant NativeAu
 	_, err := nativeStateOperation(ctx, factory.repository, func(state *nativeRepositoryState) (struct{}, error) {
 		if state.PolicyDigest != (Digest{}) && state.PolicyDigest != factory.policyDigest {
 			return struct{}{}, ErrStaleAuthority
+		}
+		// The records of this invocation were pruned. A new grant would admit
+		// and dispatch it again as if it had never run.
+		if _, retired := state.Retired[grant.Scope.InvocationID.String()]; retired {
+			return struct{}{}, ErrInvocationRetired
 		}
 		now := factory.repository.now()
 		if grant.ExpiresAtUnixNano <= now.UnixNano() || grant.ExpiresAtUnixNano-now.UnixNano() > int64(nativeMaximumGrantLifetime) {

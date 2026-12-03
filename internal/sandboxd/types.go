@@ -133,6 +133,21 @@ type Config struct {
 	SubscriberBuffer  int
 	ReadChunkBytes    int
 
+	// UnattendedOutputGrace bounds how long a process with no attachment may
+	// be paused because its replay window is full of output no client has
+	// read. It runs from the process start, or from the moment the last
+	// attachment ended. Within it the window drops nothing, so a client that
+	// attaches, or re-attaches, in time misses no output; after it the
+	// process runs on and the window keeps only the newest events. Zero
+	// selects DefaultUnattendedOutputGrace.
+	UnattendedOutputGrace time.Duration
+
+	// ToolEnvironment holds trusted launch-time NAME=value entries that
+	// override, by name, the fixed ToolBaseEnvironment of every tool process.
+	// A launcher whose sandbox differs from the base (for example one with no
+	// /scratch mount for HOME) states the difference here.
+	ToolEnvironment []string
+
 	// MaximumAttachments bounds outstanding attachments across all processes,
 	// including completed replay streams until Close. Zero selects 64.
 	MaximumAttachments int
@@ -153,6 +168,10 @@ type Config struct {
 const (
 	DefaultTerminalRetention        = 10 * time.Minute
 	DefaultMaximumTerminalProcesses = 256
+	// DefaultUnattendedOutputGrace covers the gap between Spawn and the first
+	// Attach, and between two attachments, including one retried request at
+	// the transport's default deadline.
+	DefaultUnattendedOutputGrace = 30 * time.Second
 )
 
 // ProcessSignal always targets the runner's process group abstraction.
@@ -248,9 +267,12 @@ type SpawnResult struct {
 // Attachment is a bounded event stream. A client that stops reading pauses
 // the process output: the supervisor stops reading the process pipes, so the
 // process blocks in its next write, until the client reads, closes, or its
-// context ends. Only when the output of a terminated process must be cut off
-// while the client still lags is it disconnected with ErrOutputBackpressure
-// on Done; it can then reconnect using its last sequence.
+// context ends. Output is paused in the same way while no client is attached
+// and the replay window is full, for at most Config.UnattendedOutputGrace, so
+// attaching after Spawn or re-attaching from the last sequence misses nothing.
+// Only when the output of a terminated process must be cut off while the
+// client still lags is it disconnected with ErrOutputBackpressure on Done; it
+// can then reconnect using its last sequence.
 // Call Close even after Events ends to release the attachment's capacity.
 // Close discards any unread events; retained process history can be replayed.
 type Attachment struct {

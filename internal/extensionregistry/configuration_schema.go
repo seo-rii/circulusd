@@ -26,6 +26,7 @@ type schemaRegexBudgetFailure struct{}
 // other's regex budget.
 type configurationSchemaValidator struct {
 	document any // the checked schema resource; never mutated after compilation
+	profile  schemaEvaluationProfile
 	copies   sync.Pool
 }
 
@@ -35,6 +36,11 @@ type compiledConfigurationSchema struct {
 }
 
 func (validator *configurationSchemaValidator) Validate(value any) (err error) {
+	// The regex budget below only covers time spent matching. Applicators and
+	// references can repeat work without any pattern, so that is bounded first.
+	if validator.profile.exceededBy(value) {
+		return errSchemaEvaluationBudget
+	}
 	compiled, _ := validator.copies.Get().(*compiledConfigurationSchema)
 	if compiled == nil {
 		// The document already compiled once at install time.
@@ -404,33 +410,55 @@ func compileConfigurationSchema(raw []byte) (*configurationSchemaValidator, erro
 	if err := check(value); err != nil {
 		return nil, err
 	}
-	compiled, err := compileConfigurationSchemaCopy(value)
+	compiled, compiler, err := compileConfigurationSchemaResource(value)
 	if err != nil {
 		return nil, err
 	}
-	validator := &configurationSchemaValidator{document: value}
+	dynamicAnchors := make(map[string][]*jsonschema.Schema)
+	for anchor, pointers := range dynamicAnchorLocations(value) {
+		for _, pointer := range pointers {
+			// A location the compiler does not accept as a schema is not an
+			// anchor it can select.
+			if candidate, err := compiler.Compile(configurationSchemaLocation + "#" + pointer); err == nil {
+				dynamicAnchors[anchor] = append(dynamicAnchors[anchor], candidate)
+			}
+		}
+	}
+	validator := &configurationSchemaValidator{
+		document: value, profile: newSchemaEvaluationProfile(compiled.schema, dynamicAnchors),
+	}
+	// The cost at depth zero is paid for every configuration, whatever it holds.
+	if validator.profile[0] > schemaEvaluationBudget {
+		return nil, errSchemaEvaluationBudget
+	}
 	validator.copies.Put(compiled)
 	return validator, nil
 }
 
+const configurationSchemaLocation = "https://circulusd.invalid/extension-configuration.schema.json"
+
 // compileConfigurationSchemaCopy compiles a checked schema document into a
 // copy whose regex callbacks use only that copy's deadline.
 func compileConfigurationSchemaCopy(document any) (*compiledConfigurationSchema, error) {
+	compiled, _, err := compileConfigurationSchemaResource(document)
+	return compiled, err
+}
+
+func compileConfigurationSchemaResource(document any) (*compiledConfigurationSchema, *jsonschema.Compiler, error) {
 	compiled := &compiledConfigurationSchema{}
 	compiler := jsonschema.NewCompiler()
 	compiler.DefaultDraft(jsonschema.Draft2020)
 	compiler.UseLoader(offlineExtensionSchemaLoader{})
 	compiler.UseRegexpEngine(compiled.compileRegexp)
-	const local = "https://circulusd.invalid/extension-configuration.schema.json"
-	if err := compiler.AddResource(local, document); err != nil {
-		return nil, err
+	if err := compiler.AddResource(configurationSchemaLocation, document); err != nil {
+		return nil, nil, err
 	}
-	schema, err := compiler.Compile(local)
+	schema, err := compiler.Compile(configurationSchemaLocation)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	compiled.schema = schema
-	return compiled, nil
+	return compiled, compiler, nil
 }
 
 func extensionJSONInstance(value canonical.Value) any {

@@ -234,8 +234,15 @@ func (reader *Reader) ReadSessionEventPage(
 			case sessionevent.EventToolExternallyCommit:
 				externalCommitValue, hasExternalCommit := eventRecord["externalCommitId"]
 				externalCommitID, externalCommitOK := externalCommitValue.(string)
+				// The state app records resultRef as null when the effect was
+				// committed without a result artifact.
 				resultRefValue, hasResultRef := eventRecord["resultRef"]
 				resultRef, resultRefOK := resultRefValue.(string)
+				if resultRefValue == nil {
+					resultRefOK = true
+				} else if resultRef == "" {
+					resultRefOK = false
+				}
 				if len(eventRecord) != 10 || !hasExternalCommit || !externalCommitOK ||
 					!hasResultRef || !resultRefOK {
 					return sessionevent.SessionPublicEventPage{}, sessionevent.ErrRepositoryFailure
