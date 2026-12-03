@@ -41,20 +41,27 @@ func TestRevokeAllForUserRevokesOnlyThatUsersLiveTokens(t *testing.T) {
 	if _, err := f.service.Revoke(context.Background(), records[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	f.now.Add(int64(2 * time.Second)) // shortRecord has expired
+	// shortRecord has expired by the clock; it is revoked anyway, so a clock
+	// read ahead now and corrected later cannot bring it back.
+	f.now.Add(int64(2 * time.Second))
 	before, err := f.store.ReadAudit(context.Background(), 0, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	revoked, err := f.service.RevokeAllForUser(context.Background(), f.user)
-	if err != nil || len(revoked) != 5 {
+	if err != nil || len(revoked) != 6 {
 		t.Fatalf("RevokeAllForUser() = %d records, %v", len(revoked), err)
 	}
+	expiredRevoked := false
 	for _, record := range revoked {
-		if record.UserID != f.user || record.RevokedAt == nil || record.ID == records[0].ID || record.ID == shortRecord.ID {
+		if record.UserID != f.user || record.RevokedAt == nil || record.ID == records[0].ID {
 			t.Fatalf("revoked %s", record.ID)
 		}
+		expiredRevoked = expiredRevoked || record.ID == shortRecord.ID
+	}
+	if !expiredRevoked {
+		t.Fatal("a PAT that looks expired was left unrevoked")
 	}
 	for _, token := range append(tokens, short) {
 		if _, err := f.service.Authenticate(context.Background(), token, "events:read"); err == nil {
@@ -83,8 +90,8 @@ func TestRevokeAllForUserRevokesOnlyThatUsersLiveTokens(t *testing.T) {
 			break
 		}
 	}
-	if revocations != 5 {
-		t.Fatalf("revocation audit rows = %d, want 5", revocations)
+	if revocations != 6 {
+		t.Fatalf("revocation audit rows = %d, want 6", revocations)
 	}
 	listed, err := f.store.ListPATsForUser(context.Background(), f.user)
 	if err != nil || len(listed) != 7 {

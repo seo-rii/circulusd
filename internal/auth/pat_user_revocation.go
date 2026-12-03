@@ -5,8 +5,10 @@ import (
 	"errors"
 )
 
-// RevokeAllForUser revokes every PAT of userID that is neither revoked nor
-// expired, and returns the records it revoked. Each revocation goes through
+// RevokeAllForUser revokes every PAT of userID that is not already revoked,
+// and returns the records it revoked. A PAT that looks expired is revoked as
+// well: expiry is judged by the wall clock, and a clock that reads ahead now
+// and is corrected later would make a skipped PAT authenticate again. Each revocation goes through
 // PATStore.RevokePAT, so it is applied to the current record and audited like
 // Revoke. It lists the user's PATs again after each pass and stops only when a
 // listing shows none left to revoke, so a PAT issued while it runs is revoked
@@ -27,13 +29,12 @@ func (service *PATService) RevokeAllForUser(ctx context.Context, userID string) 
 		if err != nil {
 			return nil, err
 		}
-		now := service.now().UTC()
 		var pending []string
 		for _, record := range records {
 			if record.UserID != userID || validatePATRecord(record) != nil {
 				return nil, ErrInvalidCredential
 			}
-			if record.RevokedAt == nil && now.Before(record.ExpiresAt) {
+			if record.RevokedAt == nil {
 				pending = append(pending, record.ID)
 			}
 		}
