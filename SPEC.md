@@ -4681,7 +4681,7 @@ v0.3 reference 인증은 오프라인에서 완결되어야 한다.
 - **선택 연동.** LAN 내 OIDC provider와 LDAP/AD 연동은 tenant/role mapping 규칙과 함께 Phase 2 범위로 설계한다. 인터넷 IdP 의존은 비목표다.
 - **MFA.** 오프라인 친화적인 TOTP를 MAY 제공한다.
 - 로그인 성공/실패, lockout, PAT 발급/사용은 §48 audit event에 포함한다.
-- PAT의 성공한 사용은 첫 사용과, 마지막으로 기록된 사용 뒤 사용 audit 간격(기본 5분, 최대 24시간)이 지난 사용만 `LastUsedAt`, `UseCount`, `used` audit row로 durable하게 기록한다. 그 밖의 사용은 현재 durable record로 검증만 하고 쓰지 않는다. 따라서 `UseCount`는 기록된 사용 window의 수이고, 기록되지 않은 사용의 scope와 시각은 audit되지 않는다.
+- PAT의 성공한 사용은 다음 세 경우에 `LastUsedAt`, `UseCount`, `used` audit row로 durable하게 기록한다: 첫 사용, 마지막으로 기록된 사용 뒤 사용 audit 간격(기본 5분, 최대 24시간)이 지난 사용, 그리고 그 service가 같은 scope의 사용을 간격 안에 기록한 적이 없는 사용. 그 밖의 사용은 현재 durable record로 검증만 하고 쓰지 않는다. 따라서 PAT가 쓰인 scope마다 각 사용 전 간격 안에 그 scope를 이름으로 가진 `used` row가 있고, 한 scope의 사용이 다른 scope의 이후 사용을 가리지 않는다. scope별 기록 여부는 process memory에만 두므로 재시작한 service나 다른 service는 같은 scope를 한 번 더 기록한다. `UseCount`는 기록된 사용의 수이고, 기록되지 않은 사용의 시각은 audit되지 않는다.
 - 벽시계가 PAT의 발급 시각이나 마지막으로 기록된 사용 시각보다 뒤로 가도 그 PAT의 인증을 거부하지 않는다. 사용 시각은 그 두 시각보다 앞서지 않게 올려서 판정하므로 `LastUsedAt`은 뒤로 가지 않고, 만료와 revoke는 그대로 적용된다.
 - PAT revoke는 caller version을 받지 않는다. store transaction 안에서 현재 record에 적용하고 동시 수정이면 재시도한다. record를 새로 만드는 연산은 reserve를 남겨야 하므로, 발급이 capacity로 거부되어도 기존 record의 사용, revoke, login은 계속 기록된다.
 - 벽시계가 audit chain head의 commit 시각보다 뒤로 가도 발급, 사용 기록, revoke, login을 거부하지 않는다. store는 그 transaction의 현재 시각을 chain head의 commit 시각으로 올려서 row의 commit 시각이 줄어들지 않게 하고, 만료를 포함한 transition도 같은 high-water mark로 판정한다. revoke 시각은 그 PAT의 발급 시각과 마지막으로 기록된 사용 시각보다 앞서지 않는다. row의 event 시각은 호출자의 시계 값 그대로이며 row 사이의 순서를 보장하지 않는다. 따라서 시계가 역행한 동안에도 존재하는 username과 없는 username의 login 실패는 같은 결과를 낸다. revoke의 내부 재시도는 5 ms에서 시작해 두 배씩 늘어나는 backoff를 두고 최대 8회 시도한다.

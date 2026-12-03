@@ -225,7 +225,10 @@ func TestQualifiedPublicGraphConnectsPATAdmissionReplayAndSSE(t *testing.T) {
 	if response.Code != 200 || !strings.Contains(response.Body.String(), "id: 1\nevent: turn.accepted\n") || len(f.state.reads) != 1 {
 		t.Fatalf("SSE=%d/%s", response.Code, response.Body)
 	}
-	if f.state.factories != 1 || len(f.store.audits) != 2 || f.store.audits[1].Kind != auth.PATAuditUsed || f.store.audits[1].Scope != "turns:create" ||
+	// Two admissions inside one audit window write one "used" row; the first
+	// read writes its own, so the read scope is audited as well.
+	if f.state.factories != 1 || len(f.store.audits) != 3 || f.store.audits[1].Kind != auth.PATAuditUsed || f.store.audits[1].Scope != "turns:create" ||
+		f.store.audits[2].Kind != auth.PATAuditUsed || f.store.audits[2].Scope != f.config.ReadEventsScope ||
 		f.state.reads[0].Authorization.Operation != sessionevent.OperationReadEvents {
 		t.Fatal("actual credential/audit/ACL paths not used")
 	}
