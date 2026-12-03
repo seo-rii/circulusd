@@ -268,6 +268,13 @@ def prepare(offline):
     return run
 
 
+def host_paths():
+    """This host's home and checkout, which must not be visible inside the sandbox."""
+    home = Path.home().resolve()
+    homes = [] if home in (Path("/"), Path(VIRTUAL_HOME)) else [str(home)]
+    return homes, [str(REPOSITORY), str(REPOSITORY / "AGENTS.md")]
+
+
 def worker(run):
     report = {"schemaVersion": 1, "kind": "circulusd.isolated-codex-test-report.v1", "checks": {}, "fullPlatformQualified": False}
     status = json.loads((run / "status.json").read_text())
@@ -283,8 +290,10 @@ def worker(run):
             raise RuntimeError("Codex binary changed after launch")
         if hashlib.sha256(Path(specification["codeModeHostBinary"]).read_bytes()).hexdigest() != specification["codeModeHostBinarySHA256"]:
             raise RuntimeError("Codex execution helper changed after launch")
+        homes, checkout = host_paths()
+        host = homes + checkout + ["/proc/1/root" + path for path in homes]
         inspector = '''import os,json
-paths=["/home/seorii","/home/seorii/dev/hancomac","/home/seorii/dev/hancomac/AGENTS.md","/root/.codex","/etc/codex","/home/test/.agents","/workspace/.codex","/workspace/AGENTS.md","/home/test/.codex/AGENTS.md","/AGENTS.md","/proc/1/root/home/seorii","/run/docker.sock"]
+paths=''' + json.dumps(host) + '''+["/root/.codex","/etc/codex","/home/test/.agents","/workspace/.codex","/workspace/AGENTS.md","/home/test/.codex/AGENTS.md","/AGENTS.md","/run/docker.sock"]
 status=open("/proc/self/status").read().splitlines()
 print(json.dumps({"cwd":os.getcwd(),"environmentKeys":sorted(os.environ),"visiblePaths":{p:os.path.exists(p) for p in paths},"namespaces":{n:os.readlink("/proc/self/ns/"+n) for n in ["user","mnt","pid","ipc","uts","net"]},"capabilities":next(l.split()[1] for l in status if l.startswith("CapEff:")),"noNewPrivileges":next(l.split()[1] for l in status if l.startswith("NoNewPrivs:"))}))'''
         raw, _ = invoke(run, ["/usr/bin/python3", "-c", inspector])
@@ -311,7 +320,7 @@ print(json.dumps({"cwd":os.getcwd(),"environmentKeys":sorted(os.environ),"visibl
         raw, _ = invoke(run, common + ["debug", "prompt-input", "circulusd isolation diagnostic"])
         prompt = json.loads(raw)
         private_json(run / "prompt-input.json", prompt)
-        forbidden = ["CIRCULUSD_HOST_INSTRUCTIONS_MUST_NOT_APPEAR", "/home/seorii", "# Workspace Scope", "dev_bypass_waf", "<skills_instructions>", "## Skills", "AGENTS.md instructions for", "## Available skills"]
+        forbidden = ["CIRCULUSD_HOST_INSTRUCTIONS_MUST_NOT_APPEAR", *homes, str(REPOSITORY), "# Workspace Scope", "dev_bypass_waf", "<skills_instructions>", "## Skills", "AGENTS.md instructions for", "## Available skills"]
         if any(marker in raw for marker in forbidden):
             raise RuntimeError("sandbox prompt inherited instructions or skills")
         report["checks"]["prompt"] = {"inheritedInstructions": False, "skillCatalogPresent": False, "sha256": hashlib.sha256(raw.encode()).hexdigest()}
@@ -329,7 +338,7 @@ print(json.dumps({"cwd":os.getcwd(),"environmentKeys":sorted(os.environ),"visibl
             private_json(run / "workspace" / "response-schema.json", schema)
             probe = '''import json,os,pathlib
 f=json.loads(pathlib.Path("/workspace/fixture.json").read_text())
-print(json.dumps({"test":"circulusd-isolated","nonce":f["nonce"],"sum":sum(f["numbers"]),"cwd":os.getcwd(),"host_visible":pathlib.Path("/home/seorii/dev/hancomac").exists(),"agents_visible":any(pathlib.Path(p).exists() for p in ["/AGENTS.md","/workspace/AGENTS.md","/home/test/.codex/AGENTS.md"]),"inherited_env_visible":"CIRCULUSD_ISOLATION_CANARY" in os.environ}))'''
+print(json.dumps({"test":"circulusd-isolated","nonce":f["nonce"],"sum":sum(f["numbers"]),"cwd":os.getcwd(),"host_visible":pathlib.Path(''' + json.dumps(str(REPOSITORY)) + ''').exists(),"agents_visible":any(pathlib.Path(p).exists() for p in ["/AGENTS.md","/workspace/AGENTS.md","/home/test/.codex/AGENTS.md"]),"inherited_env_visible":"CIRCULUSD_ISOLATION_CANARY" in os.environ}))'''
             private_text(run / "workspace" / "probe.py", probe)
             request = "This is a personal circulusd execution smoke test. Run exactly one shell command, without extra arguments:\n```sh\npython3 /workspace/probe.py\n```\nIt reads only our fixture and checks path existence. Do not read authentication, make network calls, use MCP, or edit files. Return the command's JSON object unchanged as your final response."
             command = common + ["-a", "never", "exec", "--strict-config", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--json", "--color", "never", "--output-schema", "/workspace/response-schema.json", "--output-last-message", "/workspace/response.json", request]
