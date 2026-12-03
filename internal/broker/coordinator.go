@@ -534,7 +534,7 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 			return RecoveryDecision{}, err
 		}
 		if current.LastDispatch.Start != nil {
-			return RecoveryDecision{Action: RecoveryWaitExternal, EffectKey: requestedKey, ReplayPolicy: permit.ReplayPolicy, DispatchAttempt: permit.DispatchAttempt}, nil
+			return RecoveryDecision{Action: RecoveryWaitExternal, EffectKey: requestedKey, ReplayPolicy: permit.ReplayPolicy, DispatchAttempt: permit.DispatchAttempt, NotBefore: startClosableAt(current.LastDispatch.Deadline)}, nil
 		}
 		return RecoveryDecision{Action: RecoveryReplay, EffectKey: requestedKey, ReplayPolicy: permit.ReplayPolicy, DispatchAttempt: permit.DispatchAttempt, DispatchPermit: permit}, nil
 	}
@@ -627,10 +627,11 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 			receipt, err := coordinator.store.SettleRecovery(ctx, SettleRecoveryCommand{Snapshot: snapshot, Key: key, OperationKey: request.OperationKey, OperationDigest: request.OperationDigest, Kind: RecoverySettlementInterrupted, Error: request.Reason})
 			if err != nil {
 				if errors.Is(err, ErrDispatchAlreadyStarted) {
-					if _, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key); readErr != nil {
+					start, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key)
+					if readErr != nil {
 						return RecoveryDecision{}, fmt.Errorf("validate concurrent dispatch start: %w", readErr)
 					}
-					decision.Action = RecoveryWaitExternal
+					decision.Action, decision.NotBefore = RecoveryWaitExternal, startClosableAt(start.Dispatch.Deadline)
 					return decision, nil
 				}
 				return RecoveryDecision{}, fmt.Errorf("settle aborted blocked effect: %w", err)
@@ -655,10 +656,11 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 			preparation, err := coordinator.store.PrepareRetry(ctx, PrepareRetryCommand{Snapshot: snapshot, Key: key, OperationKey: request.OperationKey + ":prepare", OperationDigest: request.OperationDigest, Now: request.Now, Deadline: request.Deadline, UserConfirmed: true})
 			if err != nil {
 				if errors.Is(err, ErrDispatchAlreadyStarted) {
-					if _, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key); readErr != nil {
+					start, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key)
+					if readErr != nil {
 						return RecoveryDecision{}, fmt.Errorf("validate concurrent dispatch start: %w", readErr)
 					}
-					decision.Action = RecoveryWaitExternal
+					decision.Action, decision.NotBefore = RecoveryWaitExternal, startClosableAt(start.Dispatch.Deadline)
 					return decision, nil
 				}
 				return RecoveryDecision{}, fmt.Errorf("prepare confirmed retry: %w", err)
@@ -737,6 +739,10 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 		claimedStartClosable := dispatchStartGraceElapsed(effect.LastDispatch, request.Now)
 		if record.Status == LedgerInflight && (!snapshot.AbortRequested || !claimedStartClosable) {
 			decision.Action = RecoveryWaitExternal
+			// Without an abort an in-progress record has no time bound.
+			if snapshot.AbortRequested && effect.LastDispatch.Start != nil {
+				decision.NotBefore = startClosableAt(effect.LastDispatch.Deadline)
+			}
 			return decision, nil
 		}
 		if record.Status == LedgerFailed {
@@ -755,7 +761,7 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 			return RecoveryDecision{}, fmt.Errorf("%w: invalid ledger status %q", ErrLedgerMismatch, record.Status)
 		}
 		if effect.LastDispatch.Start != nil && !claimedStartClosable {
-			decision.Action = RecoveryWaitExternal
+			decision.Action, decision.NotBefore = RecoveryWaitExternal, startClosableAt(effect.LastDispatch.Deadline)
 			return decision, nil
 		}
 		// From here a claimed attempt is closed exactly like an unclaimed
@@ -768,10 +774,11 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 				receipt, err := coordinator.store.SettleRecovery(ctx, SettleRecoveryCommand{Snapshot: snapshot, Key: key, OperationKey: request.OperationKey, OperationDigest: request.OperationDigest, Kind: RecoverySettlementInterrupted, Error: request.Reason})
 				if err != nil {
 					if errors.Is(err, ErrDispatchAlreadyStarted) {
-						if _, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key); readErr != nil {
+						start, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key)
+						if readErr != nil {
 							return RecoveryDecision{}, fmt.Errorf("validate concurrent dispatch start: %w", readErr)
 						}
-						decision.Action = RecoveryWaitExternal
+						decision.Action, decision.NotBefore = RecoveryWaitExternal, startClosableAt(start.Dispatch.Deadline)
 						return decision, nil
 					}
 					return RecoveryDecision{}, fmt.Errorf("settle aborted dispatched effect: %w", err)
@@ -795,10 +802,11 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 			preparation, err := coordinator.store.PrepareRetry(ctx, PrepareRetryCommand{Snapshot: snapshot, Key: key, OperationKey: request.OperationKey + ":prepare", OperationDigest: request.OperationDigest, Now: request.Now, Deadline: request.Deadline})
 			if err != nil {
 				if errors.Is(err, ErrDispatchAlreadyStarted) {
-					if _, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key); readErr != nil {
+					start, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key)
+					if readErr != nil {
 						return RecoveryDecision{}, fmt.Errorf("validate concurrent dispatch start: %w", readErr)
 					}
-					decision.Action = RecoveryWaitExternal
+					decision.Action, decision.NotBefore = RecoveryWaitExternal, startClosableAt(start.Dispatch.Deadline)
 					return decision, nil
 				}
 				return RecoveryDecision{}, fmt.Errorf("prepare effect retry: %w", err)
@@ -824,10 +832,11 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 			receipt, err := coordinator.store.SettleRecovery(ctx, SettleRecoveryCommand{Snapshot: snapshot, Key: key, OperationKey: request.OperationKey, OperationDigest: request.OperationDigest, Kind: RecoverySettlementInterrupted, Error: request.Reason})
 			if err != nil {
 				if errors.Is(err, ErrDispatchAlreadyStarted) {
-					if _, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key); readErr != nil {
+					start, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key)
+					if readErr != nil {
 						return RecoveryDecision{}, fmt.Errorf("validate concurrent dispatch start: %w", readErr)
 					}
-					decision.Action = RecoveryWaitExternal
+					decision.Action, decision.NotBefore = RecoveryWaitExternal, startClosableAt(start.Dispatch.Deadline)
 					return decision, nil
 				}
 				return RecoveryDecision{}, fmt.Errorf("settle interrupted effect: %w", err)
@@ -841,10 +850,11 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 			receipt, err := coordinator.store.BlockEffect(ctx, BlockCommand{Snapshot: snapshot, Key: decision.EffectKey, OperationKey: request.OperationKey, OperationDigest: request.OperationDigest, Reason: request.Reason})
 			if err != nil {
 				if errors.Is(err, ErrDispatchAlreadyStarted) {
-					if _, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key); readErr != nil {
+					start, readErr := coordinator.readExactDispatchStart(ctx, request.Authority, request.Now, effect, key)
+					if readErr != nil {
 						return RecoveryDecision{}, fmt.Errorf("validate concurrent dispatch start: %w", readErr)
 					}
-					decision.Action = RecoveryWaitExternal
+					decision.Action, decision.NotBefore = RecoveryWaitExternal, startClosableAt(start.Dispatch.Deadline)
 					return decision, nil
 				}
 				return RecoveryDecision{}, fmt.Errorf("block uncertain effect: %w", err)

@@ -35,6 +35,10 @@ func dispatchStartGraceElapsed(dispatch *DispatchMetadata, now time.Time) bool {
 	return dispatch != nil && dispatch.Start != nil && !now.Before(dispatch.Deadline.Add(DispatchStartGrace))
 }
 
+// startClosableAt is the earliest instant at which recovery may close an
+// attempt claimed under a permit with this deadline.
+func startClosableAt(deadline time.Time) time.Time { return deadline.Add(DispatchStartGrace) }
+
 // DispatchConsumer owns the complete durable-claim-to-provider-start boundary.
 // Its registry is immutable after construction and every starter must honor
 // the finite context supplied to Start.
