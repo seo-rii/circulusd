@@ -1222,6 +1222,59 @@ describe("SessionHost durable event driving", () => {
     });
   });
 
+  it("resumes streaming once a late ephemeral delivery settles and counts dropped deltas", async () => {
+    const release = Promise.withResolvers<void>();
+    const delivered: unknown[] = [];
+    let pulls = 0;
+    const events: AgentEvent[] = [
+      { type: "assistant_delta", delta: "slow" },
+      { type: "assistant_delta", delta: "dropped" },
+      { type: "assistant_delta", delta: "after-recovery" },
+      { type: "turn_complete", checkpoint: { sequence: 1 }, result: {} },
+    ];
+    const engine: AgentEngine = {
+      startTurn: () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: async () => {
+            pulls += 1;
+            // Let the late delivery settle before the third delta.
+            if (pulls === 3) {
+              release.resolve();
+              await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+            const value = events[pulls - 1];
+            return value === undefined ? { done: true, value: undefined } : { done: false, value };
+          },
+        }),
+      }),
+      resumeTurn: () => {
+        throw new Error("unused");
+      },
+      abortTurn: async () => undefined,
+    };
+    const host = new SessionHost({
+      loader: new FakeLoader(),
+      verifier: new FakeVerifier(),
+      bindings: bindings("ephemeral-recovery"),
+      limits: { maximumEphemeralDeliveryMs: 10 },
+    });
+    const result = await host.startTurn(engine, {
+      turnId: "turn-ephemeral-recovery",
+      authority: new Uint8Array([1]),
+      checkpoint: { sequence: 0 },
+      committer: { commit: async () => undefined },
+      ephemeralSink: {
+        emit: async (event) => {
+          delivered.push(event.delta);
+          if (event.delta === "slow") await release.promise;
+        },
+      },
+      maximumEvents: 4,
+    });
+    expect(result).toMatchObject({ boundary: { type: "turn_complete" }, ephemeralDeltasDropped: 1 });
+    expect(delivered).toEqual(["slow", "after-recovery"]);
+  });
+
   it("does not let caller mutation raise an admitted event budget", async () => {
     const engine = new SequenceEngine([
       { type: "assistant_delta", delta: "first" },

@@ -22,7 +22,11 @@ implementation is `src/index.ts`.
   Worker from the loader.
 - **`startTurn` and `resumeTurn`** drive an `AgentEngine`. Durable events go to
   a `DurableEventCommitter`, and ephemeral events go to an
-  `EphemeralEventSink`.
+  `EphemeralEventSink`. A delivery that outlives `maximumEphemeralDeliveryMs` pauses
+  the sink: later deltas are dropped rather than queued, and delivery resumes
+  once the late delivery settles. A failed delivery stops the sink for the
+  rest of the drive. The result's `ephemeralDeltasDropped` counts the deltas
+  not delivered.
 
 `workers/pi-runtime` provides the engine implementation,
 `LowLevelPiSessionHostAdapter`. The package has no build step. `exports` points
