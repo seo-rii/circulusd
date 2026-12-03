@@ -106,25 +106,6 @@ type spawnPlan struct {
 	replayPolicy  v1.ReplayPolicy
 }
 
-// safeDirectory reduces a session id to a file-system and log friendly key.
-func safeDirectory(sessionID string) string {
-	var builder strings.Builder
-	for _, r := range sessionID {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-			builder.WriteRune(r)
-		} else {
-			builder.WriteByte('_')
-		}
-		if builder.Len() >= 96 {
-			break
-		}
-	}
-	if builder.Len() == 0 {
-		return "session"
-	}
-	return builder.String()
-}
-
 func digestBytes(digest string, fallback []byte) []byte {
 	if strings.HasPrefix(digest, "sha256:") {
 		if value, err := hex.DecodeString(strings.TrimPrefix(digest, "sha256:")); err == nil && len(value) == sha256.Size {
