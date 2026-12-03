@@ -12,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
+
+	"github.com/hancomac/circulusd/internal/canonical"
 )
 
 const (
@@ -66,7 +68,7 @@ func HashPassword(password string, params Argon2idParams, entropy io.Reader) (st
 		return "", fmt.Errorf("read password salt: %w", err)
 	}
 	key := argon2.IDKey(
-		[]byte(password),
+		passwordBytes(password),
 		salt,
 		params.Iterations,
 		params.MemoryKiB,
@@ -101,7 +103,7 @@ func VerifyPassword(
 		return PasswordVerification{}, err
 	}
 	actual := argon2.IDKey(
-		[]byte(password),
+		passwordBytes(password),
 		salt,
 		stored.Iterations,
 		stored.MemoryKiB,
@@ -166,6 +168,15 @@ func parseArgon2idHash(encoded string) (Argon2idParams, []byte, []byte, error) {
 		return Argon2idParams{}, nil, nil, ErrInvalidPasswordHash
 	}
 	return params, salt, expected, nil
+}
+
+// passwordBytes is the hash input of a password: its NFC form (Unicode
+// 15.0.0, pinned like every other canonical text), as RFC 8265's OpaqueString
+// profile prescribes. Without it the same password typed on systems that
+// compose differently (an NFD Hangul or accented input method) hashes
+// differently and is rejected.
+func passwordBytes(password string) []byte {
+	return []byte(canonical.NormalizeText(password))
 }
 
 func validatePassword(password string) error {

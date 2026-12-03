@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test, type TestContext } from "node:test";
 
-import { waitForApi, type SandboxReady } from "../src/sandbox/launcher.ts";
+import { closeChild, waitForApi, type SandboxReady } from "../src/sandbox/launcher.ts";
 
 async function readinessServer(t: TestContext, listener: RequestListener): Promise<SandboxReady> {
   const server = createServer(listener);
@@ -45,4 +46,40 @@ test("readiness retry delay does not exceed a short overall deadline", { timeout
   const started = performance.now();
   await assert.rejects(waitForApi(ready, 20), /is unreachable/);
   assert.ok(performance.now() - started < 200, "the fixed 250 ms retry delay exceeded the deadline");
+});
+
+
+test("closing an agent that ignores stdin and SIGTERM ends it with SIGKILL and waits for it", { timeout: 20_000 }, async (t) => {
+  // Stands in for a wedged agent: it ignores both the orderly stop and SIGTERM.
+  const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); console.log('up'); setInterval(() => {}, 1000);"], {
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  t.after(() => { child.kill("SIGKILL"); });
+  let ended: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | undefined;
+  const exited = new Promise<number | null>((resolveExit) => {
+    child.once("exit", (code, signal) => {
+      ended = { code, signal };
+      resolveExit(code);
+    });
+  });
+  // The SIGTERM handler is installed before the child prints.
+  await new Promise<void>((resolveUp) => child.stdout.once("data", () => resolveUp()));
+
+  await closeChild(child, exited, () => ended !== undefined, { stdinMs: 200, terminateMs: 300, killMs: 5_000 });
+  assert.deepEqual(ended, { code: null, signal: "SIGKILL" });
+});
+
+test("closing an agent that stops on stdin end sends it no signal", { timeout: 20_000 }, async () => {
+  const child = spawn(process.execPath, ["-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(7));"], {
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  let ended: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | undefined;
+  const exited = new Promise<number | null>((resolveExit) => {
+    child.once("exit", (code, signal) => {
+      ended = { code, signal };
+      resolveExit(code);
+    });
+  });
+  await closeChild(child, exited, () => ended !== undefined, { stdinMs: 10_000, terminateMs: 300, killMs: 300 });
+  assert.deepEqual(ended, { code: 7, signal: null });
 });

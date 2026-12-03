@@ -91,7 +91,9 @@ type PlacementRequest struct {
 	Profile              PlacementProfile
 	Runtime              RuntimeIdentity
 	EstimatedMemoryBytes uint64
-	Now                  time.Time
+	// Now is the caller's admission time, recorded as Placement.AdmittedAt.
+	// Shard lifetime is judged by the Manager's own clock, never by Now.
+	Now time.Time
 }
 
 type Placement struct {

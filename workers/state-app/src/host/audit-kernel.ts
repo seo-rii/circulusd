@@ -158,7 +158,6 @@ const GENESIS_STORED_RETENTION: StoredAuditRetention = Object.freeze({
 interface AuditChainPoint {
   readonly sequence: number;
   readonly hash: Digest;
-  readonly timestamp: number | null;
   readonly entriesEncodedBytes: number;
   readonly receiptsEncodedBytes: number;
   readonly entriesItems: number;
@@ -175,7 +174,6 @@ function entryPoint(stored: StoredAuditEntry): AuditChainPoint {
   return {
     sequence: stored.entry.sequence,
     hash: stored.entry.hash,
-    timestamp: stored.entry.event.timestamp,
     entriesEncodedBytes: stored.entriesEncodedBytes,
     receiptsEncodedBytes: stored.receiptsEncodedBytes,
     entriesItems: stored.entriesItems,
@@ -187,7 +185,6 @@ function headPoint(head: StoredAuditHead): AuditChainPoint {
   return {
     sequence: head.sequence,
     hash: head.headHash,
-    timestamp: head.lastTimestamp,
     entriesEncodedBytes: head.entriesEncodedBytes,
     receiptsEncodedBytes: head.receiptsEncodedBytes,
     entriesItems: head.entriesItems,
@@ -195,15 +192,11 @@ function headPoint(head: StoredAuditHead): AuditChainPoint {
   };
 }
 
-/**
- * The retention base as a predecessor: the timestamp of the pruned entry is
- * gone, so the first retained entry is checked only by its hash link.
- */
+/** The retention base as a predecessor: the first retained entry links to it. */
 function retentionPoint(retention: StoredAuditRetention): AuditChainPoint {
   return {
     sequence: retention.throughSequence,
     hash: retention.throughHash,
-    timestamp: null,
     entriesEncodedBytes: retention.entriesEncodedBytes,
     receiptsEncodedBytes: retention.receiptsEncodedBytes,
     entriesItems: retention.entriesItems,
@@ -515,19 +508,35 @@ export class AuditCellKernel {
   readonly #storage: TransactionalStoragePort;
   readonly #route: CellRoutePort;
   readonly #checkpointTrust: AuditCheckpointTrust;
+  readonly #clock: () => number;
 
   /**
    * checkpointTrust is the pinned checkpoint signer keys from the trusted
-   * host; with none, checkpoint and prune commands are refused.
+   * host; with none, checkpoint and prune commands are refused. clock is the
+   * host clock: authority validity and the future bound of event timestamps
+   * are judged at its time, not at the `now` a caller supplies.
    */
   constructor(
     state: DurableObjectStatePort,
     route: CellRoutePort,
     checkpointTrust: AuditCheckpointTrust = [],
+    clock: () => number = Date.now,
   ) {
     this.#storage = transactionalStorage(state);
     this.#route = route;
     this.#checkpointTrust = checkpointTrust;
+    this.#clock = clock;
+  }
+
+  #trustedTime(): number {
+    const now = this.#clock();
+    if (!Number.isSafeInteger(now) || now < 0) {
+      throw new HostContractError(
+        "INVALID_AGGREGATE_OUTPUT",
+        "host transaction time must be a non-negative safe integer",
+      );
+    }
+    return now;
   }
 
   async initialize(initialization: CreateAuditStateInput): Promise<InitializationResult> {
@@ -614,12 +623,11 @@ export class AuditCellKernel {
       const cache = new Map<number, StoredAuditEntry>();
       const retention = await this.#loadRetention(transaction, head, cache);
       await this.#assertHeadEdge(transaction, head, retention, cache);
-      const prepared = await prepareAuditCommand(head.tenantId, commandSnapshot);
+      const prepared = await prepareAuditCommand(head.tenantId, commandSnapshot, this.#trustedTime());
       const appendHead = {
         tenantId: head.tenantId,
         sequence: head.sequence,
         headHash: head.headHash,
-        previousTimestamp: head.lastTimestamp,
         retentionThroughSequence: retention.throughSequence,
       };
       const index = await this.#readCommandIndex(
@@ -843,7 +851,7 @@ export class AuditCellKernel {
         input.afterSequenceInput,
         input.limitInput,
         input.authority,
-        input.now,
+        this.#trustedTime(),
       );
       if (afterSequence < retention.throughSequence) {
         return { kind: "pruned", retention: retentionBase(retention) };
@@ -881,7 +889,7 @@ export class AuditCellKernel {
       const cache = new Map<number, StoredAuditEntry>();
       const retention = await this.#loadRetention(transaction, head, cache);
       await this.#assertHeadEdge(transaction, head, retention, cache);
-      validateAuditStatusRequest(head.tenantId, input.authority, input.now);
+      validateAuditStatusRequest(head.tenantId, input.authority, this.#trustedTime());
       const usage = retainedUsage(head.tenantId, head, retention);
       return {
         sequence: head.sequence,
@@ -1365,7 +1373,6 @@ export class AuditCellKernel {
         tenantId,
         expectedSequence,
         (stored.entry as AuditEntry).previousHash,
-        null,
         stored.entry,
         stored.receipt,
       );
@@ -1412,7 +1419,6 @@ export class AuditCellKernel {
         tenantId,
         expectedSequence,
         previous.hash,
-        previous.timestamp,
         stored.entry,
         stored.receipt,
       );

@@ -116,9 +116,18 @@ type developmentRuntime struct{}
 func (*developmentRuntime) Close() {}
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := shutdownContext()
 	defer stop()
 	os.Exit(executeDevelopment(ctx, os.Args[1:], defaultDevelopmentDependencies()))
+}
+
+// shutdownContext is cancelled by the first SIGINT or SIGTERM. That signal
+// starts an orderly shutdown; the handler is then removed, so a second signal
+// has its default effect and ends a shutdown that hangs.
+func shutdownContext() (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	return ctx, stop
 }
 
 func parseDevelopmentListenAddress(raw string) (developmentListenAddress, error) {
@@ -156,7 +165,14 @@ func executeDevelopment(ctx context.Context, arguments []string, dependencies de
 	flags.Var(&allowedUIDs, "allow-uid", "peer UID allowed to use the diagnostic control socket; may be repeated")
 	var socketGroup controlrpc.OptionalNumericID
 	flags.Var(&socketGroup, "socket-group", "numeric GID to share the diagnostic control socket with (mode 0660); peers are still admitted only by UID")
-	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(arguments); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintf(dependencies.stderr, "platformd-dev: unexpected argument %q\n", flags.Arg(0))
 		return 2
 	}
 	parsedAddress, err := parseDevelopmentListenAddress(*listenAddress)

@@ -600,6 +600,7 @@ func newFakeSupervisor(t *testing.T, overrides sandboxd.Config) (*sandboxd.Super
 	if overrides.ReadChunkBytes != 0 {
 		config.ReadChunkBytes = overrides.ReadChunkBytes
 	}
+	config.UnattendedOutputGrace = overrides.UnattendedOutputGrace
 	supervisor, err := sandboxd.NewSupervisor(config)
 	if err != nil {
 		t.Fatalf("NewSupervisor() error = %v", err)

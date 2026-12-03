@@ -39,6 +39,7 @@ import {
   type HostRpcResponse,
 } from "../src/host/rpc.ts";
 import {
+  AUDIT_EVENT_FUTURE_TOLERANCE_MS,
   applyAuditCommand,
   auditCheckpointSigningMessage,
   auditCheckpointTrustPolicy,
@@ -262,7 +263,7 @@ function rawUserCell(storage: FakeTransactionalStorage): UserCell {
     "USER_CELL",
     userCellName("tenant-1", "user-1"),
   );
-  return new UserCell(route.state, route.environment);
+  return new UserCell(route.state, route.environment, () => 100);
 }
 
 function userCell(storage: FakeTransactionalStorage) {
@@ -597,6 +598,9 @@ function generationInitialization(): CreateCapabilityGenerationStateInput {
   };
 }
 
+/** The Audit cell clock: inside the fixture authorities' validity. */
+const auditClock = () => 10;
+
 function auditInitialization(): CreateAuditStateInput {
   return { tenantId: "tenant-1" };
 }
@@ -678,6 +682,7 @@ async function auditHarness(
   options: {
     readonly checkpointKeys?: unknown;
     readonly signer?: CryptoKeyPair;
+    readonly clock?: () => number;
     /** Reopens the cell over an existing harness's storage. */
     readonly storage?: FakeTransactionalStorage;
   } = {},
@@ -694,7 +699,7 @@ async function auditHarness(
     ...(checkpointKeys === undefined
       ? {}
       : { CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS: checkpointKeys }),
-  } as never);
+  } as never, options.clock ?? auditClock);
   await hostRpcResult(
     "audit.initialize",
     auditInitialization(),
@@ -858,7 +863,7 @@ describe("command host transactional kernel", () => {
       "USER_CELL",
       userCellName("tenant-1", "user-1"),
     );
-    const bypassed = new UserCell(bypassRoute.state, bypassRoute.environment);
+    const bypassed = new UserCell(bypassRoute.state, bypassRoute.environment, () => 100);
     await expect(hostRpcResult(
       "user.initialize",
       userInitialization(),
@@ -2540,7 +2545,7 @@ describe("named aggregate cells", () => {
       "EXTENSION_STATE_CELL",
       extensionStateCellName(initialization),
     );
-    const cell = new ExtensionStateCell(route.state, route.environment);
+    const cell = new ExtensionStateCell(route.state, route.environment, () => 100);
     await hostRpcResult(
       "extension-state.initialize",
       initialization,
@@ -2587,7 +2592,7 @@ describe("named aggregate cells", () => {
       "CAPABILITY_GENERATION_CELL",
       capabilityGenerationCellName(initialization),
     );
-    const cell = new CapabilityGenerationCell(route.state, route.environment);
+    const cell = new CapabilityGenerationCell(route.state, route.environment, () => 100);
     await hostRpcResult(
       "capability-generation.initialize",
       initialization,
@@ -2630,6 +2635,112 @@ describe("named aggregate cells", () => {
     ).rejects.toMatchObject({ code: "STALE_GENERATION" });
   });
 
+  it("judges control authority at the cell clock, not at the caller's now", async () => {
+    // Every authority below expires at 10,000; the cells' clocks read 20,000.
+    // The payloads claim now = 10, which the cells used to believe.
+    const expired = { code: "PERMISSION_DENIED" };
+
+    const userStorage = new FakeTransactionalStorage();
+    const userRoute = routedCellContext(userStorage, "USER_CELL", userCellName("tenant-1", "user-1"));
+    const liveUser = new UserCell(userRoute.state, userRoute.environment, () => 100);
+    await hostRpcResult("user.initialize", userInitialization(), (request) => liveUser.initializeUser(request));
+    const lateUser = new UserCell(userRoute.state, userRoute.environment, () => 20_000);
+    await expect(hostRpcResult(
+      "user.execute",
+      userCommand(),
+      (request) => lateUser.executeUserCommand(request),
+    )).rejects.toMatchObject(expired);
+    await expect(hostRpcResult(
+      "user.read",
+      { authority: userAuthority(), now: 10 },
+      (request) => lateUser.readUser(request),
+    )).rejects.toMatchObject(expired);
+    await expect(hostRpcResult(
+      "user.read",
+      { authority: userAuthority(), now: 10 },
+      (request) => liveUser.readUser(request),
+    )).resolves.toMatchObject({ revision: 0 });
+
+    const extension = extensionInitialization();
+    const extensionRoute = routedCellContext(
+      new FakeTransactionalStorage(),
+      "EXTENSION_STATE_CELL",
+      extensionStateCellName(extension),
+    );
+    const liveExtension = new ExtensionStateCell(extensionRoute.state, extensionRoute.environment, () => 100);
+    await hostRpcResult(
+      "extension-state.initialize",
+      extension,
+      (request) => liveExtension.initializeExtensionState(request),
+    );
+    const lateExtension = new ExtensionStateCell(extensionRoute.state, extensionRoute.environment, () => 20_000);
+    await expect(hostRpcResult(
+      "extension-state.execute",
+      {
+        kind: "replace_extension_state",
+        commandId: "extension-late-1",
+        expectedRevision: 0,
+        now: 10,
+        authority: extensionAuthority(["extension-state.write"]),
+        value: { outputFormat: "svg" },
+      } satisfies ExtensionStateCommand,
+      (request) => lateExtension.executeExtensionStateCommand(request),
+    )).rejects.toMatchObject(expired);
+    await expect(hostRpcResult(
+      "extension-state.read",
+      { authority: extensionAuthority(["extension-state.read"]), now: 10 },
+      (request) => lateExtension.readExtensionState(request),
+    )).rejects.toMatchObject(expired);
+
+    const generation = generationInitialization();
+    const generationRoute = routedCellContext(
+      new FakeTransactionalStorage(),
+      "CAPABILITY_GENERATION_CELL",
+      capabilityGenerationCellName(generation),
+    );
+    const liveGeneration = new CapabilityGenerationCell(
+      generationRoute.state,
+      generationRoute.environment,
+      () => 100,
+    );
+    await hostRpcResult(
+      "capability-generation.initialize",
+      generation,
+      (request) => liveGeneration.initializeCapabilityGeneration(request),
+    );
+    const authority = extensionAuthority(["generation.read", "generation.rotate"]);
+    const rotation = {
+      kind: "rotate_capability_generation",
+      commandId: "generation-late-1",
+      expectedRevision: 0,
+      now: 10,
+      authority,
+      nextGeneration: 8,
+      reason: "operator-rotation",
+    };
+    const lateGeneration = new CapabilityGenerationCell(
+      generationRoute.state,
+      generationRoute.environment,
+      () => 20_000,
+    );
+    await expect(hostRpcResult(
+      "capability-generation.execute",
+      rotation,
+      (request) => lateGeneration.executeCapabilityGenerationCommand(request),
+    )).rejects.toMatchObject(expired);
+    await expect(hostRpcResult(
+      "capability-generation.assert-current",
+      { candidateGeneration: 7, authority, now: 10 },
+      (request) => lateGeneration.assertCurrentCapabilityGeneration(request),
+    )).rejects.toMatchObject(expired);
+    // A live authority still rotates, whatever now the command claims.
+    await expect(hostRpcResult(
+      "capability-generation.execute",
+      { ...rotation, now: 9_999_999 },
+      (request) => liveGeneration.executeCapabilityGenerationCommand(request),
+    )).resolves.toMatchObject({ outcome: { generation: 8 } });
+  });
+
   it("routes Audit commands and reads only through the aggregate ACL", async () => {
     const storage = new FakeTransactionalStorage();
     const route = routedCellContext(
@@ -2637,7 +2748,7 @@ describe("named aggregate cells", () => {
       "AUDIT_CELL",
       auditCellName("tenant-1"),
     );
-    const cell = new AuditCell(route.state, route.environment);
+    const cell = new AuditCell(route.state, route.environment, auditClock);
     await hostRpcResult(
       "audit.initialize",
       auditInitialization(),
@@ -2691,7 +2802,7 @@ describe("named aggregate cells", () => {
       "AUDIT_CELL",
       auditCellName("tenant-1"),
     );
-    const cell = new AuditCell(route.state, route.environment);
+    const cell = new AuditCell(route.state, route.environment, auditClock);
     await hostRpcResult(
       "audit.initialize",
       auditInitialization(),
@@ -2762,7 +2873,7 @@ describe("named aggregate cells", () => {
       "AUDIT_CELL",
       auditCellName("tenant-1"),
     );
-    const cell = new AuditCell(route.state, route.environment);
+    const cell = new AuditCell(route.state, route.environment, auditClock);
     await hostRpcResult(
       "audit.initialize",
       auditInitialization(),
@@ -2859,7 +2970,7 @@ describe("named aggregate cells", () => {
       "AUDIT_CELL",
       auditCellName("tenant-1"),
     );
-    const cell = new AuditCell(route.state, route.environment);
+    const cell = new AuditCell(route.state, route.environment, auditClock);
     await hostRpcResult(
       "audit.initialize",
       auditInitialization(),
@@ -2907,7 +3018,7 @@ describe("named aggregate cells", () => {
         "AUDIT_CELL",
         auditCellName("tenant-1"),
       );
-      const cell = new AuditCell(route.state, route.environment);
+      const cell = new AuditCell(route.state, route.environment, auditClock);
       await hostRpcResult(
         "audit.initialize",
         auditInitialization(),
@@ -2951,7 +3062,7 @@ describe("named aggregate cells", () => {
         "AUDIT_CELL",
         auditCellName("tenant-1"),
       );
-      const cell = new AuditCell(route.state, route.environment);
+      const cell = new AuditCell(route.state, route.environment, auditClock);
       await hostRpcResult(
         "audit.initialize",
         auditInitialization(),
@@ -3035,7 +3146,7 @@ describe("named aggregate cells", () => {
       "AUDIT_CELL",
       auditCellName("tenant-1"),
     );
-    const cell = new AuditCell(route.state, route.environment);
+    const cell = new AuditCell(route.state, route.environment, auditClock);
     await hostRpcResult(
       "audit.initialize",
       auditInitialization(),
@@ -3237,6 +3348,47 @@ describe("named aggregate cells", () => {
     await expect(harness.append(5)).resolves.toMatchObject({ replayed: false, version: 6 });
   });
 
+  it("bounds Audit event time by the cell clock and orders the chain by sequence", async () => {
+    let now = 1_000;
+    const harness = await auditHarness({ clock: () => now });
+    const future = 1_000 + AUDIT_EVENT_FUTURE_TOLERANCE_MS + 1;
+    // A caller-chosen now does not move the cell clock.
+    await expect(harness.execute({
+      ...harness.appendCommand(0),
+      now: future,
+      event: { ...auditEvent(), timestamp: future },
+    })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+
+    // An event stamped ahead within the tolerance does not lock out the
+    // callers whose clocks are behind it, nor checkpoint and prune.
+    await harness.execute({
+      ...harness.appendCommand(0),
+      event: { ...auditEvent(), timestamp: future - 1 },
+    });
+    await harness.execute({
+      ...harness.appendCommand(1),
+      event: { ...auditEvent(), timestamp: 1_000 },
+    });
+    const second = (await harness.read(0, 10))[1]!;
+    await harness.checkpoint(2, second.hash);
+    await harness.execute(harness.pruneCommand(3, 3, 2, second.hash));
+    await harness.append(4);
+    const entries = await harness.read(2, 10);
+    expect(entries.map((entry) => [entry.sequence, entry.event.eventType])).toEqual([
+      [3, "audit.checkpoint"],
+      [4, "audit.prune"],
+      [5, auditEvent().eventType],
+    ]);
+    // Maintenance entries carry the cell's time, not the command's.
+    expect(entries[0]!.event.timestamp).toBe(1_000);
+
+    // Authority validity is judged at the cell clock on every path.
+    now = 20_000;
+    await expect(harness.append(5)).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    await expect(harness.status()).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    await expect(harness.readResult(0, 10)).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+  });
+
   it("refuses Audit checkpoints and prunes without a pinned checkpoint key", async () => {
     const unpinned = await auditHarness({ checkpointKeys: undefined });
     for (let sequence = 0; sequence < 3; sequence += 1) {
@@ -3359,18 +3511,18 @@ describe("named aggregate cells", () => {
     const trust = auditCheckpointTrustPolicy(AUDIT_CHECKPOINT_KEYS);
     for (const command of commands) {
       await harness.execute(command);
-      pure = (await applyAuditCommand(pure, command)).state;
+      pure = (await applyAuditCommand(pure, command, [], auditClock())).state;
     }
     const third = pure.entries[2]!;
     const checkpoint = await harness.checkpointCommand(4, 3, third.hash);
     await harness.execute(checkpoint);
-    pure = (await applyAuditCommand(pure, checkpoint, trust)).state;
+    pure = (await applyAuditCommand(pure, checkpoint, trust, auditClock())).state;
     const prune = harness.pruneCommand(5, 5, 3, third.hash);
     await harness.execute(prune);
-    pure = (await applyAuditCommand(pure, prune, trust)).state;
+    pure = (await applyAuditCommand(pure, prune, trust, auditClock())).state;
     const after = harness.appendCommand(6, { padding: "z" });
     await harness.execute(after);
-    pure = (await applyAuditCommand(pure, after)).state;
+    pure = (await applyAuditCommand(pure, after, [], auditClock())).state;
 
     const status = await harness.status();
     expect(status.sequence).toBe(pure.sequence);

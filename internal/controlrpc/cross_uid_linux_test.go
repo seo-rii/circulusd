@@ -117,7 +117,15 @@ func TestCrossUIDPeerUsesGroupAccessibleControlSocket(t *testing.T) {
 		command.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{
 			Uid: uid, Gid: primaryGID, Groups: groups,
 		}}
-		output, err := command.CombinedOutput()
+		// Only stdout carries the helper's verdict. A coverage-instrumented
+		// test binary adds its own warnings to stderr, which are kept for the
+		// failure message but never compared.
+		var stderr strings.Builder
+		command.Stderr = &stderr
+		output, err := command.Output()
+		if err != nil && stderr.Len() > 0 {
+			err = fmt.Errorf("%w (stderr: %q)", err, strings.TrimSpace(stderr.String()))
+		}
 		return strings.TrimSpace(string(output)), err
 	}
 

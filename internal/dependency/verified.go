@@ -32,9 +32,11 @@ const (
 
 	verificationSchemaVersion = 1
 	maximumIdentifierBytes    = 256
-	maximumIssuedChallenges   = 4_096
-	evidenceSignatureDomain   = "circulusd.production-dependency-evidence"
-	probeSignatureDomain      = "circulusd.production-dependency-probe"
+	// recentChallengeWindow bounds the memory used to detect a repeated
+	// challenge, which only a broken entropy source can produce.
+	recentChallengeWindow   = 4_096
+	evidenceSignatureDomain = "circulusd.production-dependency-evidence"
+	probeSignatureDomain    = "circulusd.production-dependency-probe"
 )
 
 var (
@@ -42,6 +44,7 @@ var (
 	ErrInvalidDescriptor         = errors.New("dependency: invalid descriptor")
 	ErrUnverifiedDependency      = errors.New("dependency: unverified production dependency")
 	ErrEvidenceExpired           = errors.New("dependency: conformance evidence is stale or expired")
+	ErrEvidenceNotYetValid       = errors.New("dependency: conformance evidence is not yet valid (issued after this host's current time)")
 	ErrRequirementMismatch       = errors.New("dependency: production requirement mismatch")
 	ErrTransactionDomainMismatch = errors.New("dependency: transaction domain mismatch")
 
@@ -142,6 +145,10 @@ type Verifier struct {
 	entropy          io.Reader
 	challengeMu      sync.Mutex
 	issuedChallenges map[[ChallengeBytes]byte]struct{}
+	// challengeOrder holds the challenges of issuedChallenges in issue order,
+	// as a ring once the window is full; challengeNext is the oldest entry.
+	challengeOrder [][ChallengeBytes]byte
+	challengeNext  int
 }
 
 func NewVerifier(config VerifierConfig) (*Verifier, error) {
@@ -241,19 +248,12 @@ func VerifyDependency[T ProductionProbe](
 	}
 	nonce := make([]byte, ChallengeBytes)
 	verifier.challengeMu.Lock()
-	// A verifier is a startup-scoped authority. Burned nonces are deliberately
-	// never reusable, so bound the complete lifetime budget before consuming
-	// more entropy or issuing another network probe.
-	if len(verifier.issuedChallenges) >= maximumIssuedChallenges {
-		verifier.challengeMu.Unlock()
-		return Verified[T]{}, fmt.Errorf("%w: live probe challenge budget exhausted", ErrUnverifiedDependency)
-	}
 	_, challengeErr := io.ReadFull(verifier.entropy, nonce)
 	var challengeKey [ChallengeBytes]byte
 	copy(challengeKey[:], nonce)
 	_, repeatedChallenge := verifier.issuedChallenges[challengeKey]
 	if challengeErr == nil && !repeatedChallenge {
-		verifier.issuedChallenges[challengeKey] = struct{}{}
+		verifier.rememberChallenge(challengeKey)
 	}
 	verifier.challengeMu.Unlock()
 	if challengeErr != nil || repeatedChallenge {
@@ -287,8 +287,8 @@ func VerifyDependency[T ProductionProbe](
 	}
 	// The probe may take up to its HTTP timeout, so the evidence must still be
 	// fresh when the dependency is accepted, not only when probing started.
-	if !verifier.evidenceFresh(evidence, requirements) {
-		return Verified[T]{}, ErrEvidenceExpired
+	if err := verifier.evidenceFresh(evidence, requirements); err != nil {
+		return Verified[T]{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return Verified[T]{}, err
@@ -341,6 +341,22 @@ func RequireAtomicDomain(required []AtomicGroup, bindings ...Binding) (Descripto
 	return cloneDescriptor(domain), nil
 }
 
+// rememberChallenge records an issued challenge so that a repeat, which only a
+// broken entropy source can produce, is refused. The verifier lives as long as
+// the process and verifies every Session broker, so only the most recent
+// challenges are kept: forgetting the oldest one bounds memory without ever
+// refusing a fresh challenge. The caller holds challengeMu.
+func (verifier *Verifier) rememberChallenge(challenge [ChallengeBytes]byte) {
+	if len(verifier.challengeOrder) < recentChallengeWindow {
+		verifier.challengeOrder = append(verifier.challengeOrder, challenge)
+	} else {
+		delete(verifier.issuedChallenges, verifier.challengeOrder[verifier.challengeNext])
+		verifier.challengeOrder[verifier.challengeNext] = challenge
+		verifier.challengeNext = (verifier.challengeNext + 1) % recentChallengeWindow
+	}
+	verifier.issuedChallenges[challenge] = struct{}{}
+}
+
 func (verifier *Verifier) verifyEvidence(evidence Evidence, requirements Requirements) (string, error) {
 	if err := validateDescriptor(evidence.Descriptor); err != nil || !identifierPattern.MatchString(evidence.KeyID) || evidence.IssuedAtUnix <= 0 || evidence.ExpiresAtUnix <= evidence.IssuedAtUnix || len(evidence.Signature) != ed25519.SignatureSize {
 		return "", ErrUnverifiedDependency
@@ -353,8 +369,8 @@ func (verifier *Verifier) verifyEvidence(evidence Evidence, requirements Require
 	if !trusted || !ed25519.Verify(root, []byte(digest), evidence.Signature) {
 		return "", ErrUnverifiedDependency
 	}
-	if !verifier.evidenceFresh(evidence, requirements) {
-		return "", ErrEvidenceExpired
+	if err := verifier.evidenceFresh(evidence, requirements); err != nil {
+		return "", err
 	}
 	descriptor := evidence.Descriptor
 	if descriptor.BackendKind != BackendCelld || descriptor.DurabilityClass != DurabilityCrashRPOZero || !descriptor.ProductionEligible ||
@@ -367,10 +383,16 @@ func (verifier *Verifier) verifyEvidence(evidence Evidence, requirements Require
 	return digest, nil
 }
 
-func (verifier *Verifier) evidenceFresh(evidence Evidence, requirements Requirements) bool {
+func (verifier *Verifier) evidenceFresh(evidence Evidence, requirements Requirements) error {
 	now := verifier.clock().Unix()
-	return now >= evidence.IssuedAtUnix && now < evidence.ExpiresAtUnix &&
-		time.Duration(now-evidence.IssuedAtUnix)*time.Second <= requirements.MaximumEvidenceAge
+	if now < evidence.IssuedAtUnix {
+		return ErrEvidenceNotYetValid
+	}
+	if now >= evidence.ExpiresAtUnix ||
+		time.Duration(now-evidence.IssuedAtUnix)*time.Second > requirements.MaximumEvidenceAge {
+		return ErrEvidenceExpired
+	}
+	return nil
 }
 
 func EvidenceSigningDigest(evidence Evidence) (string, error) {

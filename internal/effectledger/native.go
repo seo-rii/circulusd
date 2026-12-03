@@ -394,9 +394,10 @@ func (ledger *NativeLedger) transact(ctx context.Context, key attemptKey, apply 
 	if err := ledger.storage.DurabilityBarrier(ctx, token); err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+	// The transition is durable past the barrier. A context that ended
+	// meanwhile must not report it as failed: a claim reported as failed
+	// leaves the caller without its observation while the record stays
+	// claimed, which recovery can only read as in progress.
 	return result, nil
 }
 
