@@ -137,3 +137,36 @@ func TestSchemaReferenceCycleOnOneValueIsRejectedAtInstall(t *testing.T) {
 		t.Fatalf("compileConfigurationSchema(self reference on one value) error = %v, want the evaluation budget error", err)
 	}
 }
+
+func TestSchemaEvaluationBudgetAdmitsDeepFreeFormJSON(t *testing.T) {
+	t.Parallel()
+	// The usual "any JSON value" definition: its array and object branches
+	// both recurse, but a value is only one of the two, so the work is linear
+	// in the depth of the configuration.
+	validator, err := compileConfigurationSchema([]byte(`{
+		"type":"object",
+		"additionalProperties":{"$ref":"#/$defs/json"},
+		"$defs":{"json":{"anyOf":[
+			{"type":"null"},{"type":"boolean"},{"type":"number"},{"type":"string"},
+			{"type":"array","items":{"$ref":"#/$defs/json"}},
+			{"type":"object","additionalProperties":{"$ref":"#/$defs/json"}}
+		]}}
+	}`))
+	if err != nil {
+		t.Fatalf("compileConfigurationSchema(free-form JSON) error = %v", err)
+	}
+	var deep any = "leaf"
+	for level := 0; level < 30; level++ {
+		deep = map[string]any{"array": []any{deep, int64(level)}}
+	}
+	wide := map[string]any{}
+	for index := 0; index < 500; index++ {
+		wide[fmt.Sprintf("entry%d", index)] = nestedConfiguration(12)
+	}
+	if err := validator.Validate(map[string]any{"deep": nestedConfiguration(60), "tree": deep}); err != nil {
+		t.Fatalf("Validate(deep free-form JSON) error = %v", err)
+	}
+	if err := validator.Validate(wide); err != nil {
+		t.Fatalf("Validate(wide free-form JSON) error = %v", err)
+	}
+}
