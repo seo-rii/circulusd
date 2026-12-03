@@ -1822,6 +1822,7 @@ interface ObjectGuard {
 
 - protection이 먼저 성공하면 deletion CAS가 실패한다. deletion이 먼저 성공하면 protection이 `OBJECT_DELETING`으로 실패한다. 두 경우 모두 커밋된 revision이 사라진 object를 가리키지 않는다.
 - GC epoch는 단조 증가한다. root export가 실패하거나 불완전한 partition은 그 epoch에서 sweep하지 않는다.
+- root export가 사용할 수 없는 object(guard가 없거나 `deleting` 또는 `deleted`)를 mark하면 그 tenant의 export는 guard와 어긋난 것이다. 그 tenant는 해당 epoch에서 sweep하지 않고 어긋난 digest를 보고한다. 다른 tenant의 sweep은 계속하며 epoch는 소비된다.
 
 GC 실행 규칙:
 
