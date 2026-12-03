@@ -5388,7 +5388,9 @@ lookup이다. custom FUSE/NFS-backed path가 metadata lookup에서 멈추면 sha
 가정이며, hard bound가 필요하면 context-aware descriptor-relative lookup 또는 별도 process
 isolation이 추가되어야 한다. authority/protocol/semantic contradiction은 `FAIL`, endpoint
 reachability나 shared deadline 소진은 `UNAVAILABLE`, 개별 probe가 관찰한 caller
-cancellation은 `NOT_RUN`이다. 다만 enclosing doctor run이 최종 완료 경계까지 cancellation을
+cancellation은 `NOT_RUN`이다. 한 endpoint가 실패해도 나머지 endpoint를 계속 확인하고,
+실패한 endpoint를 모두 reason에 적는다. 그중 하나라도 `FAIL`이면 결과는 `FAIL`이다. shared
+deadline이 소진되면 남은 endpoint는 query하지 않고 deadline 소진으로 적는다. 다만 enclosing doctor run이 최종 완료 경계까지 cancellation을
 관찰하면 부분 report 전체를 버리고 context error를 반환한다. 어느 non-`PASS` 결과도 profile
 qualification을 만족시키지 않는다.
 
