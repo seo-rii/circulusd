@@ -1483,7 +1483,7 @@ Hot window(reference state app):
 | command 하나 | canonical CBOR 8 MiB |
 | protocol value 하나(turn 입력, checkpoint payload, effect request·result 등) | canonical CBOR 1 MiB. payload body는 hot state 밖의 blob으로 externalize하며 같은 한도를 따른다 |
 
-state app은 아직 끝나지 않은 일을 기록할 용량을 예약한다. pending turn은 abort 요청과 terminal 완료를, 진행 중인 effect는 dispatch·start claim·external commit·settlement를, 발급된 engine-step grant와 재시도 preparation은 그 다음 전이를 위해 단위(16 KiB, 1,024 item)를 예약한다. command를 적용한 state가 모든 미결 예약과 함께 hot state 한도 안에 들어가지 않으면 그 command를 `FAILED_PRECONDITION`으로 거부한다. 따라서 일반 admission이 한도에 닿아도 abort, claim, settlement는 commit할 수 있다.
+state app은 아직 끝나지 않은 일을 기록할 용량을 예약한다. pending turn은 abort 요청과 terminal 완료를, 진행 중인 effect는 dispatch·start claim·external commit·settlement를, 발급된 engine-step grant와 재시도 preparation은 그 다음 전이를 위해 단위(16 KiB, 1,024 item)를 예약한다. command를 적용한 state가 모든 미결 예약과 함께 hot state 한도 안에 들어가지 않으면 그 command를 `FAILED_PRECONDITION`으로 거부한다. 따라서 일반 admission이 한도에 닿아도 abort, claim, settlement는 commit할 수 있다. abort가 요청되지 않은 active turn이 있으면, turn을 queue에 넣는 admission은 그 active turn의 다음 engine-step grant, effect, history window 증가를 위해 8단위(`SESSION_ACTIVE_TURN_PROGRESS_RESERVE_UNITS`)를 더 남겨야 하며, 남지 않으면 `FAILED_PRECONDITION`으로 거부한다. queue가 차도 active turn은 끝까지 진행할 수 있다.
 
 ### 15.3 Turn State
 
@@ -4140,7 +4140,7 @@ durability나 provider result retrieval 증거로 취급하지 않는다.
 
 Public API는 resource identity, idempotency, durable event replay를 일관되게 지원해야 한다.
 
-**현재 구현 상태:** 이 절의 route 가운데 reference 구현의 public handler가 제공하는 것은 `POST /v1/sessions/{sessionId}/turns`(§36.5)와 `GET /v1/sessions/{sessionId}/events`(§36.6) 둘이다. 나머지 route는 목표 상태이며, 현재 handler는 그 path에 `404 not_found`(`ROUTE_NOT_FOUND`)로 응답한다. 구현된 두 route는 header와 body를 검사하기 전에 caller를 인증하며 실패하면 `401 unauthenticated`(`AUTHENTICATION_REQUIRED`)로 응답한다. 두 route의 그 밖의 관찰 가능한 동작은 각 절의 "Reference 구현 동작"에 적는다.
+**현재 구현 상태:** 이 절의 route 가운데 reference 구현의 public handler가 제공하는 것은 `POST /v1/sessions/{sessionId}/turns`(§36.5)와 `GET /v1/sessions/{sessionId}/events`(§36.6) 둘이다. 나머지 route는 목표 상태이며, 현재 handler는 그 path에 `404 not_found`(`ROUTE_NOT_FOUND`)로 응답한다. 구현된 두 route는 header와 body를 검사하기 전에 caller를 인증한다. credential이 없거나 알 수 없거나 만료·폐기되었으면 `WWW-Authenticate: Bearer` header와 함께 `401 unauthenticated`(`AUTHENTICATION_REQUIRED`)로, credential은 유효하지만 route에 필요한 scope가 없으면 `403 permission_denied`(`ACCESS_DENIED`)로, credential store나 authorizer를 확인할 수 없으면 `500 internal`(`INTERNAL_ERROR`)로, 인증 중에 client가 요청을 취소하면 `408 aborted`(`REQUEST_CANCELED`)로 응답한다. 두 route의 그 밖의 관찰 가능한 동작은 각 절의 "Reference 구현 동작"에 적는다.
 
 ### 36.1 Capabilities
 
@@ -4271,7 +4271,7 @@ Content-Type: application/json
 
 Reference 구현 동작:
 
-- `Content-Type` header는 정확히 하나이고 media type은 `application/json`이어야 한다. 아니면 `415 invalid_argument`(`UNSUPPORTED_MEDIA_TYPE`)다.
+- `Content-Type` header는 정확히 하나이고 media type은 `application/json`이어야 하며, `charset` parameter가 있으면 `utf-8`이어야 한다. 아니면 `415 invalid_argument`(`UNSUPPORTED_MEDIA_TYPE`)다.
 - `Idempotency-Key` header는 정확히 하나여야 한다. 없거나 둘 이상이면 `400 invalid_argument`(`INVALID_IDEMPOTENCY_KEY`)다. key는 1 byte 이상 256 bytes 이하이며, 이 길이를 벗어난 key는 `INVALID_REQUEST`로 거부된다.
 - body는 유효한 UTF-8 JSON object `{"messages": [...]}` 하나이며 다른 member를 받지 않는다. 문자열의 `\u` escape가 짝이 맞지 않는 surrogate를 만들면 거부한다. 설정된 body 크기를 넘으면 `413 resource_exhausted`(`REQUEST_BODY_TOO_LARGE`)다.
 - `messages`는 1개 이상 256개 이하다. 각 message는 `role`이 `user`이고 `content`가 비어 있지 않은 canonical text(§17.4.1)여야 한다. 서버는 text를 정규화하지 않는다. NFC가 아닌 입력(예: 자모로 분해된 한글)은 고쳐 쓰지 않고 거부하므로 client가 NFC로 정규화해서 보내야 한다. 모든 `content`의 byte 합은 배포가 정한 입력 한도(최대 1 MiB) 이하여야 한다.
@@ -4320,7 +4320,7 @@ SSE reconnect 시 `Last-Event-ID` 이후 durable event를 재전송하고 현재
 
 Reference 구현 동작:
 
-- `Accept` header는 정확히 `text/event-stream` 하나여야 한다. 아니면 `406 invalid_argument`(`SSE_ACCEPT_REQUIRED`)다.
+- `Accept` header의 media range 목록에 `text/event-stream`이 0보다 큰 quality로 있어야 한다. 다른 range가 함께 있어도 되지만 wildcard(`*/*`, `text/*`)만으로는 event stream이 선택되지 않는다. 아니면 `406 invalid_argument`(`SSE_ACCEPT_REQUIRED`)다.
 - `Last-Event-ID`는 생략하거나(처음부터 replay) 앞에 0을 붙이지 않은 10진 정수 하나여야 한다. 형식이 다르거나 현재 head보다 앞선 cursor는 `400 invalid_argument`(`INVALID_CURSOR`)다.
 - 응답은 `retry: 1000` 다음에 `id`가 없는 `session.snapshot` event 하나를 보내고, 이어서 cursor 뒤의 durable event를 sequence 순서로 한 page까지 보낸다. durable event의 `id`는 event sequence, `event`는 위 목록의 이름이다.
 - `session.snapshot`의 `data`는 `sessionId`, `activeTurnId`, `turnStatus`, `lastEventSequence`를 가진 JSON이다. active turn이 없으면 `activeTurnId`와 `turnStatus`는 `null`이다.
