@@ -173,7 +173,9 @@ func (compiled *compiledConfigurationSchema) compileRegexp(pattern string) (json
 			for cursor := index + 2; cursor < len(pattern); cursor++ {
 				character := pattern[cursor]
 				if character == ':' {
-					closed = flags > 0 && pattern[cursor-1] != '-'
+					// Either side of the dash may be empty, not both:
+					// (?i-:a) and (?-i:a) are valid, (?-:a) is not.
+					closed = flags > 0
 					break
 				}
 				if character == '-' && !minus {
