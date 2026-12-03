@@ -436,6 +436,53 @@ func TestLargeCommitDigestUsesDeclaredWireBound(t *testing.T) {
 	}
 }
 
+func TestClientSeparatesCorruptStateFromUnavailable(t *testing.T) {
+	// The native worker answers both with status 503; only notCommitted and the
+	// code tell a corrupt object from an outage.
+	for _, test := range []struct {
+		code         string
+		notCommitted bool
+		want         error
+	}{
+		{"CORRUPT_STATE", true, ErrCorruptState},
+		{"UNAVAILABLE", false, ErrUnavailable},
+		{"CORRUPT_STATE", false, ErrInvalidResponse},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+			body, _ := io.ReadAll(request.Body)
+			value, _ := canonical.Decode(body, wireOptions(MaximumTransactionBytes))
+			envelope := value.(canonical.Map)
+			id := envelope["requestId"].(string)
+			digest, _ := storageDigest("circulusd.native.storage.request", envelope)
+			encoded, _ := canonical.Encode(canonical.Map{"protocol": storageProtocol, "major": int64(1), "minor": int64(0), "schemaDigest": storageSchema,
+				"requestId": id, "requestDigest": digest, "payload": canonical.Map{"ok": false, "error": test.code, "notCommitted": test.notCommitted}}, wireOptions(MaximumTransactionBytes))
+			response.Header().Set("Content-Type", transactionType)
+			response.Header().Set("Cache-Control", "no-store")
+			response.Header().Set(keyHeader, "fixture-storage")
+			response.Header().Set(signatureHeader, responseMAC(directionalKey(clientFixtureKey(), "response"), "fixture-storage", id, body, 503, encoded))
+			response.WriteHeader(503)
+			_, _ = response.Write(encoded)
+		}))
+		client, err := NewClient(ClientConfig{Endpoint: server.URL, KeyID: "fixture-storage", RootKey: clientFixtureKey(), Timeout: time.Second})
+		if err != nil {
+			server.Close()
+			t.Fatal(err)
+		}
+		commit := clientFixtureCommit(t)
+		_, snapshotErr := client.ReadSnapshot(context.Background(), SnapshotRequest{ObjectID: commit.Snapshot.ObjectID})
+		_, receiptErr := client.ReadReceipt(context.Background(), ReceiptRequest{Snapshot: commit.Snapshot, CommandID: "command"})
+		_, commitErr := client.CompareAndCommit(context.Background(), commit)
+		_, barrierErr := client.ConfirmBarrier(context.Background(), BarrierRequest{Token: celld.CommitToken{ObjectID: commit.Snapshot.ObjectID, Revision: 1}, Marker: [32]byte{1}})
+		client.Close()
+		server.Close()
+		for operation, err := range map[string]error{"snapshot": snapshotErr, "receipt": receiptErr, "commit": commitErr, "barrier": barrierErr} {
+			if err != test.want {
+				t.Errorf("%s answered %s (notCommitted=%v): %v, want %v", operation, test.code, test.notCommitted, err, test.want)
+			}
+		}
+	}
+}
+
 func TestClientBoundsEachResponseByItsOperation(t *testing.T) {
 	current := SnapshotRef{ObjectID: clientFixtureObject(), Exists: true, Revision: 1}
 	state := bytes.Repeat([]byte{7}, MaximumStateBytes)

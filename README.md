@@ -2,7 +2,7 @@
 
 `circulusd` is an offline, self-hosted, multi-tenant Pi agent platform. It keeps one disposable Pi Worker per session while placing the authoritative turn, effect, runtime, and workspace state in trusted durable objects.
 
-The implementation follows [SPEC.md](SPEC.md), Draft v0.3. The non-negotiable boundaries are:
+The implementation follows [SPEC.md](SPEC.md), Draft v0.3.2. The non-negotiable boundaries are:
 
 - one Session durable object is the only durable turn/effect program counter;
 - an external call requires a state-issued dispatch permit after a durable commit;
@@ -73,7 +73,10 @@ to bind until at least one `--allow-platformd-uid` or
 `--allow-platformctl-uid` grants an explicit UID-to-protocol-role authority.
 Giving one UID both roles is useful for local development, but is not service
 isolation or a production deployment claim. Their canonical private UDS paths
-are created with mode `0600`, and operational capabilities remain `NOT_WIRED`.
+are created with mode `0600`; with `--socket-group <gid>` the socket is shared
+with that one group as `0660` so a peer under another UID can reach it, while
+admission still depends on the UID authorities above. Operational capabilities
+remain `NOT_WIRED`.
 
 For example, after creating `CIRCULUSD_DEV_RUN_DIR` as above, the two shells can
 be started in separate terminals for a local protocol exercise:

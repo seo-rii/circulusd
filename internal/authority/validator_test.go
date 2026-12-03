@@ -273,6 +273,45 @@ func TestRenewalExtendsTTLWithoutChangingTurnOrGenerations(t *testing.T) {
 	}
 }
 
+// A backward step of the host clock must not lock the holder out: settlement
+// ignores wall-clock time, and an admission authority issued "in the future"
+// is reported as such and can be renewed from the current time.
+func TestBackwardClockStepKeepsSettlementAndRenewalWorking(t *testing.T) {
+	t.Parallel()
+
+	validator, reader, clock, scope := newFixture(t)
+	reader.Update(func(snapshot *authority.Snapshot) {
+		snapshot.ActiveEffect = settlementEffect("effect-step", "invocation-step")
+	})
+	settlement := settlementRequest(scope, settlementEffect("effect-step", "invocation-step"))
+	settlementOnly, err := validator.IssueSettlementAuthority(context.Background(), authority.BindingWorkspace, settlement)
+	if err != nil {
+		t.Fatalf("IssueSettlementAuthority() error = %v", err)
+	}
+	original := issueAuthority(t, validator, scope)
+	clock.Advance(-10 * time.Minute)
+
+	if err := validator.ValidateSettlement(context.Background(), settlementOnly, authority.BindingWorkspace, settlement); err != nil {
+		t.Fatalf("ValidateSettlement() after a backward clock step error = %v", err)
+	}
+	admission := authority.AdmissionRequest{Scope: scope, Permission: permissionWorkspaceRead}
+	if err := validator.ValidateAdmission(context.Background(), original, authority.BindingWorkspace, admission); !errors.Is(err, authority.ErrAuthorityNotYetValid) {
+		t.Fatalf("ValidateAdmission(issued later) error = %v, want ErrAuthorityNotYetValid", err)
+	}
+	renewed, err := validator.Renew(context.Background(), original, authority.BindingWorkspace)
+	if err != nil {
+		t.Fatalf("Renew() after a backward clock step error = %v", err)
+	}
+	if err := validator.ValidateAdmission(context.Background(), renewed, authority.BindingWorkspace, admission); err != nil {
+		t.Fatalf("ValidateAdmission(renewed) error = %v", err)
+	}
+	// The renewed authority lives one TTL from the stepped clock, not longer.
+	clock.Advance(10 * time.Minute)
+	if err := validator.ValidateAdmission(context.Background(), renewed, authority.BindingWorkspace, admission); !errors.Is(err, authority.ErrAuthorityExpired) {
+		t.Fatalf("ValidateAdmission(renewed, one TTL later) error = %v, want ErrAuthorityExpired", err)
+	}
+}
+
 func TestRenewalRejectsExpiredRotatedOrInvalidLease(t *testing.T) {
 	t.Parallel()
 

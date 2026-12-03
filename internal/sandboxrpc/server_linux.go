@@ -1068,7 +1068,7 @@ func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.
 	}
 	if len(handler.operations) >= handler.keyLimit {
 		handler.mu.Unlock()
-		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("idempotency ledger is full"))
+		return nil, exhaustedError(ExhaustedIdempotencyLedger, "idempotency ledger is full")
 	}
 	call := &operationCall{digest: digest, done: make(chan struct{})}
 	handler.operations[key] = call
@@ -1168,6 +1168,9 @@ func redactedError(err error) error {
 			message = "sandbox process state rejected the request"
 		case connect.CodeResourceExhausted:
 			message = "sandbox resource bound was exceeded"
+			if reason := ExhaustedReason(connectError); reason != "" {
+				return exhaustedError(reason, message)
+			}
 		case connect.CodeCanceled:
 			return connect.NewError(connect.CodeCanceled, context.Canceled)
 		case connect.CodeDeadlineExceeded:
@@ -1194,9 +1197,9 @@ func redactedError(err error) error {
 		errors.Is(err, sandboxd.ErrStdinClosed), errors.Is(err, sandboxd.ErrProcessExited):
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("process state does not permit this operation"))
 	case errors.Is(err, sandboxd.ErrOutputBackpressure):
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("process output backpressure limit was exceeded"))
+		return exhaustedError(ExhaustedOutputBackpressure, "process output backpressure limit was exceeded")
 	case errors.Is(err, sandboxd.ErrAttachmentLimit):
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("process attachment capacity exhausted"))
+		return exhaustedError(ExhaustedAttachmentCapacity, "process attachment capacity exhausted")
 	case errors.Is(err, sandboxd.ErrReplayUnavailable):
 		return connect.NewError(connect.CodeOutOfRange, errors.New("requested process replay is unavailable"))
 	default:

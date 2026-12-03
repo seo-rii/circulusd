@@ -262,7 +262,7 @@ function rawUserCell(storage: FakeTransactionalStorage): UserCell {
     "USER_CELL",
     userCellName("tenant-1", "user-1"),
   );
-  return new UserCell(route.state, route.environment);
+  return new UserCell(route.state, route.environment, () => 100);
 }
 
 function userCell(storage: FakeTransactionalStorage) {
@@ -853,7 +853,7 @@ describe("command host transactional kernel", () => {
       "USER_CELL",
       userCellName("tenant-1", "user-1"),
     );
-    const bypassed = new UserCell(bypassRoute.state, bypassRoute.environment);
+    const bypassed = new UserCell(bypassRoute.state, bypassRoute.environment, () => 100);
     await expect(hostRpcResult(
       "user.initialize",
       userInitialization(),
@@ -2535,7 +2535,7 @@ describe("named aggregate cells", () => {
       "EXTENSION_STATE_CELL",
       extensionStateCellName(initialization),
     );
-    const cell = new ExtensionStateCell(route.state, route.environment);
+    const cell = new ExtensionStateCell(route.state, route.environment, () => 100);
     await hostRpcResult(
       "extension-state.initialize",
       initialization,
@@ -2582,7 +2582,7 @@ describe("named aggregate cells", () => {
       "CAPABILITY_GENERATION_CELL",
       capabilityGenerationCellName(initialization),
     );
-    const cell = new CapabilityGenerationCell(route.state, route.environment);
+    const cell = new CapabilityGenerationCell(route.state, route.environment, () => 100);
     await hostRpcResult(
       "capability-generation.initialize",
       initialization,
@@ -2623,6 +2623,112 @@ describe("named aggregate cells", () => {
         (request) => cell.assertCurrentCapabilityGeneration(request),
       ),
     ).rejects.toMatchObject({ code: "STALE_GENERATION" });
+  });
+
+  it("judges control authority at the cell clock, not at the caller's now", async () => {
+    // Every authority below expires at 10,000; the cells' clocks read 20,000.
+    // The payloads claim now = 10, which the cells used to believe.
+    const expired = { code: "PERMISSION_DENIED" };
+
+    const userStorage = new FakeTransactionalStorage();
+    const userRoute = routedCellContext(userStorage, "USER_CELL", userCellName("tenant-1", "user-1"));
+    const liveUser = new UserCell(userRoute.state, userRoute.environment, () => 100);
+    await hostRpcResult("user.initialize", userInitialization(), (request) => liveUser.initializeUser(request));
+    const lateUser = new UserCell(userRoute.state, userRoute.environment, () => 20_000);
+    await expect(hostRpcResult(
+      "user.execute",
+      userCommand(),
+      (request) => lateUser.executeUserCommand(request),
+    )).rejects.toMatchObject(expired);
+    await expect(hostRpcResult(
+      "user.read",
+      { authority: userAuthority(), now: 10 },
+      (request) => lateUser.readUser(request),
+    )).rejects.toMatchObject(expired);
+    await expect(hostRpcResult(
+      "user.read",
+      { authority: userAuthority(), now: 10 },
+      (request) => liveUser.readUser(request),
+    )).resolves.toMatchObject({ revision: 0 });
+
+    const extension = extensionInitialization();
+    const extensionRoute = routedCellContext(
+      new FakeTransactionalStorage(),
+      "EXTENSION_STATE_CELL",
+      extensionStateCellName(extension),
+    );
+    const liveExtension = new ExtensionStateCell(extensionRoute.state, extensionRoute.environment, () => 100);
+    await hostRpcResult(
+      "extension-state.initialize",
+      extension,
+      (request) => liveExtension.initializeExtensionState(request),
+    );
+    const lateExtension = new ExtensionStateCell(extensionRoute.state, extensionRoute.environment, () => 20_000);
+    await expect(hostRpcResult(
+      "extension-state.execute",
+      {
+        kind: "replace_extension_state",
+        commandId: "extension-late-1",
+        expectedRevision: 0,
+        now: 10,
+        authority: extensionAuthority(["extension-state.write"]),
+        value: { outputFormat: "svg" },
+      } satisfies ExtensionStateCommand,
+      (request) => lateExtension.executeExtensionStateCommand(request),
+    )).rejects.toMatchObject(expired);
+    await expect(hostRpcResult(
+      "extension-state.read",
+      { authority: extensionAuthority(["extension-state.read"]), now: 10 },
+      (request) => lateExtension.readExtensionState(request),
+    )).rejects.toMatchObject(expired);
+
+    const generation = generationInitialization();
+    const generationRoute = routedCellContext(
+      new FakeTransactionalStorage(),
+      "CAPABILITY_GENERATION_CELL",
+      capabilityGenerationCellName(generation),
+    );
+    const liveGeneration = new CapabilityGenerationCell(
+      generationRoute.state,
+      generationRoute.environment,
+      () => 100,
+    );
+    await hostRpcResult(
+      "capability-generation.initialize",
+      generation,
+      (request) => liveGeneration.initializeCapabilityGeneration(request),
+    );
+    const authority = extensionAuthority(["generation.read", "generation.rotate"]);
+    const rotation = {
+      kind: "rotate_capability_generation",
+      commandId: "generation-late-1",
+      expectedRevision: 0,
+      now: 10,
+      authority,
+      nextGeneration: 8,
+      reason: "operator-rotation",
+    };
+    const lateGeneration = new CapabilityGenerationCell(
+      generationRoute.state,
+      generationRoute.environment,
+      () => 20_000,
+    );
+    await expect(hostRpcResult(
+      "capability-generation.execute",
+      rotation,
+      (request) => lateGeneration.executeCapabilityGenerationCommand(request),
+    )).rejects.toMatchObject(expired);
+    await expect(hostRpcResult(
+      "capability-generation.assert-current",
+      { candidateGeneration: 7, authority, now: 10 },
+      (request) => lateGeneration.assertCurrentCapabilityGeneration(request),
+    )).rejects.toMatchObject(expired);
+    // A live authority still rotates, whatever now the command claims.
+    await expect(hostRpcResult(
+      "capability-generation.execute",
+      { ...rotation, now: 9_999_999 },
+      (request) => liveGeneration.executeCapabilityGenerationCommand(request),
+    )).resolves.toMatchObject({ outcome: { generation: 8 } });
   });
 
   it("routes Audit commands and reads only through the aggregate ACL", async () => {

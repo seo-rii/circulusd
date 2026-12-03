@@ -18,6 +18,10 @@ const (
 	brokerResponseMACDomain  = "circulusd.state-broker-ingress.response.v1"
 )
 
+// brokerCellRequestOptions are the bounds the Session cell applies to the
+// {operation, body} request it receives from the broker ingress.
+var brokerCellRequestOptions = canonical.Options{MaxBytes: 8 << 20, MaxDepth: 64, MaxItems: 100_000}
+
 var brokerIngressSchemaDigest = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(brokerIngressDescriptor)))
 
 // SessionBrokerConfigured reports only local transport configuration. It is
@@ -106,6 +110,13 @@ func (client *Client) ExecuteSessionBroker(ctx context.Context, request BrokerRe
 		return nil, ErrInvalidRequest
 	}
 	body := owned.(canonical.Map)
+	// The ingress envelope allows 9 MiB, but the Session cell re-encodes
+	// {operation, body} with at most 8 MiB and depth 64
+	// (parseSessionBrokerRequest in workers/state-app/src/session/broker-validation.ts).
+	// Refuse here what the cell would refuse after the round trip.
+	if _, err := canonical.Encode(canonical.Map{"operation": request.Operation, "body": body}, brokerCellRequestOptions); err != nil {
+		return nil, ErrInvalidRequest
+	}
 	return client.invokeAuthenticatedIngress(ctx, authenticatedIngressContract{
 		path: brokerIngressPath, contentType: brokerIngressContentType,
 		requestMACDomain: brokerRequestMACDomain, responseMACDomain: brokerResponseMACDomain,

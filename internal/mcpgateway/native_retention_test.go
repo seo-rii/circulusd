@@ -1,11 +1,14 @@
 package mcpgateway
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -155,25 +158,251 @@ func TestNativeMCPSettledInvocationRemainsReadableUntilRetentionEnds(t *testing.
 	}
 }
 
-func TestNativeMCPUncertainInvocationIsRetained(t *testing.T) {
+// nativeRetentionCall provisions fresh authority for the given scope and runs
+// one complete Gateway admission and provider attempt for it.
+func (fixture nativeRetentionFixture) callScope(t *testing.T, label string, scope ValidatedAuthority) (Effect, error) {
+	t.Helper()
+	ctx := context.Background()
+	bearer := OpaqueAuthority("native retention bearer " + label + scope.InvocationID.String())
+	digest, err := NativeBearerDigest(bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := fixture.grant
+	grant.BearerDigest, grant.Scope = digest, scope
+	grant.ExpiresAtUnixNano = fixture.clock.Now().Add(time.Minute).UnixNano()
+	if err := fixture.factory.ProvisionGrant(ctx, grant); err != nil {
+		return Effect{}, fmt.Errorf("provision: %w", err)
+	}
+	admitted, err := fixture.gateway.Admit(ctx, AdmissionRequest{Authority: bearer, EffectID: scope.EffectID, InvocationID: scope.InvocationID, RequestDigest: fixture.effect.RequestDigest,
+		Call: CallRequest{ServerID: fixture.effect.ServerID, ToolName: fixture.effect.ToolName, Input: fixture.input}})
+	if err != nil {
+		return Effect{}, fmt.Errorf("admit: %w", err)
+	}
+	if admitted.Terminal() {
+		return admitted, nil
+	}
+	return fixture.gateway.Execute(ctx, bearer, admitted, discardSink())
+}
+
+func (fixture nativeRetentionFixture) compact(t *testing.T) *nativeRepositoryState {
+	t.Helper()
+	if _, err := nativeStateOperation(context.Background(), fixture.factory.repository, func(*nativeRepositoryState) (struct{}, error) { return struct{}{}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	return fixture.state(t)
+}
+
+func nativeRPCErrorServer(t *testing.T, healthy *atomic.Bool, toolCalls *atomic.Int32) string {
+	t.Helper()
 	server := nativeHTTPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		toolCalls.Add(1)
+		if healthy.Load() {
+			nativeHTTPResult(w, r)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		message, _ := decodeMCPMessage(body)
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"unknown"}}`, message.ID)
 	})
-	fixture := newNativeRetentionFixture(t, server.URL, 64, testMCPHTTPConfig(server.URL))
+	return server.URL
+}
+
+func TestNativeMCPUnsettledInvocationIsRetainedUntilItsDeadline(t *testing.T) {
+	var healthy atomic.Bool
+	var toolCalls atomic.Int32
+	url := nativeRPCErrorServer(t, &healthy, &toolCalls)
+	fixture := newNativeRetentionFixture(t, url, 64, testMCPHTTPConfig(url))
 	uncertain, err := fixture.call(t, "uncertain")
 	if err != nil || uncertain.State != StateUncertain {
 		t.Fatalf("call: state=%s error=%v", uncertain.State, err)
 	}
-	fixture.clock.Advance(nativeMaximumGrantLifetime + defaultNativeSettledRetention + time.Hour)
-	if _, err := nativeStateOperation(context.Background(), fixture.factory.repository, func(*nativeRepositoryState) (struct{}, error) { return struct{}{}, nil }); err != nil {
-		t.Fatal(err)
+	invocation := uncertain.Scope.InvocationID.String()
+	// The grant expires after one minute. The settled window alone never
+	// prunes an unknown outcome.
+	fixture.clock.Advance(time.Minute + defaultNativeUnsettledRetention - time.Second)
+	state := fixture.compact(t)
+	if _, found := state.Repository.effects[invocation]; !found || len(state.AuthorityGrants) != 1 || len(state.WireInvocations) != 1 || len(state.Repository.active) != 1 || len(state.Retired) != 0 {
+		t.Fatal("an unsettled outcome lost its recovery records before its deadline")
+	}
+	fixture.clock.Advance(2 * time.Second)
+	state = fixture.compact(t)
+	if len(state.Repository.effects) != 0 || len(state.AuthorityGrants) != 0 || len(state.ToolPermits) != 0 || len(state.WireInvocations) != 0 ||
+		len(state.Repository.claims) != 0 || len(state.Repository.providerStarts) != 0 || len(state.Repository.cancellationClaims) != 0 || len(state.Repository.active) != 0 {
+		t.Fatal("an unsettled outcome outlived its deadline")
+	}
+	if retired, found := state.Retired[invocation]; !found || !retired.Unsettled || retired.RetiredAtUnixNano != fixture.clock.Now().UnixNano() {
+		t.Fatalf("unsettled invocation left no retired record: %+v", state.Retired)
+	}
+	if _, err := fixture.factory.repository.Load(context.Background(), uncertain.Scope.InvocationID); !errors.Is(err, ErrInvocationNotFound) {
+		t.Fatalf("retired invocation still loads: %v", err)
+	}
+	// The unknown outcome must not turn into a second dispatch.
+	healthy.Store(true)
+	before := toolCalls.Load()
+	if _, err := fixture.callScope(t, "after-deadline", uncertain.Scope); !errors.Is(err, ErrInvocationRetired) || toolCalls.Load() != before {
+		t.Fatalf("retired unsettled invocation was provisioned again: error=%v calls=%d", err, toolCalls.Load()-before)
+	}
+}
+
+func TestNativeMCPUnsettledInvocationsDoNotExhaustSharedRecords(t *testing.T) {
+	var healthy atomic.Bool
+	var toolCalls atomic.Int32
+	url := nativeRPCErrorServer(t, &healthy, &toolCalls)
+	fixture := newNativeRetentionFixture(t, url, 8, testMCPHTTPConfig(url))
+	for index := range 40 {
+		uncertain, err := fixture.call(t, fmt.Sprint(index))
+		if err != nil || uncertain.State != StateUncertain {
+			t.Fatalf("call %d after unsettled history: state=%s error=%v", index, uncertain.State, err)
+		}
+		fixture.clock.Advance(time.Minute + defaultNativeUnsettledRetention + time.Second)
+	}
+	healthy.Store(true)
+	completed, err := fixture.call(t, "healthy")
+	if err != nil || completed.State != StateCompleted {
+		t.Fatalf("healthy call after unsettled history: state=%s error=%v", completed.State, err)
 	}
 	state := fixture.state(t)
-	if _, found := state.Repository.effects[uncertain.Scope.InvocationID.String()]; !found || len(state.AuthorityGrants) != 1 || len(state.WireInvocations) != 1 || len(state.Repository.scopes) != 1 {
-		t.Fatal("an unresolved outcome lost its recovery records")
+	if records := len(state.Repository.effects) + len(state.AuthorityGrants) + len(state.ToolPermits) + len(state.WireInvocations); records > 8 {
+		t.Fatalf("unsettled records were retained: %d", records)
+	}
+	if len(state.Retired) > nativeRetiredRetention(8) {
+		t.Fatalf("retired records exceed their bound: %d", len(state.Retired))
+	}
+}
+
+func TestNativeMCPRetiredSettledInvocationIsNotDispatchedAgain(t *testing.T) {
+	var toolCalls atomic.Int32
+	server := nativeHTTPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		toolCalls.Add(1)
+		nativeHTTPResult(w, r)
+	})
+	fixture := newNativeRetentionFixture(t, server.URL, 64, testMCPHTTPConfig(server.URL))
+	scope := fixture.effect.Scope
+	scope.TurnID, scope.EffectID, scope.InvocationID = mustID(t, identity.Turn), mustID(t, identity.Effect), mustID(t, identity.Invocation)
+	first, err := fixture.callScope(t, "first", scope)
+	if err != nil || first.State != StateCompleted || toolCalls.Load() != 1 {
+		t.Fatalf("first: state=%s error=%v", first.State, err)
+	}
+	// Inside the settled window a replay reads the retained result.
+	fixture.clock.Advance(30 * time.Minute)
+	replayed, err := fixture.callScope(t, "inside-window", scope)
+	if err != nil || !sameEffect(replayed, first) || toolCalls.Load() != 1 {
+		t.Fatalf("replay inside the window: error=%v calls=%d", err, toolCalls.Load())
+	}
+	// Its own grant now keeps the records for another window.
+	fixture.clock.Advance(time.Minute + defaultNativeSettledRetention + time.Second)
+	if _, err := fixture.callScope(t, "after-window", scope); !errors.Is(err, ErrInvocationRetired) || toolCalls.Load() != 1 {
+		t.Fatalf("pruned settled invocation was dispatched again: error=%v calls=%d", err, toolCalls.Load())
+	}
+	// A refused operation commits nothing, including its compaction.
+	state := fixture.compact(t)
+	if retired, found := state.Retired[scope.InvocationID.String()]; !found || retired.Unsettled || len(state.AuthorityGrants) != 0 {
+		t.Fatalf("settled invocation left no retired record: %+v", state.Retired)
+	}
+	// The record itself is bounded: it ends with the longest grant that could
+	// have been issued before the invocation was retired.
+	fixture.clock.Advance(nativeMaximumGrantLifetime + defaultNativeSettledRetention - time.Second)
+	if state := fixture.compact(t); len(state.Retired) != 1 {
+		t.Fatal("retired record ended before its retention")
+	}
+	fixture.clock.Advance(2 * time.Second)
+	if state := fixture.compact(t); len(state.Retired) != 0 {
+		t.Fatal("retired record outlived its retention")
+	}
+}
+
+func TestNativeMCPUnusedGrantLeavesNoRetiredRecord(t *testing.T) {
+	server := nativeHTTPTestServer(t, nativeHTTPResult)
+	fixture := newNativeRetentionFixture(t, server.URL, 64, testMCPHTTPConfig(server.URL))
+	scope := fixture.effect.Scope
+	scope.TurnID, scope.EffectID, scope.InvocationID = mustID(t, identity.Turn), mustID(t, identity.Effect), mustID(t, identity.Invocation)
+	digest, err := NativeBearerDigest(OpaqueAuthority("never used"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := fixture.grant
+	grant.BearerDigest, grant.Scope, grant.ExpiresAtUnixNano = digest, scope, fixture.clock.Now().Add(time.Minute).UnixNano()
+	if err := fixture.factory.ProvisionGrant(context.Background(), grant); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock.Advance(time.Minute + defaultNativeSettledRetention + time.Second)
+	if state := fixture.compact(t); len(state.AuthorityGrants) != 0 || len(state.Retired) != 0 {
+		t.Fatalf("unused grant: grants=%d retired=%d", len(state.AuthorityGrants), len(state.Retired))
+	}
+	// Nothing ran, so a later first use of the invocation is still allowed.
+	if completed, err := fixture.callScope(t, "first-use", scope); err != nil || completed.State != StateCompleted {
+		t.Fatalf("first use after an expired unused grant: state=%s error=%v", completed.State, err)
+	}
+}
+
+func TestNativeMCPRetiredRecordsAreEvictedOldestFirst(t *testing.T) {
+	server := nativeHTTPTestServer(t, nativeHTTPResult)
+	fixture := newNativeRetentionFixture(t, server.URL, 8, testMCPHTTPConfig(server.URL))
+	var scopes []ValidatedAuthority
+	for index := range 6 {
+		scope := fixture.effect.Scope
+		scope.TurnID, scope.EffectID, scope.InvocationID = mustID(t, identity.Turn), mustID(t, identity.Effect), mustID(t, identity.Invocation)
+		if completed, err := fixture.callScope(t, fmt.Sprint(index), scope); err != nil || completed.State != StateCompleted {
+			t.Fatalf("call %d: state=%s error=%v", index, completed.State, err)
+		}
+		scopes = append(scopes, scope)
+		fixture.clock.Advance(time.Minute + defaultNativeSettledRetention + time.Second)
+	}
+	state := fixture.compact(t)
+	keep := nativeRetiredRetention(8)
+	if len(state.Retired) != keep {
+		t.Fatalf("retired records = %d, want %d", len(state.Retired), keep)
+	}
+	for index, scope := range scopes {
+		if _, found := state.Retired[scope.InvocationID.String()]; found != (index >= len(scopes)-keep) {
+			t.Fatalf("retired record %d kept=%v", index, found)
+		}
+	}
+}
+
+// The fixture is a v3 aggregate written by the release that preceded retired
+// invocations: one completed and one uncertain invocation, both with grants
+// that expired one minute after 1800000000123456789.
+func TestNativeMCPRepositoryReadsStoredV3State(t *testing.T) {
+	text, err := os.ReadFile("testdata/native-repository-v3.hex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := hex.DecodeString(strings.Join(strings.Fields(string(text)), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const objectID = "native-retention-fixture"
+	state, err := decodeNativeState(encoded, objectID, 64, 1<<20)
+	if err != nil {
+		t.Fatalf("stored v3 state did not reopen: %v", err)
+	}
+	if len(state.Repository.effects) != 2 || len(state.AuthorityGrants) != 2 || len(state.WireInvocations) != 2 || len(state.Repository.scopes) != 2 ||
+		len(state.ScopeWrittenAt) != 2 || len(state.Repository.active) != 1 || len(state.Retired) != 0 {
+		t.Fatalf("stored v3 state changed: effects=%d grants=%d wire=%d scopes=%d written=%d active=%d retired=%d", len(state.Repository.effects), len(state.AuthorityGrants),
+			len(state.WireInvocations), len(state.Repository.scopes), len(state.ScopeWrittenAt), len(state.Repository.active), len(state.Retired))
+	}
+	if _, err := decodeNativeState(append(bytes.Clone(encoded), 0), objectID, 64, 1<<20); err == nil {
+		t.Fatal("non-canonical v3 state reopened")
+	}
+	// It upgrades in place, and both retention rules then apply to it.
+	server := nativeHTTPTestServer(t, nativeHTTPResult)
+	fixture := newNativeRetentionFixture(t, server.URL, 64, testMCPHTTPConfig(server.URL))
+	fixture.source.mu.Lock()
+	fixture.source.state = encoded
+	fixture.source.mu.Unlock()
+	written := time.Unix(0, 1800000000123456789)
+	fixture.clock.Advance(written.Add(time.Minute + defaultNativeSettledRetention + time.Second).Sub(fixture.clock.Now()))
+	upgraded := fixture.compact(t)
+	if len(upgraded.Repository.effects) != 1 || len(upgraded.Retired) != 1 {
+		t.Fatalf("settled v3 invocation: effects=%d retired=%d", len(upgraded.Repository.effects), len(upgraded.Retired))
+	}
+	fixture.clock.Advance(defaultNativeUnsettledRetention)
+	upgraded = fixture.compact(t)
+	if len(upgraded.Repository.effects) != 0 || len(upgraded.AuthorityGrants) != 0 || len(upgraded.WireInvocations) != 0 || len(upgraded.Repository.active) != 0 || len(upgraded.Retired) != 2 {
+		t.Fatalf("unsettled v3 invocation: effects=%d retired=%d", len(upgraded.Repository.effects), len(upgraded.Retired))
 	}
 }
 
@@ -347,6 +576,21 @@ func TestNativeMCPRepositoryRetentionConfiguration(t *testing.T) {
 			t.Fatalf("retention %s: %v", retention, err)
 		}
 	}
+	config.SettledRetention = 0
+	for _, retention := range []time.Duration{-time.Second, maximumNativeUnsettledRetention + time.Second} {
+		config.UnsettledRetention = retention
+		if _, err := NewNativeRepository(config); !errors.Is(err, ErrInvalidConfiguration) {
+			t.Fatalf("unsettled retention %s: %v", retention, err)
+		}
+	}
+	for retention, want := range map[time.Duration]time.Duration{0: defaultNativeUnsettledRetention, time.Hour: time.Hour} {
+		config.UnsettledRetention = retention
+		repository, err := NewNativeRepository(config)
+		if err != nil || repository.unsettledRetention != want {
+			t.Fatalf("unsettled retention %s: %v", retention, err)
+		}
+	}
+	config.UnsettledRetention = 0
 	for retention, want := range map[time.Duration]time.Duration{0: defaultNativeSettledRetention, time.Minute: time.Minute} {
 		config.SettledRetention = retention
 		repository, err := NewNativeRepository(config)

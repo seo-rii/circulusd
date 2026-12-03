@@ -76,7 +76,10 @@ func (client *Client) AdmitSessionTurn(ctx context.Context, request AdmitSession
 	}
 	// Encode and decode before the first asynchronous boundary to own all nested
 	// input/checkpoint bytes and reject normalization collisions and unbounded data.
-	options := canonical.Options{MaxBytes: 8 << 20, MaxDepth: 72, MaxItems: 1_000_000}
+	// The ingress descriptor allows 1,000,000 items, but the Session cell parses
+	// the forwarded command with at most 100,000 (STANDARD_MAX_ITEMS in
+	// workers/state-app/src/host/rpc.ts), so a larger request could never commit.
+	options := canonical.Options{MaxBytes: 8 << 20, MaxDepth: 72, MaxItems: 100_000}
 	encoded, err := canonical.Encode(canonical.Map{"input": request.Input, "checkpoint": request.GenesisCheckpoint}, options)
 	if err != nil {
 		return fail, ErrInvalidRequest
