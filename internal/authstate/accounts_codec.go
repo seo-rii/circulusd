@@ -13,6 +13,9 @@ import (
 	"github.com/hancomac/circulusd/internal/identity"
 )
 
+// accountAuditUnlocked is the audit kind of AccountStore.UnlockAccount.
+const accountAuditUnlocked = "unlocked"
+
 // accountState is one decoded account object: every account and the open
 // audit tail. Attempts against unknown usernames are not part of this object.
 type accountState struct {
@@ -198,6 +201,12 @@ func (store *AccountStore) validateState(state *accountState) error {
 					return ErrCorruptState
 				}
 			default:
+				return ErrCorruptState
+			}
+		case accountAuditUnlocked:
+			// Operator recovery clears failures and lockout; it is one
+			// version step and carries no login status.
+			if (seen && entry.AccountVersion != prior.AccountVersion+1) || entry.AccountVersion < 2 || entry.Event.Status != "" {
 				return ErrCorruptState
 			}
 		default:
