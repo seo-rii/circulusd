@@ -70,7 +70,7 @@ circulusd 의 코드는 그대로 쓰고(수정 없음), 이 저장소는 circul
   `DELETE /v1/sessions/{id}` 하면 그 샌드박스도 내려갑니다. 회수·삭제·재기동 시 그 세션의 `/workspace` 는 사라집니다.
 - sandboxd 의 idempotency 원장은 동시에 4096 키가 상한이지만 receipt 가 만료되므로(성공한 stdin·wait 는 남기지 않고 나머지는
   10 분 뒤 삭제) 에이전트는 RPC 횟수로 세대(generation)를 바꾸지 않습니다(`--ledger-budget` 은 받기만 하고 무시합니다). sandboxd 가
-  죽거나 `ResourceExhausted` 를 돌려주거나 응답을 멈추면(단항 RPC 는 35 초에 끊김) 그 세션의 sandboxd 만 다음 세대로 다시 띄웁니다. 그 호출은 sandboxd 가 spawn 을 받아들이기 전에 실패한 경우에만
+  죽거나 idempotency 원장이 가득 찼다는 `ResourceExhausted` 를 돌려주거나 응답을 멈추면(단항 RPC 는 35 초에 끊김) 그 세션의 sandboxd 만 다음 세대로 다시 띄웁니다. attachment 수나 메시지 크기 같은 다른 한도의 `ResourceExhausted` 로는 다시 띄우지 않습니다. 그 호출은 sandboxd 가 spawn 을 받아들이기 전에 실패한 경우에만
   한 번 다시 실행합니다(결과 앞에 `note:` 로 재기동과 workspace 초기화 사실이 적힘). spawn 뒤에 끊겼다면 스크립트가 이미 돌았을 수
   있으므로(`python` 의 replay 정책은 `never`) 다시 돌리지 않고 실패로 보고하며, 새 샌드박스는 다음 호출을 기다립니다.
 - 기동 시 에이전트는 일회용 샌드박스를 띄워 `print('ok')` 를 실제로 돌려 보고(probe) 실패하면 종료하므로, 런처가 깨진 채로
