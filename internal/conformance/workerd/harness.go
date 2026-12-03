@@ -1,3 +1,5 @@
+//go:build linux
+
 // Package workerd runs release-pinned Phase 0A probes against stock workerd.
 // A PASS means the digest-pinned process executed that exact probe. Checks that
 // need agentd-managed cgroups remain explicit NOT_RUN results. The embedded

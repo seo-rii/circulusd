@@ -1,3 +1,5 @@
+//go:build linux
+
 // celld-storage-observe records bounded authenticated HTTP facts from one
 // explicitly configured local celld. It never issues durability evidence,
 // starts/stops a process, provisions a bucket, or dispatches an external effect.
