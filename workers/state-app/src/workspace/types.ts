@@ -68,6 +68,15 @@ export const WORKSPACE_HOT_RETENTION = Object.freeze({
   archiveMovesPerCommand: 16,
 });
 
+/**
+ * Waiters one Workspace write queue may hold, canceled and expired ones that
+ * have not yet reached the head included. Every waiter carries its admission
+ * authority in the hot record, so an unbounded queue would overflow it and
+ * stop every command; a further `queue` admission is refused with
+ * `RESOURCE_EXHAUSTED` and changes nothing.
+ */
+export const WORKSPACE_WRITE_QUEUE_LIMIT = 64;
+
 /** Authenticated archive index anchor; same shape as the Session history root. */
 export interface WorkspaceArchiveAnchor {
   version: 1;

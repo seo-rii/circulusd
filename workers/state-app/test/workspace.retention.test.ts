@@ -18,6 +18,7 @@ import {
 } from "../src/host/storage.ts";
 import {
   WORKSPACE_HOT_RETENTION,
+  WORKSPACE_WRITE_QUEUE_LIMIT,
   applyWorkspaceCommand,
   assertWorkspaceInvariants,
   createWorkspaceState,
@@ -680,6 +681,37 @@ describe("Workspace hot-state retention", () => {
     host.advance(1_000);
     expect((await host.readOnlyCycle(WORKSPACE_HOT_RETENTION.liveReadOnlyTickets + 1, 1_000)).outcome.kind)
       .toBe("materialization_prepared");
+  }, 120_000);
+
+
+  it("bounds the write queue and keeps the workspace usable when it is full", async () => {
+    const host = await workspaceHost();
+    const holder = await host.acquire("holder", "lease-holder");
+    for (let index = 1; index <= WORKSPACE_WRITE_QUEUE_LIMIT; index += 1) {
+      const queued = await host.execute(host.acquireCommand(`waiter-${index}`, `lease-waiter-${index}`));
+      expect(queued.outcome.kind).toBe("write_lease_queued");
+    }
+    const full = await host.readState();
+    expect(full.writeQueue).toHaveLength(WORKSPACE_WRITE_QUEUE_LIMIT);
+    assertWithinHostRecordLimits(full);
+    await expectCode(
+      host.execute(host.acquireCommand("waiter-overflow", "lease-waiter-overflow")),
+      "RESOURCE_EXHAUSTED",
+    );
+    expect(await host.readState()).toEqual(full);
+    // A queued waiter still replays, and a fail-policy contender still gets its receipt.
+    expect(await host.execute(host.acquireCommand("waiter-1", "lease-waiter-1")))
+      .toMatchObject({ outcome: { kind: "write_lease_queued" } });
+    expect((await host.execute(
+      host.acquireCommand("contender", "lease-contender", { waitPolicy: "fail" }),
+    )).outcome.kind).toBe("write_lease_conflict");
+
+    // Once the head is promoted a slot is free again.
+    await host.release(holder);
+    expect((await host.execute(host.acquireCommand("waiter-1", "lease-waiter-1"))).outcome.kind)
+      .toBe("write_lease_acquired");
+    expect((await host.execute(host.acquireCommand("waiter-overflow", "lease-waiter-overflow")))
+      .outcome.kind).toBe("write_lease_queued");
   }, 120_000);
 
   it("resumes an archived uncommitted invocation only with its next attempt", async () => {

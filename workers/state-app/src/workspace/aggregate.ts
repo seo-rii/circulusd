@@ -12,6 +12,7 @@ import {
   WORKSPACE_COMMAND_SCHEMA_VERSION,
   WORKSPACE_HOT_RETENTION,
   WORKSPACE_STATE_SCHEMA_VERSION,
+  WORKSPACE_WRITE_QUEUE_LIMIT,
   type AcquireWriteLeaseCommand,
   type ApplyWorkspaceCommandResult,
   type CreateWorkspaceStateInput,
@@ -3236,6 +3237,12 @@ async function applyCommandToHotState(
         return committedResult(state, next, outcome, commandDigest);
       }
 
+      if (next.writeQueue.length >= WORKSPACE_WRITE_QUEUE_LIMIT) {
+        workspaceError(
+          "RESOURCE_EXHAUSTED",
+          `the workspace write queue already holds ${WORKSPACE_WRITE_QUEUE_LIMIT} waiters`,
+        );
+      }
       const enqueueSequence = next.nextLeaseEnqueueSequence;
       next.nextLeaseEnqueueSequence += 1;
       next.knownLeaseIds.push(command.requestedLeaseId);
