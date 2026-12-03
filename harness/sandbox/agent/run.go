@@ -29,6 +29,9 @@ const (
 	maximumStdinBytes     = 1 << 20
 	maximumProcessTimeout = 24 * time.Hour
 	reattachPause         = 100 * time.Millisecond
+	// maximumOpaqueIDBytes is sandboxd's bound on a permit's opaque ids.
+	maximumOpaqueIDBytes  = 256
+	maximumSessionIDBytes = maximumOpaqueIDBytes - len("lease_")
 )
 
 // runRequest is what the Node backend posts to /v1/run.
@@ -176,6 +179,15 @@ func validateRunRequest(request runRequest) error {
 	}
 	if request.SessionID == "" {
 		return fmt.Errorf("%w: sessionId is required", errInvalidRequest)
+	}
+	// sandboxd refuses an opaque id longer than 256 bytes at Spawn, after the
+	// session's sandbox has been launched; the longest id built from the
+	// session id is "lease_" + sessionId.
+	if len(request.SessionID) > maximumSessionIDBytes {
+		return fmt.Errorf("%w: sessionId exceeds %d bytes", errInvalidRequest, maximumSessionIDBytes)
+	}
+	if request.TurnID == "" || len(request.TurnID) > maximumOpaqueIDBytes {
+		return fmt.Errorf("%w: turnId must be 1 to %d bytes", errInvalidRequest, maximumOpaqueIDBytes)
 	}
 	// The code travels as one argv entry: Linux caps a single argument at
 	// 128 KiB (MAX_ARG_STRLEN), and the spawn request must fit one message.
