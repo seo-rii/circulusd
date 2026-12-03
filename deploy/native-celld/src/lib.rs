@@ -339,9 +339,14 @@ fn reserve_epoch(config: &Config) -> Result<File> {
         config.probe_epoch > previous && config.probe_epoch <= MAX_INTEGER,
         "probe epoch did not advance"
     );
+    // Overwrite in place, never truncate first: a crash between truncation and
+    // the write would leave an empty file, which reads as epoch 0 and lets any
+    // earlier epoch be reused. The new epoch is larger, so its canonical
+    // decimal form is at least as long as the old one and covers it entirely.
+    let next = config.probe_epoch.to_string();
     file.seek(SeekFrom::Start(0))?;
-    file.set_len(0)?;
-    file.write_all(config.probe_epoch.to_string().as_bytes())?;
+    file.write_all(next.as_bytes())?;
+    file.set_len(next.len() as u64)?;
     file.sync_all()?;
     parent.sync_all()?;
     Ok(file)
