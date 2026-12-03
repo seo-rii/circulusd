@@ -4686,7 +4686,7 @@ protocol/authority 오류는 structured RPC status로 fail-closed 처리한다. 
 
 v0.3 reference 인증은 오프라인에서 완결되어야 한다.
 
-- **Local account store.** 비밀번호는 memory-hard hash(예: argon2id)로 저장하고 bootstrap admin은 `platformctl create-admin`으로 생성한다. 이 command는 아직 구현되지 않은 목표 상태다(§43 참조).
+- **Local account store.** 비밀번호는 Unicode 15.0.0 NFC로 정규화한 값(RFC 8265 OpaqueString과 같은 규칙)을 memory-hard hash(예: argon2id)로 저장하고 검증하며 bootstrap admin은 `platformctl create-admin`으로 생성한다. 이 command는 아직 구현되지 않은 목표 상태다(§43 참조).
 - **세션과 토큰.** Web UI는 http-only cookie 세션을, API는 scope가 제한된 personal access token(PAT)을 사용한다. PAT는 해시로 저장하고 만료/revoke를 지원한다.
 - **선택 연동.** LAN 내 OIDC provider와 LDAP/AD 연동은 tenant/role mapping 규칙과 함께 Phase 2 범위로 설계한다. 인터넷 IdP 의존은 비목표다.
 - **MFA.** 오프라인 친화적인 TOTP를 MAY 제공한다.
