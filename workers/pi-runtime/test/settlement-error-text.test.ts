@@ -124,7 +124,7 @@ describe("free-form settlement error text", () => {
       code: "MODEL_PROVIDER_FAILED",
       message: message as string,
       retryable: false,
-    })).rejects.toMatchObject({ code: "INVALID_CONTEXT" });
+    })).resolves.toMatchObject({ kind: "turn_error", error: { code: "SETTLEMENT_INVALID" } });
   });
 
   it("still requires the error code to be a bounded identifier", async () => {
@@ -133,6 +133,6 @@ describe("free-form settlement error text", () => {
       code: "two\nlines",
       message: "boom",
       retryable: false,
-    })).rejects.toMatchObject({ code: "INVALID_CONTEXT" });
+    })).resolves.toMatchObject({ kind: "turn_error", error: { code: "SETTLEMENT_INVALID" } });
   });
 });
