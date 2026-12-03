@@ -60,7 +60,7 @@ async function fixture(admissionPolicy: unknown = { turnLeaseTTLms: TTL }) {
     return executeRaw({ kind: "enqueue_turn", commandId: `admit-${turnId}`, expectedEventSequence: turn.eventSequence, transactionTime: now, turnId,
       input: { prompt: turnId }, inputDigest: await turnInputDigest({ prompt: turnId }), genesisCheckpoint: await checkpoint(turnId),
       turnLeaseGeneration: 10 + admitted, leaseExpiresAt: now + TTL,
-      publicAdmission: { tenantId: "tenant", actorSubjectId: "user", authorizationGeneration: 6, idempotencyKeyDigest: d(String(admitted)), requestDigest: d("5") } });
+      publicAdmission: { tenantId: "tenant", actorSubjectId: "user", authorizationGeneration: 6, idempotencyKeyDigest: await digestBytes(encodeCanonicalCbor(`key-${admitted}`)), requestDigest: d("5") } });
   }
   async function acquire(operationKey: string) {
     return call<SessionBrokerEngineGrant>({ operation: "acquire-step", body: { snapshot: snapshot(await read()), operationKey,
@@ -260,6 +260,51 @@ describe("queued turn lease and cancellation", () => {
       ["first", "completed", null], ["second", "aborted", "user-cancel"]]);
     expect(state.publicEvents.filter((event) => event.turnId === "second").map((event) => event.type)).toEqual(["turn.accepted", "turn.aborted"]);
   });
+});
+
+describe("active turn progress with a full queue", () => {
+  it("keeps the capacity the active turn needs for engine steps and effects when the queue is full", async () => {
+    const f = await fixture();
+    await f.admit("active");
+    let queued = 0;
+    for (;; queued += 1) {
+      const before = await f.state();
+      try {
+        await f.admit(`queued-${queued}`);
+      } catch (error) {
+        expect(error).toMatchObject({ code: "FAILED_PRECONDITION" });
+        expect(await f.state()).toEqual(before);
+        break;
+      }
+    }
+    expect(queued).toBeGreaterThan(30);
+    // Enough engine steps and effects to fill every hot history window.
+    for (let step = 0; step < 48; step += 1) {
+      const turn = await f.read();
+      const grant = await f.acquire(`acquire-${step}`);
+      if (step % 6 !== 5) {
+        await f.commit(grant, { kind: "checkpoint", checkpoint: await f.checkpoint("active", turn) }, `commit-${step}`);
+        continue;
+      }
+      const request = { service: "workspace" as const, operation: "workspace.commit", replayPolicy: "safe" as const, payload: { step } };
+      const committed = await f.commit(grant, { kind: "effect_request", checkpoint: await f.checkpoint("active", turn),
+        request: { ...request, requestDigest: await effectRequestDigest(request) } }, `commit-${step}`);
+      const effect = (await f.read()).activeEffect!;
+      const key = { turnId: "active", effectId: effect.effectId, invocationId: effect.invocationId, requestDigest: effect.requestDigest };
+      const dispatch = await f.call<SessionBrokerDispatchPermit>({ operation: "dispatch", body: { snapshot: f.snapshot(await f.read()), key,
+        operationKey: `dispatch-${step}`, operationDigest: d("7"), preparationOpaque: committed.preparation!.opaque, providerRequestId: null,
+        providerRouteDigest: d("8"), nowUnixMs: f.now(), deadlineUnixMs: committed.preparation!.deadline } });
+      await f.call({ operation: "claim-start", body: { snapshot: f.snapshot(await f.read()), key, dispatchOpaque: dispatch.opaque,
+        commandDigest: d("9"), nowUnixMs: f.now() } });
+      await f.call({ operation: "confirm", body: { snapshot: f.snapshot(await f.read()), key, operationKey: `confirm-${step}`, operationDigest: d("a"),
+        dispatchAttempt: 1, providerRequestId: null, providerRouteDigest: d("8"), externalCommitId: `commit-${step}`, resultRef: `result-${step}` } });
+      await f.call({ operation: "settle", body: { snapshot: f.snapshot(await f.read()), key, operationKey: `settle-${step}`, operationDigest: d("b"),
+        dispatchAttempt: 1, externalCommitId: `commit-${step}`, resultRef: `result-${step}`, error: null, settlement: { kind: "success", result: { step } } } });
+    }
+    await f.complete("complete-active");
+    expect((await f.state()).terminalTurns.at(-1)).toMatchObject({ turnId: "active", status: "completed" });
+    expect((await f.read()).turnId).toBe("queued-0");
+  }, 120_000);
 });
 
 describe("broker abort entrypoints", () => {
