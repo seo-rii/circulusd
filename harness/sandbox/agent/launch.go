@@ -603,7 +603,7 @@ func (plan *launcherPlan) launch(id string, generation uint64) (*instance, error
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		if _, err := os.Stat(inst.SocketPath); err == nil {
+		if controlSocketReady(inst.SocketPath) {
 			return inst, nil
 		}
 		if isClosed(inst.done) {
@@ -616,6 +616,15 @@ func (plan *launcherPlan) launch(id string, generation uint64) (*instance, error
 		}
 		time.Sleep(socketPollInterval)
 	}
+}
+
+// controlSocketReady reports whether sandboxd has finished preparing its
+// control socket. sandboxd binds the socket and only then restricts it to
+// mode 0600, and the client refuses any other mode, so the socket merely
+// existing is not enough.
+func controlSocketReady(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().Type() == os.ModeSocket && info.Mode().Perm() == 0o600
 }
 
 // exited reports whether the sandboxd process is gone.
