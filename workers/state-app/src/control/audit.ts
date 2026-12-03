@@ -954,10 +954,13 @@ function maintenanceEvent(
   );
 }
 
+/**
+ * Validates a command and computes its digest. Checkpoint trust is not
+ * consulted here: it applies only to a new entry (applyPreparedAuditCommand).
+ */
 export async function prepareAuditCommand(
   tenantId: string,
   command: AuditCommand,
-  trust: AuditCheckpointTrust,
 ): Promise<PreparedAuditCommand> {
   const commandRecord = validatedDataRecord(command, "command");
   const kind = commandRecord.kind;
@@ -1024,7 +1027,6 @@ export async function prepareAuditCommand(
     if (checkpoint.throughSequence > expectedSequence) {
       controlError("INVALID_ARGUMENT", "an audit checkpoint cannot cover a later sequence");
     }
-    await verifyTrustedCheckpoint(tenantId, checkpoint, trust, "PERMISSION_DENIED");
     const commandDigest = await semanticCommandDigest(
       "circulusd.state-app.audit-command",
       { tenantId, kind, commandId, expectedSequence, checkpoint },
@@ -1043,7 +1045,6 @@ export async function prepareAuditCommand(
     };
   }
 
-  assertCheckpointTrustConfigured(trust);
   const checkpointSequence = validatedInteger(
     commandRecord.checkpointSequence,
     "command.checkpointSequence",
@@ -1103,6 +1104,12 @@ async function assertMaintenanceAllowed(
 ): Promise<AuditRetentionBase | null> {
   const base = head.retentionThroughSequence;
   if (maintenance.kind === "checkpoint") {
+    await verifyTrustedCheckpoint(
+      head.tenantId,
+      maintenance.checkpoint,
+      trust,
+      "PERMISSION_DENIED",
+    );
     const { throughSequence, throughHash } = maintenance.checkpoint;
     if (throughSequence <= base) {
       controlError("FAILED_PRECONDITION", "an audit checkpoint cannot cover a pruned point");
@@ -1112,6 +1119,7 @@ async function assertMaintenanceAllowed(
     }
     return null;
   }
+  assertCheckpointTrustConfigured(trust);
   const { checkpointSequence, throughSequence, throughHash } = maintenance;
   if (throughSequence <= base) {
     controlError("FAILED_PRECONDITION", "the audit prefix is already pruned");
@@ -1248,7 +1256,7 @@ export async function applyAuditCommand(
   trust: AuditCheckpointTrust = [],
 ): Promise<ApplyAuditCommandResult> {
   await validateAuditState(state);
-  const prepared = await prepareAuditCommand(state.tenantId, command, trust);
+  const prepared = await prepareAuditCommand(state.tenantId, command);
   const receipt = state.commandReceipts.find(
     (candidate) => candidate.commandId === prepared.commandId,
   );

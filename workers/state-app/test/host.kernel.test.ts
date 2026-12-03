@@ -675,9 +675,14 @@ const AUDIT_CHECKPOINT_KEYS = JSON.stringify({
 });
 
 async function auditHarness(
-  options: { readonly checkpointKeys?: unknown; readonly signer?: CryptoKeyPair } = {},
+  options: {
+    readonly checkpointKeys?: unknown;
+    readonly signer?: CryptoKeyPair;
+    /** Reopens the cell over an existing harness's storage. */
+    readonly storage?: FakeTransactionalStorage;
+  } = {},
 ) {
-  const storage = new FakeTransactionalStorage();
+  const storage = options.storage ?? new FakeTransactionalStorage();
   const route = routedCellContext(storage, "AUDIT_CELL", auditCellName("tenant-1"));
   const checkpointKeys = Object.hasOwn(options, "checkpointKeys")
     ? options.checkpointKeys
@@ -3283,6 +3288,45 @@ describe("named aggregate cells", () => {
       replayed: false,
       version: 5,
     });
+  });
+
+  it("replays committed Audit maintenance after its signer key is rotated out", async () => {
+    const harness = await auditHarness();
+    for (let sequence = 0; sequence < 3; sequence += 1) {
+      await harness.append(sequence);
+    }
+    const [, second, third] = await harness.read(0, 10);
+    const checkpoint = await harness.checkpointCommand(3, 3, third!.hash);
+    const checkpointed = await harness.execute(checkpoint);
+    const prune = harness.pruneCommand(4, 4, 2, second!.hash);
+    const pruned = await harness.execute(prune);
+
+    const rotatedSigner = await crypto.subtle.generateKey(
+      { name: "Ed25519" },
+      true,
+      ["sign", "verify"],
+    ) as CryptoKeyPair;
+    const rotatedKeys = {
+      keys: [{
+        keyId: "checkpoint-v2",
+        publicKeyHex: hexBytes(
+          new Uint8Array(await crypto.subtle.exportKey("raw", rotatedSigner.publicKey)),
+        ),
+      }],
+    };
+    for (const checkpointKeys of [rotatedKeys, undefined]) {
+      const reopened = await auditHarness({ storage: harness.storage, checkpointKeys });
+      // A retry of committed maintenance answers with its receipt.
+      await expect(reopened.execute(checkpoint))
+        .resolves.toEqual({ ...checkpointed, replayed: true, version: 5 });
+      await expect(reopened.execute(prune))
+        .resolves.toEqual({ ...pruned, replayed: true });
+      expect((await reopened.status()).sequence).toBe(5);
+    }
+    // A new checkpoint signed with the rotated-out key is still refused.
+    const rotated = await auditHarness({ storage: harness.storage, checkpointKeys: rotatedKeys });
+    await expect(rotated.execute(await rotated.checkpointCommand(5, 4, (await rotated.read(3, 1))[0]!.hash)))
+      .rejects.toMatchObject({ code: "PERMISSION_DENIED" });
   });
 
   it("fails every Audit request closed on a malformed checkpoint key binding", () => {
