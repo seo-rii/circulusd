@@ -597,13 +597,18 @@ native-owner-observe --config PATH --mode commit --output PATH
 
 - `relay` runs until `SIGINT` or `SIGTERM`.
 - `control` prints the relay's JSON reply on stdout.
-- `commit` writes its facts to `--output`.
+- `commit` writes its facts to `--output`, whatever the outcome.
 
 **Exit codes:**
 
-- `0`: success.
-- `2`: `commit` recorded its facts but the write failed.
-- `1`: anything else, including invalid arguments.
+- `0`: success. For `commit`, the prior owner's pending write was rejected.
+- `1`: `FAIL`. For `commit`, the prior owner's pending write was acknowledged
+  (the facts are recorded), or the report could not be reserved or written.
+  For `control`, the relay refused the operation. For `relay`, the relay
+  stopped serving.
+- `2`: invalid arguments or configuration, an unreachable control socket, or
+  (`UNAVAILABLE`) a `commit` whose pending write could not be observed; the
+  partial facts are recorded.
 
 ## celld-storage-issue
 
