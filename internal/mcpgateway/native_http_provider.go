@@ -77,10 +77,10 @@ func validNativeWireInvocation(row nativeWireInvocation) bool {
 		return false
 	}
 	if row.TerminalStatus != "" {
-		if !row.StartClaimed || row.ProviderRequestID == "" || (row.TerminalStatus != LedgerCommitted && row.TerminalStatus != LedgerUnknown) || validMCPResponse(row.TerminalJSON, row.ProviderRequestID) != nil {
+		rpc, err := decodeMCPMessage(row.TerminalJSON)
+		if !row.StartClaimed || row.ProviderRequestID == "" || (row.TerminalStatus != LedgerCommitted && row.TerminalStatus != LedgerUnknown) || err != nil || validMCPResponseMessage(rpc, row.ProviderRequestID) != nil {
 			return false
 		}
-		rpc, _ := decodeMCPMessage(row.TerminalJSON)
 		if (row.TerminalStatus == LedgerCommitted && len(rpc.Error) != 0) || (row.TerminalStatus == LedgerUnknown && !validMCPError(rpc.Error)) {
 			return false
 		}

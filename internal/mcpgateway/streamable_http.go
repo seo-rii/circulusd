@@ -449,8 +449,17 @@ func (transport *StreamableHTTPTransport) sendServerResponse(ctx context.Context
 
 func validMCPResponse(data []byte, id string) error {
 	message, err := decodeMCPMessage(data)
+	if err != nil {
+		return ErrProtocolMismatch
+	}
+	return validMCPResponseMessage(message, id)
+}
+
+// validMCPResponseMessage checks an already decoded message, for callers that
+// also need its fields.
+func validMCPResponseMessage(message mcpRPCMessage, id string) error {
 	var responseID string
-	if err != nil || message.Method != "" || len(message.Params) != 0 || json.Unmarshal(message.ID, &responseID) != nil || responseID != id ||
+	if message.Method != "" || len(message.Params) != 0 || json.Unmarshal(message.ID, &responseID) != nil || responseID != id ||
 		(len(message.Result) == 0) == (len(message.Error) == 0) {
 		return ErrProtocolMismatch
 	}
