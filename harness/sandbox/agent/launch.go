@@ -810,31 +810,7 @@ func (plan *launcherPlan) launchDocker(inst *instance, instanceDir, controlDir s
 	inst.ClientUID = uint32(os.Getuid())
 	inst.containerName = fmt.Sprintf("circulusd-%s-g%d", inst.ID, inst.Generation)
 	command := sandboxdArguments(inst.ID, inst.Generation, plan.Backend, plan.EnvironmentDigest, uint32(os.Getuid()))
-	// sandboxd and the model's python share this uid inside the container (a
-	// non-root --user has no capability to setuid). The container is per
-	// session, so the only sandboxd python can reach is its own.
-	args := []string{
-		"run", "--rm", "-i",
-		"--name", inst.containerName,
-		"--hostname", "sandbox",
-		"--network", "none",
-		"--read-only",
-		"--cap-drop", "ALL",
-		"--security-opt", "no-new-privileges:true",
-		"--pids-limit", "256",
-		"--memory", "512m",
-		"--user", uid + ":" + uid,
-		"--tmpfs", fmt.Sprintf("/workspace:rw,nosuid,nodev,size=%s,uid=%s,gid=%s,mode=0755", options.workspaceSize, uid, uid),
-		"--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
-		"-v", controlDir + ":/run/circulusd/control",
-		"-v", plan.sandboxdCopy + ":" + sandboxdInside + ":ro",
-		"-v", manifestPath + ":" + manifestInside + ":ro",
-		"--entrypoint", "/bin/sh",
-		plan.image,
-		// The launch nonce arrives on stdin; sandboxd requires it on fd 3 as a pipe.
-		"-c", `exec 3<&0 0</dev/null; exec "$@"`, "sh",
-	}
-	args = append(args, command...)
+	args := dockerRunArguments(inst.containerName, uid, options.workspaceSize, controlDir, plan.sandboxdCopy, manifestPath, plan.image, command)
 	cmd := exec.Command("docker", args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -850,6 +826,39 @@ func (plan *launcherPlan) launchDocker(inst *instance, instanceDir, controlDir s
 	}
 	_ = stdin.Close() // EOF: sandboxd reads exactly 32 bytes
 	return nil
+}
+
+// dockerRunArguments is the `docker run` command line of one session's
+// container. sandboxd and the model's python share uid inside the container
+// (a non-root --user has no capability to setuid). The container is per
+// session, so the only sandboxd python can reach is its own.
+func dockerRunArguments(containerName, uid, workspaceSize, controlDir, sandboxdCopy, manifestPath, image string, command []string) []string {
+	args := []string{
+		"run", "--rm", "-i",
+		"--name", containerName,
+		"--hostname", "sandbox",
+		"--network", "none",
+		"--read-only",
+		"--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges:true",
+		"--pids-limit", "256",
+		"--memory", "512m",
+		// Equal to --memory: no swap on top. Without it Docker allows as
+		// much swap again, and a runaway script swaps the host instead of
+		// being OOM-killed at the limit.
+		"--memory-swap", "512m",
+		"--user", uid + ":" + uid,
+		"--tmpfs", fmt.Sprintf("/workspace:rw,nosuid,nodev,size=%s,uid=%s,gid=%s,mode=0755", workspaceSize, uid, uid),
+		"--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+		"-v", controlDir + ":/run/circulusd/control",
+		"-v", sandboxdCopy + ":" + sandboxdInside + ":ro",
+		"-v", manifestPath + ":" + manifestInside + ":ro",
+		"--entrypoint", "/bin/sh",
+		image,
+		// The launch nonce arrives on stdin; sandboxd requires it on fd 3 as a pipe.
+		"-c", `exec 3<&0 0</dev/null; exec "$@"`, "sh",
+	}
+	return append(args, command...)
 }
 
 // copyFile writes through a unique temporary file so concurrent agents
