@@ -275,7 +275,10 @@ func TestAuthenticationAndCurrentACLFailuresPreventSessionIO(t *testing.T) {
 			case "invalid-token":
 				token = "invalid"
 			case "wrong-scope":
+				// A valid token without the operation's scope is a denial,
+				// not an invalid credential.
 				token, _, err = f.pat.Issue(context.Background(), f.state.principal.TenantID, f.state.principal.SubjectID, []string{"events:read"}, time.Hour)
+				want = http.StatusForbidden
 			case "other-principal":
 				token, _, err = f.pat.Issue(context.Background(), f.state.principal.TenantID, identifier(t, identity.Subject), []string{"turns:create"}, time.Hour)
 				want = http.StatusForbidden
@@ -284,7 +287,9 @@ func TestAuthenticationAndCurrentACLFailuresPreventSessionIO(t *testing.T) {
 				f.state.outage = errors.New("private ACL source outage")
 				want = http.StatusInternalServerError
 			case "audit-failure":
+				// The credential could not be checked: not "token invalid".
 				f.store.err = errors.New("private audit storage diagnostic")
+				want = http.StatusInternalServerError
 			case "revoked":
 				_, err = f.pat.Revoke(context.Background(), f.record.ID)
 			}
@@ -295,8 +300,8 @@ func TestAuthenticationAndCurrentACLFailuresPreventSessionIO(t *testing.T) {
 			if response.Code != want || len(f.state.admissions) != 0 || len(f.state.reads) != 0 || strings.Contains(response.Body.String(), "private") {
 				t.Fatalf("denial=%d/%s, admissions=%d", response.Code, response.Body, len(f.state.admissions))
 			}
-			if want == http.StatusUnauthorized && len(f.state.authorizations) != 0 {
-				t.Fatal("authentication denial reached ACL")
+			if scenario != "other-principal" && scenario != "acl-outage" && len(f.state.authorizations) != 0 {
+				t.Fatal("authentication refusal reached ACL")
 			}
 		})
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -107,8 +108,10 @@ func TestConcreteCredentialAuditAndACLAdaptersComposeWithPublicHTTP(t *testing.T
 		t.Fatal(err)
 	}
 	// A failed durable-read barrier cannot expose a PAT principal or reach ACL.
+	// It is a failure to check the credential, not an invalid credential.
 	source.barrierError = errors.New("private credential barrier details")
-	if response := post(graph, f.state.sessionID, token); response.Code != http.StatusUnauthorized || len(f.state.authorizations) != 0 || len(f.state.admissions) != 0 {
+	if response := post(graph, f.state.sessionID, token); response.Code != http.StatusInternalServerError || strings.Contains(response.Body.String(), "private") ||
+		len(f.state.authorizations) != 0 || len(f.state.admissions) != 0 {
 		t.Fatal("failed credential barrier reached Session authority")
 	}
 	source.barrierError = nil
