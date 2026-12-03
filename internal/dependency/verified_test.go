@@ -491,30 +491,62 @@ func TestVerificationPreservesCancellationReturnedByProbe(t *testing.T) {
 	}
 }
 
-func TestVerifierBoundsBurnedRuntimeChallengesBeforeProbe(t *testing.T) {
+// The verifier lives as long as the process and challenges every Session
+// broker, so it must keep verifying after any number of challenges while the
+// memory that detects a repeated challenge stays bounded.
+func TestVerifierKeepsVerifyingBeyondTheRecentChallengeWindow(t *testing.T) {
 	t.Parallel()
 
-	const expectedMaximumIssuedChallenges = 4_096
+	const expectedRecentChallengeWindow = 4_096
 	fixture := newVerificationFixture(t, "state-domain-a")
-	for index := uint64(0); index < expectedMaximumIssuedChallenges; index++ {
-		var challenge [ChallengeBytes]byte
-		binary.BigEndian.PutUint64(challenge[ChallengeBytes-8:], index)
-		fixture.verifier.issuedChallenges[challenge] = struct{}{}
+	verifier, err := NewVerifier(VerifierConfig{
+		ConformanceRoots: map[string]ed25519.PublicKey{"conformance-root": fixture.conformancePublicKey},
+		RuntimeRoots:     map[string]ed25519.PublicKey{"state-instance-key": fixture.runtimePublicKey},
+		Clock:            func() time.Time { return fixture.now },
+		Entropy:          &counterEntropy{},
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier() error = %v", err)
 	}
 	probe := &signedProbe{descriptor: fixture.descriptor, privateKey: fixture.runtimePrivateKey}
+	requirements := fixture.requirements()
+	for attempt := 0; attempt < expectedRecentChallengeWindow+2; attempt++ {
+		if _, err := VerifyDependency(context.Background(), verifier, probe, fixture.evidence, requirements); err != nil {
+			t.Fatalf("VerifyDependency(attempt %d) error = %v", attempt, err)
+		}
+	}
+	if got := probe.calls.Load(); got != expectedRecentChallengeWindow+2 {
+		t.Fatalf("ProbeProduction() calls = %d, want %d", got, expectedRecentChallengeWindow+2)
+	}
+	if len(verifier.issuedChallenges) != expectedRecentChallengeWindow || len(verifier.challengeOrder) != expectedRecentChallengeWindow {
+		t.Fatalf("remembered challenges = %d/%d, want bounded %d",
+			len(verifier.issuedChallenges), len(verifier.challengeOrder), expectedRecentChallengeWindow)
+	}
+	var oldest, newest [ChallengeBytes]byte
+	binary.BigEndian.PutUint64(oldest[ChallengeBytes-8:], 0)
+	binary.BigEndian.PutUint64(newest[ChallengeBytes-8:], expectedRecentChallengeWindow+1)
+	if _, found := verifier.issuedChallenges[oldest]; found {
+		t.Fatal("the oldest challenge is still remembered after the window moved on")
+	}
+	if _, found := verifier.issuedChallenges[newest]; !found {
+		t.Fatal("the newest challenge is not remembered")
+	}
+}
 
-	_, err := VerifyDependency(
-		context.Background(), fixture.verifier, probe, fixture.evidence, fixture.requirements(),
-	)
-	if !errors.Is(err, ErrUnverifiedDependency) {
-		t.Fatalf("VerifyDependency(exhausted challenge budget) error = %v, want ErrUnverifiedDependency", err)
+// counterEntropy yields distinct challenges: the issue index, big-endian, in
+// the last eight bytes of each challenge.
+type counterEntropy struct {
+	next uint64
+}
+
+func (entropy *counterEntropy) Read(buffer []byte) (int, error) {
+	if len(buffer) != ChallengeBytes {
+		return 0, errors.New("counterEntropy reads whole challenges only")
 	}
-	if probe.calls.Load() != 0 {
-		t.Fatalf("ProbeProduction() calls = %d, want challenge-budget rejection before probe", probe.calls.Load())
-	}
-	if len(fixture.verifier.issuedChallenges) != expectedMaximumIssuedChallenges {
-		t.Fatalf("issued challenges = %d, want bounded %d", len(fixture.verifier.issuedChallenges), expectedMaximumIssuedChallenges)
-	}
+	clear(buffer)
+	binary.BigEndian.PutUint64(buffer[ChallengeBytes-8:], entropy.next)
+	entropy.next++
+	return len(buffer), nil
 }
 
 type signedProbe struct {
@@ -648,4 +680,25 @@ func signEvidence(t *testing.T, evidence Evidence, privateKey ed25519.PrivateKey
 
 func testDigest(nibble string) string {
 	return "sha256:" + strings.Repeat(nibble, 64)
+}
+
+// Evidence issued after the verifier's current time points at a clock error,
+// not at stale evidence: regenerating the evidence would not help, so it must
+// not be reported as expired.
+func TestVerificationReportsFutureEvidenceAsNotYetValid(t *testing.T) {
+	t.Parallel()
+
+	fixture := newVerificationFixture(t, "state-domain-a")
+	fixture.evidence.IssuedAtUnix = fixture.now.Add(time.Minute).Unix()
+	fixture.evidence.ExpiresAtUnix = fixture.now.Add(time.Hour).Unix()
+	fixture.evidence = signEvidence(t, fixture.evidence, fixture.conformancePrivateKey)
+	probe := &signedProbe{descriptor: fixture.descriptor, privateKey: fixture.runtimePrivateKey}
+
+	_, err := VerifyDependency(context.Background(), fixture.verifier, probe, fixture.evidence, fixture.requirements())
+	if !errors.Is(err, ErrEvidenceNotYetValid) || errors.Is(err, ErrEvidenceExpired) {
+		t.Fatalf("VerifyDependency(future evidence) error = %v, want ErrEvidenceNotYetValid only", err)
+	}
+	if probe.calls.Load() != 0 {
+		t.Fatalf("ProbeProduction() calls = %d, want rejection before the probe", probe.calls.Load())
+	}
 }

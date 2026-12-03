@@ -205,9 +205,10 @@ func TestAuthoritativeHTTPSSERequiresExactAcceptAndCanonicalCursor(t *testing.T)
 	}{
 		"missing accept":       {status: http.StatusNotAcceptable},
 		"wrong accept":         {accepts: []string{"application/json"}, status: http.StatusNotAcceptable},
-		"parameterized accept": {accepts: []string{"text/event-stream; charset=utf-8"}, status: http.StatusNotAcceptable},
-		"comma accept":         {accepts: []string{"text/event-stream, text/plain"}, status: http.StatusNotAcceptable},
-		"duplicate accept":     {accepts: []string{"text/event-stream", "text/event-stream"}, status: http.StatusNotAcceptable},
+		"refused accept":       {accepts: []string{"text/event-stream;q=0, application/json"}, status: http.StatusNotAcceptable},
+		"wildcard accept":      {accepts: []string{"*/*"}, status: http.StatusNotAcceptable},
+		"text wildcard accept": {accepts: []string{"text/*"}, status: http.StatusNotAcceptable},
+		"malformed quality":    {accepts: []string{"text/event-stream;q=x"}, status: http.StatusNotAcceptable},
 		"empty cursor":         {accepts: []string{"text/event-stream"}, cursors: []string{""}, status: http.StatusBadRequest},
 		"plus cursor":          {accepts: []string{"text/event-stream"}, cursors: []string{"+1"}, status: http.StatusBadRequest},
 		"leading zero cursor":  {accepts: []string{"text/event-stream"}, cursors: []string{"01"}, status: http.StatusBadRequest},

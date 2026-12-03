@@ -1,3 +1,5 @@
+//go:build linux
+
 // executord is a diagnostic-only shell for the executord role. It serves only
 // the private control socket (package daemonshell; default
 // /run/pi-platform/executord.sock) and reports execution.docker,

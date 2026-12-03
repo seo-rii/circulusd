@@ -106,6 +106,16 @@ function assertStartClosable(effect: SessionEffect, now: number): void {
   }
 }
 
+// Whether every command committed after `sequence` only queued or cancelled a
+// waiting turn. Such commands leave the active turn, its effect and its
+// checkpoint untouched. Receipts that already left the hot window cannot be
+// inspected, so the answer is then no.
+function onlyQueueCommandsSince(state: SessionAggregateState, sequence: number): boolean {
+  if (sequence < (state.history?.commandThrough ?? 0)) return false;
+  return state.commandReceipts.every(({ committedEventSequence, outcome }) => committedEventSequence <= sequence ||
+    outcome.kind === "queued_turn_cancelled" || (outcome.kind === "turn_enqueued" && !outcome.activated));
+}
+
 export async function sessionBrokerOperationIdentity(request: SessionBrokerMutation): Promise<{
   kind: SessionBrokerReceiptKind; operationKey: string; operationKeyDigest: Digest;
 }> {
@@ -411,11 +421,16 @@ export async function applySessionBrokerCommand(state: SessionAggregateState, co
   const dispatchReservation = request.operation === "dispatch" && reservation?.retry === true ? reservation : null;
   await assertSnapshot(state, request.body.snapshot, dispatchReservation?.sourceEventSequence);
   if (command.expectedEventSequence !== request.body.snapshot.eventSequence) sessionError("INVALID_ARGUMENT", "broker command snapshot sequence mismatch");
-  if (dispatchReservation !== null && (state.eventSequence !== dispatchReservation.permit.eventSequence ||
+  // A retry reservation is bound to the event its own receipt committed. Queue
+  // commands for other turns may follow it; anything else supersedes it.
+  const reservationSuperseded = reservation?.retry === true && !onlyQueueCommandsSince(state, reservation.permit.eventSequence);
+  if (dispatchReservation !== null && (reservationSuperseded ||
     dispatchReservation.sourceCheckpointDigest !== request.body.snapshot.checkpointDigest)) sessionError("CONFLICT", "retry preparation was superseded before dispatch");
+  // A superseded reservation can never be dispatched, so it need not expire
+  // before the next reservation replaces it.
   if (reservation?.retry === true && request.operation !== "dispatch" && request.operation !== "confirm" &&
     request.operation !== "block" && request.operation !== "settle-recovery" &&
-    !(request.operation === "prepare-retry" && reservation.permit.deadline <= now)) {
+    !(request.operation === "prepare-retry" && (reservation.permit.deadline <= now || reservationSuperseded))) {
     sessionError("FAILED_PRECONDITION", "durable retry reservation excludes other mutations");
   }
   const next = structuredClone(state);

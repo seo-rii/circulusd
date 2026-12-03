@@ -253,10 +253,16 @@ describe("owned Loader composition lifetime", () => {
   it("acquires a synchronous native stub before compile/init; first exchange stays bounded", async () => {
     const remote = vi.fn(() => new Promise(() => {})), release = vi.fn();
     const engine = await CelldPiExecutionEngine.create({ loader: { get: () => ({ getEntrypoint: () => ({ exchange: remote }), dispose: release }) },
-      verifier: trusted, scope: SCOPE, runtime: await runtime(), timeoutMs: 100 });
+      verifier: trusted, scope: SCOPE, runtime: await runtime(), exchangeTimeoutMs: 100 });
     expect(remote).not.toHaveBeenCalled();
     await expect(engine.startTurn(context(await checkpoint()))[Symbol.asyncIterator]().next()).rejects.toMatchObject({ code: "ENGINE_POISONED" });
     engine.dispose(); expect(release).toHaveBeenCalledTimes(1);
+  });
+  it.each([0, -1, 0.5, 30_001, Infinity])("rejects invalid exchange timeout %s", async (exchangeTimeoutMs) => {
+    const f = fixture();
+    await expect(CelldPiExecutionEngine.create({ loader: f.loader, verifier: trusted, scope: SCOPE, runtime: await runtime(),
+      exchangeTimeoutMs })).rejects.toThrow("invalid or unverified");
+    expect(f.names).toEqual([]);
   });
   it("factory cancellation after publication does not cancel the separate engine lifetime", async () => {
     const f = fixture(), controller = new AbortController();

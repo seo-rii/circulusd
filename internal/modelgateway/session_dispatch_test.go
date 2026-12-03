@@ -463,7 +463,11 @@ type sessionDispatchTest struct {
 
 func newSessionDispatchTest(t *testing.T, stream ProviderStream, dispatchErr error, accepted bool) *sessionDispatchTest {
 	t.Helper()
-	model := newFixture(t)
+	return newSessionDispatchTestFor(t, newFixture(t), stream, dispatchErr, accepted)
+}
+
+func newSessionDispatchTestFor(t *testing.T, model *fixture, stream ProviderStream, dispatchErr error, accepted bool) *sessionDispatchTest {
+	t.Helper()
 	provider := &sessionTestProvider{
 		availability: ProviderAvailability{Available: true},
 		result:       ProviderDispatchResult{Stream: stream},

@@ -101,7 +101,7 @@ func NewService(config Config) (*Service, error) {
 	}, nil
 }
 
-func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateRequest) (ArtifactRef, error) {
+func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateRequest) (_ ArtifactRef, resultErr error) {
 	if err := validateAccess(request.Access); err != nil {
 		return ArtifactRef{}, err
 	}
@@ -206,7 +206,13 @@ func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateR
 	defer func() {
 		if cancelRecovery != nil {
 			cancelRecovery()
-			<-recoveryHeartbeatDone
+			// A failed heartbeat cancels the recovery work, which then fails
+			// with context.Canceled although the caller canceled nothing.
+			// Report the heartbeat failure instead.
+			heartbeatErr := <-recoveryHeartbeatDone
+			if heartbeatErr != nil && resultErr != nil && ctx.Err() == nil && errors.Is(resultErr, context.Canceled) {
+				resultErr = fmt.Errorf("heartbeat artifact invocation: %w", heartbeatErr)
+			}
 		}
 	}()
 	if found {
@@ -704,7 +710,13 @@ func (service *Service) CollectGarbage(ctx context.Context) (GCResult, error) {
 	if heartbeatErr != nil {
 		workErrors = append(workErrors, heartbeatErr)
 	}
-	if releaseErr := service.repository.ReleaseGC(ctx, lease, checkpoint); releaseErr != nil {
+	// Release the lease even when the caller's context ended the work early:
+	// otherwise the next collector waits for the lease to expire and the
+	// progress recorded in checkpoint is lost. A release after the lease
+	// expired is pointless, so the lease duration bounds it.
+	releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), service.gcLeaseDuration)
+	defer cancelRelease()
+	if releaseErr := service.repository.ReleaseGC(releaseCtx, lease, checkpoint); releaseErr != nil {
 		workErrors = append(workErrors, releaseErr)
 	}
 	return result, errors.Join(workErrors...)

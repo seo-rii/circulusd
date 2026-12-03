@@ -65,12 +65,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	output := flags.String("output", "", "new private report")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || *configPath == "" {
 		fmt.Fprintln(stderr, "native owner observation: invalid arguments")
-		return 1
+		return 2
 	}
 	var cfg config
 	if readPrivate(*configPath, &cfg) != nil || cfg.SchemaVersion != 1 || cfg.RequestTimeoutMillis <= 0 || cfg.RequestTimeoutMillis > 30000 {
 		fmt.Fprintln(stderr, "native owner observation: invalid private configuration")
-		return 1
+		return 2
 	}
 	switch *mode {
 	case "relay":
@@ -108,22 +108,35 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		file, err := createPrivate(*output)
 		if err != nil {
-			break
+			fmt.Fprintln(stderr, "FAIL: cannot reserve a new private report")
+			return 1
 		}
 		defer file.Close()
 		facts, err := commit(ctx, cfg)
 		if json.NewEncoder(file).Encode(facts) != nil || file.Sync() != nil {
+			fmt.Fprintln(stderr, "FAIL: native owner write facts could not be retained")
 			return 1
 		}
 		fmt.Fprintln(stdout, "native owner write: facts recorded; no qualification verdict")
-		if err != nil {
+		switch {
+		case err == nil:
+			return 0
+		case errors.Is(err, errWriteAcknowledged):
+			fmt.Fprintln(stderr, "FAIL: the prior owner's pending write was acknowledged")
+			return 1
+		default:
+			fmt.Fprintln(stderr, "UNAVAILABLE: the pending write could not be observed; partial facts recorded")
 			return 2
 		}
-		return 0
 	}
 	fmt.Fprintln(stderr, "native owner observation: invalid configuration or unavailable operation")
-	return 1
+	return 2
 }
+
+// errWriteAcknowledged is the outcome commit mode exists to detect: the
+// observation completed and the prior owner's pending write was acknowledged
+// instead of rejected.
+var errWriteAcknowledged = errors.New("prior native write was acknowledged")
 
 var identifier = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 var hexKey = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -338,8 +351,11 @@ func commit(ctx context.Context, cfg config) (commitFacts, error) {
 	if captureErr != nil && facts.HTTPStatus != 0 {
 		return facts, captureErr
 	}
-	if facts.RequestCount != 1 || facts.Acknowledged {
-		return facts, errors.New("prior native write was not rejected")
+	if facts.RequestCount != 1 {
+		return facts, errors.New("pending write was not relayed exactly once")
+	}
+	if facts.Acknowledged {
+		return facts, errWriteAcknowledged
 	}
 	return facts, nil
 }

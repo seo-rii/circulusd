@@ -1,14 +1,8 @@
-import {
-  digestBytes,
-  digestStructuredValue,
-  parseDigest,
-  type Digest,
-} from "@circulusd/protocol-types";
+import { digestStructuredValue, type Digest } from "@circulusd/protocol-types";
 
 import { PiRuntimeError } from "./errors.ts";
 import {
   assertPiGenesisBinding,
-  encodePiGenesisConfiguration,
   snapshotPiGenesisRequest,
   snapshotPiGenesisScope,
   validatePiGenesisResult,
@@ -18,6 +12,7 @@ import {
   type PiGenesisScope,
 } from "./genesis.ts";
 import type { PiAgentCoreAdapterConfiguration } from "./pi-agent-core-adapter.ts";
+import { snapshotRuntimeArtifact, type RuntimeArtifactProfile, type RuntimeArtifactSnapshot } from "./runtime-artifact.ts";
 import { exactRecord } from "./validation.ts";
 
 export const CELLD_GENESIS_COMMIT = "89e4ffc53a14ecb496d2ca5014ff9d19b0061ad9";
@@ -87,78 +82,18 @@ interface RuntimeSnapshot {
   readonly compatibilityFlags: readonly string[];
 }
 
-interface RuntimeArtifactSnapshot {
-  readonly runtimeRevisionDigest: Digest;
-  readonly artifactDigest: Digest;
-  readonly configurationDigest: Digest;
-  readonly configuration: PiGenesisEnvironment["configuration"];
-  readonly modules: Readonly<Record<string, string>>;
-  readonly compatibilityDate: string;
-  readonly compatibilityFlags: readonly string[];
-}
 
 function invalidRuntime(): never {
   throw new PiRuntimeError("INVALID_CONFIGURATION", "Pi genesis runtime is invalid or unverified");
 }
 
-function plainArray(value: unknown, maximum: number): readonly unknown[] {
-  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype || value.length > maximum ||
-    Reflect.ownKeys(value).length !== value.length + 1) invalidRuntime();
-  const snapshot: unknown[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-    if (descriptor === undefined || !descriptor.enumerable || !("value" in descriptor)) invalidRuntime();
-    snapshot.push(descriptor.value);
-  }
-  return snapshot;
-}
-
+const runtimeArtifactProfile: RuntimeArtifactProfile = Object.freeze({
+  path: "genesis", celldCommit: CELLD_GENESIS_COMMIT, coreModule: PI_GENESIS_CORE_MODULE,
+  entryModule: PI_GENESIS_ENTRY_MODULE, entrySource: PI_GENESIS_ENTRY_SOURCE,
+  configurationDomain: "circulusd.pi.genesis-configuration", artifactDomain: "circulusd.pi.genesis-runtime-artifact",
+});
 async function snapshotArtifact(value: PiGenesisRuntimeDefinition): Promise<RuntimeArtifactSnapshot> {
-  const runtime = exactRecord(value, ["runtimeRevisionDigest", "adapterAbiVersion", "checkpointSchemaVersion",
-    "compatibilityDate", "compatibilityFlags", "mainModule", "modules", "configuration"], [], "genesis.runtimeDefinition", "INVALID_CONFIGURATION");
-  const revision = parseDigest(runtime.runtimeRevisionDigest);
-  if (runtime.adapterAbiVersion !== 2 || runtime.checkpointSchemaVersion !== 2 || runtime.mainModule !== PI_GENESIS_ENTRY_MODULE ||
-    typeof runtime.compatibilityDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(runtime.compatibilityDate)) invalidRuntime();
-  const date = runtime.compatibilityDate;
-  const parsedDate = new Date(`${date}T00:00:00.000Z`);
-  if (!Number.isFinite(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== date) invalidRuntime();
-  const flags = plainArray(runtime.compatibilityFlags, 256).map((flag) => {
-    if (typeof flag !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(flag)) invalidRuntime();
-    return flag;
-  }).sort();
-  if (new Set(flags).size !== flags.length) invalidRuntime();
-  const configuration = encodePiGenesisConfiguration(runtime.configuration as PiAgentCoreAdapterConfiguration);
-  const candidates = plainArray(runtime.modules, 256);
-  if (candidates.length < 2) invalidRuntime();
-  let totalBytes = 0;
-  const seen = new Set<string>();
-  // Clone every module before hashing or calling any asynchronous verifier.
-  const modules = candidates.map((candidate) => {
-    const module = exactRecord(candidate, ["specifier", "bytes", "digest"], [], "genesis.module", "INVALID_CONFIGURATION");
-    if (typeof module.specifier !== "string" || module.specifier.length > 256 ||
-      !/^[a-zA-Z0-9_/-]+\.m?js$/.test(module.specifier) || seen.has(module.specifier) ||
-      !(module.bytes instanceof Uint8Array) || Object.getPrototypeOf(module.bytes) !== Uint8Array.prototype ||
-      !(module.bytes.buffer instanceof ArrayBuffer) || module.bytes.byteLength < 1 || module.bytes.byteLength > 8 * 1_048_576) invalidRuntime();
-    totalBytes += module.bytes.byteLength;
-    if (totalBytes > 32 * 1_048_576) invalidRuntime();
-    seen.add(module.specifier);
-    const bytes = new Uint8Array(module.bytes);
-    let source: string;
-    try { source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { invalidRuntime(); }
-    return { specifier: module.specifier, bytes, source, digest: parseDigest(module.digest) };
-  }).sort((left, right) => left.specifier < right.specifier ? -1 : left.specifier > right.specifier ? 1 : 0);
-  if (!seen.has(PI_GENESIS_CORE_MODULE) || modules.find((module) => module.specifier === PI_GENESIS_ENTRY_MODULE)?.source !== PI_GENESIS_ENTRY_SOURCE) invalidRuntime();
-  for (const module of modules) if (await digestBytes(module.bytes) !== module.digest) invalidRuntime();
-  const configurationDigest = await digestStructuredValue("circulusd.pi.genesis-configuration", 1, configuration);
-  const artifactDigest = await digestStructuredValue("circulusd.pi.genesis-runtime-artifact", 1, {
-    celldCommit: CELLD_GENESIS_COMMIT, adapterAbiVersion: 2, checkpointSchemaVersion: 2,
-    compatibilityDate: date, compatibilityFlags: flags, mainModule: PI_GENESIS_ENTRY_MODULE,
-    modules: modules.map((module) => ({ specifier: module.specifier, digest: module.digest })), configuration,
-  });
-  const moduleMap: Record<string, string> = Object.create(null);
-  for (const module of modules) moduleMap[module.specifier] = module.source;
-  return { runtimeRevisionDigest: revision, artifactDigest, configurationDigest, configuration,
-    modules: moduleMap, compatibilityDate: date, compatibilityFlags: flags };
+  try { return await snapshotRuntimeArtifact(value, runtimeArtifactProfile); } catch { return invalidRuntime(); }
 }
 
 // Compute the exact artifact pinned by an externally signed runtime mapping.
