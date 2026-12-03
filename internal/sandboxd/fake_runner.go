@@ -141,6 +141,7 @@ func (process *FakeProcess) Signals() []ProcessSignal {
 func (process *FakeProcess) Spec() RunSpec {
 	spec := process.spec
 	spec.Arguments = append([]string(nil), spec.Arguments...)
+	spec.Environment = append([]string(nil), spec.Environment...)
 	return spec
 }
 

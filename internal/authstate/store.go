@@ -195,7 +195,11 @@ func (store *PATStore) CommitPAT(ctx context.Context, id string, expectedVersion
 
 // revokeAttempts bounds RevokePAT's retries of a whole transaction. Revocation
 // is idempotent, so retrying an unavailable or ambiguous commit is safe.
-const revokeAttempts = 8
+// Retries back off from revokeBackoff, doubling each time (about 0.6s in all).
+const (
+	revokeAttempts = 8
+	revokeBackoff  = 5 * time.Millisecond
+)
 
 // RevokePAT applies auth.ApplyPATRevocation to the CURRENT record inside one
 // transaction, so neither concurrent use nor a stale caller version can make
@@ -210,7 +214,16 @@ func (store *PATStore) RevokePAT(ctx context.Context, id string, at time.Time) (
 	}
 	var result auth.PATRecord
 	var err error
-	for range revokeAttempts {
+	for attempt := range revokeAttempts {
+		if attempt > 0 {
+			timer := time.NewTimer(revokeBackoff << (attempt - 1))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return auth.PATRecord{}, ctx.Err()
+			case <-timer.C:
+			}
+		}
 		err = store.transact(ctx, false, func(state *durableState, now time.Time) (bool, error) {
 			result = auth.PATRecord{}
 			for index, current := range state.records {
@@ -221,7 +234,14 @@ func (store *PATStore) RevokePAT(ctx context.Context, id string, at time.Time) (
 					result = cloneRecord(current)
 					return false, nil
 				}
-				next, err := auth.ApplyPATRevocation(current, at)
+				// A clock that stepped back behind the issue time must not
+				// make a leaked token unrevocable; ApplyPATRevocation already
+				// clamps to the last recorded use.
+				when := at
+				if when.Before(current.IssuedAt) {
+					when = current.IssuedAt
+				}
+				next, err := auth.ApplyPATRevocation(current, when)
 				if err != nil {
 					return false, auth.ErrInvalidCredential
 				}
@@ -350,9 +370,13 @@ func (store *PATStore) transact(ctx context.Context, growth bool, apply func(*du
 // operation (record creation) must leave growthReserve free, so use and
 // revocation of existing records can never be refused for state capacity.
 func (store *PATStore) transactWith(ctx context.Context, growth bool, apply func(celld.Transaction, *durableState, time.Time) (bool, error)) error {
-	started, completed := 0, 0
+	// A storage may re-invoke the callback (celldbridge does after a receipt
+	// read hits a snapshot conflict). Only the last invocation produced the
+	// commit, so only it must have completed.
+	started, complete := 0, false
 	token, err := store.source.Transaction(ctx, store.objectID, func(transaction celld.Transaction) error {
 		started++
+		complete = false
 		if nilInterface(transaction) {
 			return ErrUnavailable
 		}
@@ -367,7 +391,7 @@ func (store *PATStore) transactWith(ctx context.Context, growth bool, apply func
 		if err != nil {
 			return err
 		}
-		changed, err := apply(transaction, state, store.now().UTC())
+		changed, err := apply(transaction, state, state.chain.clampNow(store.now().UTC()))
 		if err != nil {
 			return err
 		}
@@ -389,13 +413,13 @@ func (store *PATStore) transactWith(ctx context.Context, growth bool, apply func
 				return safeError(ctx, err)
 			}
 		}
-		completed++
+		complete = true
 		return nil
 	})
 	if err != nil {
 		return safeError(ctx, err)
 	}
-	if started == 0 || completed != started || token.ObjectID != store.objectID || token.Revision == 0 {
+	if started == 0 || !complete || token.ObjectID != store.objectID || token.Revision == 0 {
 		return ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {

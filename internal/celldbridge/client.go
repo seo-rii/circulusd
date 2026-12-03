@@ -166,6 +166,27 @@ func (client *Client) post(ctx context.Context, path, contentType string, body [
 	return encoded, response.Header.Clone(), response.StatusCode, nil
 }
 
+// maximumResponseFrameBytes bounds everything in a transaction response other
+// than the state, receipt response and claim payloads it carries: the envelope,
+// a snapshot reference or token, a request digest, an error code and up to
+// MaximumCapabilityClaims claim kinds of at most 256 bytes each.
+const maximumResponseFrameBytes = 64 << 10
+
+// responseLimit is the largest response an operation can authentically
+// return. The whole response is read before its MAC is checked, so the bound
+// is per operation: only a snapshot carries a state and only a receipt a
+// stored response with its claims; a commit or barrier result is small.
+func responseLimit(operation string) int {
+	switch operation {
+	case "snapshot":
+		return MaximumStateBytes + maximumResponseFrameBytes
+	case "receipt":
+		return MaximumReceiptResponseBytes + MaximumCapabilityClaimBytes + maximumResponseFrameBytes
+	default:
+		return maximumResponseFrameBytes
+	}
+}
+
 // call authenticates the complete response before interpreting a conflict.
 // A lost or unsigned commit response can never authorize callback replay.
 func (client *Client) call(ctx context.Context, operation string, body canonical.Map) (canonical.Map, error) {
@@ -198,7 +219,8 @@ func (client *Client) call(ctx context.Context, operation string, body canonical
 	headers := http.Header{}
 	headers.Set(keyHeader, client.keyID)
 	headers.Set(signatureHeader, requestMAC(requestKey, client.keyID, encoded))
-	response, headers, status, err := client.post(ctx, transactionPath, transactionType, encoded, headers, MaximumTransactionBytes)
+	limit := responseLimit(operation)
+	response, headers, status, err := client.post(ctx, transactionPath, transactionType, encoded, headers, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +228,7 @@ func (client *Client) call(ctx context.Context, operation string, body canonical
 		!validMAC(headers.Get(signatureHeader), responseMAC(responseKey, client.keyID, id, encoded, status, response)) {
 		return nil, ErrUnauthenticatedResponse
 	}
-	value, err := canonical.Decode(response, wireOptions(MaximumTransactionBytes))
+	value, err := canonical.Decode(response, wireOptions(limit))
 	if err != nil {
 		return nil, ErrInvalidResponse
 	}
@@ -256,7 +278,7 @@ func (client *Client) call(ctx context.Context, operation string, body canonical
 		}
 	case "CORRUPT_STATE":
 		if status == 503 && notCommitted {
-			return nil, ErrUnavailable
+			return nil, ErrCorruptState
 		}
 	case "UNAVAILABLE":
 		if status == 503 && !notCommitted {

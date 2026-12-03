@@ -121,46 +121,90 @@ func run(ctx context.Context, endpoints []Endpoint, timeout time.Duration, query
 	probeContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Failure reasons name the canonical endpoint (platformd, agentd or
-	// executord) but never its socket path or the underlying error.
+	// Every endpoint is probed even after another one failed, so one report
+	// shows the state of all three daemons. Failure reasons name the canonical
+	// endpoints (platformd, agentd or executord) but never a socket path or an
+	// underlying error.
 	artifacts := make([]conformance.ArtifactReference, 0, len(endpoints))
+	var failures []endpointFailure
 	for _, endpoint := range endpoints {
-		response, err := query(probeContext, endpoint)
-		if err != nil {
-			return queryFailure(ctx, probeContext, err, endpoint.Name)
+		if probeContext.Err() != nil {
+			// The shared budget is spent; the remaining daemons were not
+			// reached within it.
+			if ctx.Err() != nil {
+				return result(conformance.NotRun, "daemon protocol probe canceled", nil)
+			}
+			failures = append(failures, endpointFailure{conformance.Unavailable, "daemon protocol probe timed out", endpoint.Name})
+			continue
 		}
+		response, err := query(probeContext, endpoint)
 		if ctx.Err() != nil {
 			return result(conformance.NotRun, "daemon protocol probe canceled", nil)
 		}
-		if probeContext.Err() != nil {
-			return result(conformance.Unavailable, "daemon protocol probe timed out: "+endpoint.Name, nil)
+		switch {
+		case err != nil:
+			status, message := classifyQueryFailure(probeContext, err)
+			failures = append(failures, endpointFailure{status, message, endpoint.Name})
+		case probeContext.Err() != nil:
+			failures = append(failures, endpointFailure{conformance.Unavailable, "daemon protocol probe timed out", endpoint.Name})
+		case !validCapabilitiesResponse(endpoint, response):
+			failures = append(failures, endpointFailure{conformance.Fail, "daemon protocol evidence is invalid", endpoint.Name})
+		default:
+			artifacts = append(artifacts, conformance.ArtifactReference{
+				Name:   "uds-" + endpoint.Name + "-protocol-descriptor",
+				Digest: "sha256:" + hex.EncodeToString(response.GetDescriptorDigest().GetValue()),
+			})
 		}
-		if !validCapabilitiesResponse(endpoint, response) {
-			return result(conformance.Fail, "daemon protocol evidence is invalid: "+endpoint.Name, nil)
-		}
-		artifacts = append(artifacts, conformance.ArtifactReference{
-			Name:   "uds-" + endpoint.Name + "-protocol-descriptor",
-			Digest: "sha256:" + hex.EncodeToString(response.GetDescriptorDigest().GetValue()),
-		})
 	}
-	return result(conformance.Pass, "", artifacts)
+	if len(failures) == 0 {
+		return result(conformance.Pass, "", artifacts)
+	}
+	return failureResult(failures)
 }
 
-func queryFailure(parent, bounded context.Context, err error, endpointName string) conformance.Result {
-	if parent.Err() != nil {
-		return result(conformance.NotRun, "daemon protocol probe canceled", nil)
+// endpointFailure is one daemon's outcome when it did not pass.
+type endpointFailure struct {
+	status   conformance.Status
+	message  string
+	endpoint string
+}
+
+// failureResult reports every failing endpoint. Endpoints that failed the same
+// way share one clause, in probe order: "<message>: platformd, agentd; ...".
+// A verification failure of any endpoint makes the result FAIL; otherwise the
+// daemons were only unreachable and the result is UNAVAILABLE.
+func failureResult(failures []endpointFailure) conformance.Result {
+	status := conformance.Unavailable
+	var messages []string
+	endpointsByMessage := make(map[string][]string, len(failures))
+	for _, failure := range failures {
+		if failure.status == conformance.Fail {
+			status = conformance.Fail
+		}
+		if _, seen := endpointsByMessage[failure.message]; !seen {
+			messages = append(messages, failure.message)
+		}
+		endpointsByMessage[failure.message] = append(endpointsByMessage[failure.message], failure.endpoint)
 	}
+	clauses := make([]string, 0, len(messages))
+	for _, message := range messages {
+		clauses = append(clauses, message+": "+strings.Join(endpointsByMessage[message], ", "))
+	}
+	return result(status, strings.Join(clauses, "; "), nil)
+}
+
+func classifyQueryFailure(bounded context.Context, err error) (conformance.Status, string) {
 	if bounded.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-		return result(conformance.Unavailable, "daemon protocol probe timed out: "+endpointName, nil)
+		return conformance.Unavailable, "daemon protocol probe timed out"
 	}
 	if code := connect.CodeOf(err); code != connect.CodeUnknown && code != connect.CodeUnavailable {
-		return result(conformance.Fail, "daemon protocol verification failed: "+endpointName, nil)
+		return conformance.Fail, "daemon protocol verification failed"
 	}
 	if connect.CodeOf(err) == connect.CodeUnavailable || errors.Is(err, os.ErrNotExist) ||
 		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) {
-		return result(conformance.Unavailable, "daemon protocol endpoint is unavailable: "+endpointName, nil)
+		return conformance.Unavailable, "daemon protocol endpoint is unavailable"
 	}
-	return result(conformance.Fail, "daemon protocol verification failed: "+endpointName, nil)
+	return conformance.Fail, "daemon protocol verification failed"
 }
 
 func result(status conformance.Status, reason string, artifacts []conformance.ArtifactReference) conformance.Result {

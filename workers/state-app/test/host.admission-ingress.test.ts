@@ -26,8 +26,10 @@ function payload(): Record<string, NormalizedValue> {
   result.genesisCheckpoint.payloadBytes = new Uint8Array(Buffer.from(result.genesisCheckpoint.payloadBytes.hex, "hex"));
   return result;
 }
+const leasePolicy = { turnLeaseTTLms: 120_000 };
 function environment(executeSessionCommand: (request: unknown) => Promise<unknown>) {
   return {
+    CIRCULUSD_STATE_ADMISSION_POLICY: leasePolicy as unknown,
     CIRCULUSD_STATE_ADMISSION_CURRENT_KEY_ID: fixture.keyId,
     CIRCULUSD_STATE_ADMISSION_CURRENT_KEY: fixture.rootKeyHex,
     CIRCULUSD_STATE_INGRESS_CURRENT_KEY_ID: "reader-1",
@@ -83,6 +85,20 @@ describe("signed public turn admission", () => {
     expect(env.SESSION_CELL.getByName).not.toHaveBeenCalled();
   });
 
+  it("refuses admission when no valid trusted lease policy is configured", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(fixture.request.sentAtUnixMs);
+    const execute = vi.fn(async () => fixture.response);
+    for (const policy of [undefined, { turnLeaseTTLms: 300_001 }, "not json"]) {
+      const env = { ...environment(execute), CIRCULUSD_STATE_ADMISSION_POLICY: policy };
+      const refused = await send(env);
+      expect(refused.response.status).toBe(200);
+      expect(refused.result).toMatchObject({ requestId: fixture.request.requestId,
+        payload: { ok: false, error: { code: "FAILED_PRECONDITION", message: "A required precondition was not satisfied." } } });
+      expect(env.SESSION_CELL.getByName).not.toHaveBeenCalled();
+    }
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it("rejects changed input, checkpoint scope, unsigned extra fields and invalid host outcomes", async () => {
     vi.spyOn(Date, "now").mockReturnValue(fixture.request.sentAtUnixMs);
     const env = environment(async () => ({ ...fixture.response, payload: { ok: true, result: { ...fixture.response.payload.result, outcome: { kind: "turn_enqueued" } } } }));
@@ -111,7 +127,7 @@ describe("signed public turn admission", () => {
     };
     const id = (name: string) => ({ toString: () => name, equals: (other: unknown) => String(other) === name });
     const cell = new SessionCell({ storage, id: id(sessionCellName(fixture.request.tenantId, fixture.request.sessionId)) } as never,
-      { SESSION_CELL: { idFromName: id } } as never, () => fixture.request.sentAtUnixMs);
+      { SESSION_CELL: { idFromName: id }, CIRCULUSD_STATE_ADMISSION_POLICY: leasePolicy } as never, () => fixture.request.sentAtUnixMs);
     const request = (operation: HostRpcOperation, value: unknown) => ({
       protocol: "circulus.v1alpha1", major: 1, minor: 0, schemaDigest: HOST_RPC_CONTRACTS[operation].schemaDigest, requestId: fixture.request.requestId, payload: value,
     });
@@ -138,6 +154,9 @@ describe("signed public turn admission", () => {
     if (!stored.payload.ok) throw new Error("expected admitted Session");
     const state = stored.payload.result as SessionAggregateState;
     expect(state.activeTurn?.inputRef).toBeDefined();
+    // The lease is the trusted policy's, granted at activation, not the caller's.
+    expect(fixture.request.leaseExpiresAt).not.toBe(fixture.request.sentAtUnixMs + leasePolicy.turnLeaseTTLms);
+    expect(state.activeTurn?.leaseExpiresAt).toBe(fixture.request.sentAtUnixMs + leasePolicy.turnLeaseTTLms);
     const blob = await cell.readSessionBlob(request("session.read-blob", { authority, now: fixture.request.sentAtUnixMs, digest: state.activeTurn!.inputRef!.digest }));
     expect(blob.payload.ok).toBe(true);
     if (!blob.payload.ok || blob.payload.result === null) throw new Error("expected admitted input blob");

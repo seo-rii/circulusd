@@ -66,6 +66,11 @@ type nativeClient struct {
 
 var errObservation = errors.New("native conditional observation failed")
 
+// errViolation marks an observation that completed and shows that the store
+// does not enforce conditional writes. Its facts are evidence and are retained;
+// errObservation alone means the observation could not be made.
+var errViolation = errors.New("native conditional writes were not enforced")
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -91,16 +96,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 		fmt.Fprintln(stderr, "UNAVAILABLE: explicit CAS credentials or bounds are invalid")
 		return 2
 	}
-	output, err := reserveOutput(*outputPath)
+	output, release, err := reserveOutput(*outputPath)
 	if err != nil {
 		fmt.Fprintln(stderr, "FAIL: cannot reserve a new private CAS report")
 		return 1
 	}
-	defer output.Close()
+	// An empty or partial report would block the next run, so the reservation
+	// is removed unless complete facts were written.
+	retained := false
+	defer func() { _ = output.Close(); release(retained) }()
 	probeContext, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	facts, err := observe(probeContext, options, cleanupTimeout, rand.Reader)
-	if err != nil {
+	violation := errors.Is(err, errViolation)
+	if err != nil && !violation {
 		// Provider errors may contain signed requests or arbitrary server text.
 		fmt.Fprintln(stderr, "UNAVAILABLE: native conditional responses or safe cleanup could not be verified")
 		return 2
@@ -109,6 +118,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 	encoder.SetIndent("", "  ")
 	if encoder.Encode(facts) != nil || output.Sync() != nil || output.Close() != nil {
 		fmt.Fprintln(stderr, "FAIL: CAS observations could not be retained")
+		return 1
+	}
+	retained = true
+	if violation {
+		if errors.Is(err, errObservation) {
+			fmt.Fprintln(stderr, "FAIL: the store did not enforce conditional writes; observations retained; probe cleanup could not be verified")
+		} else {
+			fmt.Fprintln(stderr, "FAIL: the store did not enforce conditional writes; observations retained")
+		}
 		return 1
 	}
 	fmt.Fprintln(stdout, "Native CAS observations retained; conformance has not been issued.")
@@ -264,6 +282,16 @@ func nativeStatus(err error) uint32 {
 	return 0
 }
 
+// answered reports whether the store gave a definite answer to a conditional
+// request: it accepted it, or it refused it with a client error status.
+func answered(err error) bool {
+	if err == nil {
+		return true
+	}
+	status := nativeStatus(err)
+	return status >= 400 && status < 500
+}
+
 func validETag(value string) bool {
 	if len(value) < 3 || len(value) > 1024 || value[0] != '"' || value[len(value)-1] != '"' || strings.ContainsAny(value[1:len(value)-1], "\"*") {
 		return false
@@ -310,20 +338,28 @@ func observe(ctx context.Context, options objectstore.S3StoreOptions, cleanupTim
 		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
+		// A failed cleanup is reported next to a violation, never instead of it.
+		cleanupFailed := func() {
+			if errors.Is(resultErr, errViolation) {
+				resultErr = errors.Join(errViolation, errObservation)
+			} else {
+				resultErr = errObservation
+			}
+		}
 		etag, data, err := client.get(cleanup, key)
 		if nativeStatus(err) == 404 {
 			return
 		}
 		if err != nil || !owned[string(data)] {
-			resultErr = errObservation
+			cleanupFailed()
 			return
 		}
 		if client.delete(cleanup, key, etag) != nil {
-			resultErr = errObservation
+			cleanupFailed()
 			return
 		}
 		if _, _, err := client.get(cleanup, key); nativeStatus(err) != 404 {
-			resultErr = errObservation
+			cleanupFailed()
 		}
 	}()
 	// A failed transport may still have created our object. Probe for it during
@@ -345,12 +381,19 @@ func observe(ctx context.Context, options objectstore.S3StoreOptions, cleanupTim
 	if err != nil || updatedETag == initialETag {
 		return facts, errObservation
 	}
-	_, err = client.put(ctx, key, initialETag, stale)
-	facts.StaleUpdateStatus = nativeStatus(err)
-	_, err = client.put(ctx, key, "", duplicate)
-	facts.DuplicateCreateStatus = nativeStatus(err)
-	facts.StaleDeleteStatus = nativeStatus(client.delete(ctx, key, initialETag))
+	_, staleErr := client.put(ctx, key, initialETag, stale)
+	facts.StaleUpdateStatus = nativeStatus(staleErr)
+	_, duplicateErr := client.put(ctx, key, "", duplicate)
+	facts.DuplicateCreateStatus = nativeStatus(duplicateErr)
+	deleteErr := client.delete(ctx, key, initialETag)
+	facts.StaleDeleteStatus = nativeStatus(deleteErr)
 	if facts.StaleUpdateStatus != 412 || facts.DuplicateCreateStatus != 412 || facts.StaleDeleteStatus != 412 {
+		// The store answered every request: an accepted write (status 0) or a
+		// rejection other than 412 is an observed fact. A transport failure or
+		// a server error is not.
+		if answered(staleErr) && answered(duplicateErr) && answered(deleteErr) {
+			return facts, errViolation
+		}
 		return facts, errObservation
 	}
 	readETag, readData, err = client.get(ctx, key)
@@ -391,8 +434,12 @@ func observe(ctx context.Context, options objectstore.S3StoreOptions, cleanupTim
 			resultErr = errObservation
 		}
 	}
-	if resultErr != nil || facts.Winners != 1 || facts.PreconditionFailures != 31 {
+	if resultErr != nil {
 		return facts, errObservation
+	}
+	if facts.Winners != 1 || facts.PreconditionFailures != 31 {
+		// Every contender was either accepted or refused with 412.
+		return facts, errViolation
 	}
 	facts.CurrentETag = winner.etag
 	facts.ExpectedDataDigest = dataDigest(winner.data)
@@ -433,22 +480,38 @@ func readPrivateJSON(path string, value any) error {
 	return nil
 }
 
-func reserveOutput(path string) (*os.File, error) {
+// reserveOutput creates the report exclusively. The returned function closes
+// the held parent directory and, unless the report is retained, first removes
+// the reserved file through it.
+func reserveOutput(path string) (*os.File, func(retained bool), error) {
 	if !filepath.IsAbs(path) {
-		return nil, errObservation
+		return nil, nil, errObservation
 	}
 	parent, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, errObservation
+		return nil, nil, errObservation
 	}
-	defer unix.Close(parent)
 	var stat unix.Stat_t
 	if unix.Fstat(parent, &stat) != nil || stat.Uid != uint32(os.Geteuid()) || stat.Mode&0077 != 0 {
-		return nil, errObservation
+		unix.Close(parent)
+		return nil, nil, errObservation
 	}
-	descriptor, err := unix.Openat(parent, filepath.Base(path), unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	name := filepath.Base(path)
+	descriptor, err := unix.Openat(parent, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
-		return nil, errObservation
+		unix.Close(parent)
+		return nil, nil, errObservation
 	}
-	return os.NewFile(uintptr(descriptor), "native-cas-output"), nil
+	file := os.NewFile(uintptr(descriptor), "native-cas-output")
+	var reserved unix.Stat_t
+	reservedErr := unix.Fstat(descriptor, &reserved)
+	release := func(retained bool) {
+		var current unix.Stat_t
+		if !retained && reservedErr == nil && unix.Fstatat(parent, name, &current, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+			current.Dev == reserved.Dev && current.Ino == reserved.Ino {
+			_ = unix.Unlinkat(parent, name, 0)
+		}
+		_ = unix.Close(parent)
+	}
+	return file, release, nil
 }
