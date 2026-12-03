@@ -5528,7 +5528,11 @@ parser가 하나의 값만 받는 항목. 이 값들은 선택지가 아니라 �
 
 - `agent.defaultIsolation.processScope`가 `shared` 또는 `tenant`이면 `agent.shard.cpu`는 양수이고 `agent.shard.recycleOnHeapPressure`는 `true`여야 한다.
 - `execution.allowedBackends`는 중복 없이 1개 이상이며, `executors.<backend>.enabled`가 `true`인 backend 집합과 정확히 같아야 한다. `execution.defaultBackend`는 그 집합에 속한다.
-- `security.turnAuthorityTtl`은 `security.maxTurnWallClock`보다 짧아야 한다. reference state app의 turn lease TTL 상한이 5분이므로(§34) `turnAuthorityTtl`은 5m 이하로 둔다. parser는 아직 이 5분 상한을 검사하지 않으며, 두 값은 state app에 자동으로 전달되지 않는다. state app은 `CIRCULUSD_STATE_ADMISSION_POLICY`의 `turnLeaseTTLms`와 `maxTurnWallClockMs`(생략 시 2시간)를 사용하므로 운영자가 같은 값을 넣는다.
+- `security.turnAuthorityTtl`은 `security.maxTurnWallClock`보다 짧아야 한다. reference state app의 범위(§34)에 맞춰 `turnAuthorityTtl`은 1ms 이상 5m 이하, `maxTurnWallClock`은 24h 이하이며 두 값 모두 millisecond 단위로 나누어떨어져야 한다. 두 값은 state app에 자동으로 전달되지 않는다. state app은 `CIRCULUSD_STATE_ADMISSION_POLICY`의 `turnLeaseTTLms`와 `maxTurnWallClockMs`(생략 시 2시간)를 사용하므로 운영자가 같은 값을 넣는다.
+- 모든 `resourceProfiles.<name>.commandTimeout`은 `security.maxTurnWallClock` 이하다. command는 turn 안에서 실행되므로 turn보다 오래 살 수 없다.
+- `agent.defaultIsolation.outerIsolation`이 `nsjail`, `docker` 또는 `firecracker`이면 같은 이름의 `executors.<backend>.enabled`가 `true`여야 한다.
+- 활성 executor의 binary와 directory 경로(`executors.nsjail.binary`, `environmentRoot`, `cgroupRoot`, `executors.firecracker.*`)는 `/`일 수 없다.
+- `state`의 credential, evidence, trust-roots 파일은 `server.dataDirectory` 또는 그 하위에 둘 수 없다. data directory는 daemon이 쓰고 sandbox에 projection되는 tree를 담는다.
 - `resourceProfiles`와 `agentShardProfiles`는 각각 1개 이상이다. `policy.users.defaultMaximumResourceProfile`은 정의된 resource profile을 가리킨다. `policy.extensions.<id>.minimumResourceProfile`은 정의된 profile이어야 하며 모든 항목이 기본 최대 profile 이하여야 한다.
 - `models.default`는 `models.endpoints`의 key여야 한다.
 - 설치 profile은 활성 backend 집합을 고정한다. `lightweight`는 nsjail만, `docker`는 docker만, `firecracker`는 firecracker만 활성이고 각자가 default backend다. `full`은 default backend가 `docker` 또는 `nsjail`이며, `strictInstall: true`이면 세 backend가 모두 활성이어야 한다. `development`는 nsjail 또는 docker가 활성이고 firecracker는 비활성이다. 위 예시는 `full` profile이다.
