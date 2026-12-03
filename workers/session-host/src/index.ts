@@ -4,6 +4,7 @@ import {
   normalizeStringSet,
   parseDigest,
   parseExternalizedAgentCheckpoint,
+  PI_EXECUTION_CAPACITY,
   rehydrateAgentCheckpoint,
   validateAgentCheckpoint,
   type Digest,
@@ -221,12 +222,18 @@ const DEFAULT_LIMITS: SessionHostLimits = {
   maximumModuleBytes: 8 << 20,
   maximumBundleBytes: 32 << 20,
   maximumAuthorityBytes: 64 << 10,
-  maximumEventBytes: 1 << 20,
+  // At least the Pi execution reply budget (PI_EXECUTION_MAX_REPLY_BYTES). The
+  // host charges 9 bytes per value where the execution RPC charges 16, so any
+  // event the execution proxy delivers also fits this estimate.
+  maximumEventBytes: 2 << 20,
   maximumEphemeralDeliveryMs: 1_000,
   maximumEngineEventWaitMs: 60_000,
   maximumAbortWaitMs: 5_000,
   maximumCheckpointPayloadBytes: 4 << 20,
 };
+
+/** The limits a SessionHost uses for every field its config leaves out. */
+export const DEFAULT_SESSION_HOST_LIMITS: Readonly<SessionHostLimits> = Object.freeze({ ...DEFAULT_LIMITS });
 
 const MAXIMUM_COMPATIBILITY_FLAGS = 256;
 
@@ -323,14 +330,16 @@ function validatedStructuredClone(
     { path: field, value, depth: 0 },
   ];
   const visited = new WeakSet<object>();
-  const maximumNodes = Math.min(maximumBytes, 65_536);
+  // The node and depth budgets are the shared host budgets, so every event the
+  // engine and the execution proxy accept also fits here.
+  const maximumNodes = Math.min(maximumBytes, PI_EXECUTION_CAPACITY.maximumHostNodes);
   let estimatedBytes = 0;
   let nodesVisited = 0;
   while (pending.length > 0) {
     const candidate = pending.pop();
     if (candidate === undefined) continue;
     nodesVisited += 1;
-    if (nodesVisited > maximumNodes || candidate.depth > 128) {
+    if (nodesVisited > maximumNodes || candidate.depth > PI_EXECUTION_CAPACITY.maximumHostDepth) {
       throw new SessionHostError(code, `${field} exceeds its structural budget`);
     }
     if (candidate.value === undefined) {
