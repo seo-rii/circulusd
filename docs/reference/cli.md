@@ -77,10 +77,14 @@ before it dials and again on every connection:
   others, is refused.
 - When the client is given the server UID (`--server-uid`, or
   `--platformd-uid`, `--agentd-uid` and `--executord-uid` for `doctor`), the
-  socket must be owned by that UID. Otherwise the client accepts the observed
-  owner.
+  socket must be owned by that UID. Otherwise the socket must be owned by the
+  client's own UID or by root. A daemon that runs under another UID must be
+  named with its UID flag, or the client refuses its socket.
 - The parent directory must be owned by the socket owner and must not be
   writable by group or others.
+- Every directory above the parent directory, up to `/`, must be owned by
+  root, the socket owner or the client's UID. It must not be writable by group
+  or others unless it has the sticky bit (like `/tmp`).
 - The peer UID from `SO_PEERCRED` must be the socket owner.
 
 UIDs and GIDs are numeric. Each must be a canonical decimal below
@@ -98,7 +102,10 @@ runs as the socket owner or as root. To run `platformd`, `agentd` and
 2. Give each daemon its own socket directory, owned by that daemon's UID, with
    group `990` and mode `0750`. For example `/run/pi-platform/agentd/`. The
    shared `/run/pi-platform/` directory of the default layout cannot be used,
-   because each daemon must own its socket's parent directory.
+   because each daemon must own its socket's parent directory. Keep the
+   directory that holds these per-daemon directories owned by root and not
+   writable by group or others: a client refuses a socket below a directory
+   that a third UID owns.
 3. Start each daemon with `--socket` in its directory, `--socket-group 990`,
    and the peer UIDs it accepts (`--allow-uid`, `--allow-platformd-uid`,
    `--allow-platformctl-uid`).
@@ -355,7 +362,7 @@ platformctl capabilities [--server-role ROLE] [--socket PATH] [--timeout DURATIO
 | `--server-role` | `platformd` | Role the server must authenticate as: `platformd`, `agentd` or `executord`. |
 | `--socket` | the role's socket | Control socket path. Canonical and absolute. Defaults to `/run/pi-platform/platformd.sock`, `/run/pi-platform/agentd.sock` or `/run/pi-platform/executord.sock` for the selected role. |
 | `--timeout` | `30s` | Request timeout. Must be greater than 0 and at most `5m`. |
-| `--server-uid` | none | UID that must own the socket and serve it. Without it, the observed socket owner is accepted. |
+| `--server-uid` | none | UID that must own the socket and serve it. Without it, the socket must be owned by the caller's UID or by root. |
 | `--socket-group` | none | GID the socket may be shared with. Without it, only a `0600` socket is accepted. |
 
 **Server role.** The server must authenticate as the role given by
@@ -398,7 +405,7 @@ platformctl doctor [--config PATH] [--profile NAME] [--release-manifest PATH]
 | `--agentd-socket` | `/run/pi-platform/agentd.sock` | Socket expected to answer as `AGENTD`. |
 | `--executord-socket` | `/run/pi-platform/executord.sock` | Socket expected to answer as `EXECUTORD`. |
 | `--uds-timeout` | `30s` | Total budget for the socket probe. Must be greater than 0 and at most `30s`. |
-| `--platformd-uid`, `--agentd-uid`, `--executord-uid` | none | UID that must own and serve that daemon's socket. Without it, the observed socket owner is accepted. |
+| `--platformd-uid`, `--agentd-uid`, `--executord-uid` | none | UID that must own and serve that daemon's socket. Without it, the socket must be owned by the caller's UID or by root. |
 | `--control-socket-group` | none | GID the three sockets may be shared with. Without it, only `0600` sockets are accepted. |
 
 The three socket paths must be distinct, canonical and absolute, at most 107
@@ -519,8 +526,11 @@ native-storage-cas-observe --config PATH --output PATH
 
 - `0`: observations retained.
 - `2`: usage error, invalid configuration or credentials, or unverifiable
-  provider responses (`UNAVAILABLE`).
-- `1`: the report could not be reserved or written (`FAIL`).
+  provider responses (`UNAVAILABLE`). No report is left behind.
+- `1`: the report could not be reserved or written, or the store answered but
+  did not enforce conditional writes (a stale write accepted, a refusal other
+  than 412, or not exactly one winner among 32 contenders); the facts of such a
+  violation are retained as evidence (`FAIL`).
 
 ## celld-storage-observe
 

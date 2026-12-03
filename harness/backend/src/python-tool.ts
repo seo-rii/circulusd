@@ -56,6 +56,8 @@ export const PYTHON_TIMEOUT_MS = positiveInteger(process.env.CIRCULUSD_TEST_PYTH
 export const PYTHON_OUTPUT_LIMIT = 16 * 1024;
 export const PYTHON_CODE_LIMIT_BYTES = 64 * 1024;
 export const PYTHON_STDIN_LIMIT_BYTES = 256 * 1024;
+/** How long buffered output is still collected after the script itself has exited. */
+export const PYTHON_OUTPUT_DRAIN_MS = 500;
 
 const PROBE_SCRIPT = "import sys; print(sys.version.split()[0]); print(sys.executable)";
 
@@ -458,8 +460,16 @@ function spawnCollect(
       settle();
       reject(error);
     });
-    child.on("close", (exitCode, signal) => {
+    let finished = false;
+    let drain: NodeJS.Timeout | undefined;
+    const finish = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(drain);
       settle();
+      // A descendant may still hold the pipes; stop reading so nothing keeps them (or the event loop) alive.
+      child.stdout.destroy();
+      child.stderr.destroy();
       resolve({
         stdout: stdout.finish(),
         stderr: stderr.finish(),
@@ -469,7 +479,19 @@ function spawnCollect(
         cancelled,
         durationMs: Date.now() - started,
       });
+    };
+    // 'close' waits for every holder of the output pipes. A descendant that
+    // left the process group (start_new_session, setsid) survives killTree and
+    // can hold them for as long as it lives, so the script's own exit plus a
+    // short drain window ends the call. A descendant still in the group would
+    // otherwise outlive the call, so the group is killed before it ends.
+    child.on("exit", (exitCode, signal) => {
+      drain = setTimeout(() => {
+        killTree(child);
+        finish(exitCode, signal);
+      }, PYTHON_OUTPUT_DRAIN_MS);
     });
+    child.on("close", finish);
     // EPIPE when the script exits without reading stdin is not an error.
     child.stdin.on("error", () => {});
     child.stdin.end(options.stdin);
