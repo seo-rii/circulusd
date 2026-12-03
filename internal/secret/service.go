@@ -372,16 +372,6 @@ func (service *Service) UseSandbox(
 	if request.Handle.exposure != ExposureSandboxEnv && request.Handle.exposure != ExposureSandboxFile {
 		return SandboxCleanupReceipt{}, ErrExposureDenied
 	}
-	recordIdentity := Record{
-		TenantID: request.Access.TenantID, SecretID: request.Handle.secretID,
-		Version: request.Handle.version, Exposure: request.Handle.exposure,
-		DestroySandboxAfterUse: request.Handle.destroySandboxAfterUse,
-	}
-	if err := service.appendAudit(
-		ctx, recordIdentity, request.Access, OperationSandboxUse, request.InvocationID,
-	); err != nil {
-		return SandboxCleanupReceipt{}, withContextCause(ctx, err)
-	}
 	digest := sha256.Sum256([]byte(fmt.Sprintf(
 		"circulusd.sandbox-secret-cache.v3\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%t",
 		request.BaseCacheKey, request.Access.TenantID, request.Access.SubjectID,
@@ -452,6 +442,20 @@ func (service *Service) UseSandbox(
 			service.markUseForRecovery(ctx, lease, recovery)
 		}
 	}()
+	// The use is audited once it is admitted and reserved, so a refused use
+	// leaves no audit record, and before the sandbox prepares the exposure,
+	// so the record is durable before any raw secret can reach the sandbox.
+	recordIdentity := Record{
+		TenantID: request.Access.TenantID, SecretID: request.Handle.secretID,
+		Version: request.Handle.version, Exposure: request.Handle.exposure,
+		DestroySandboxAfterUse: request.Handle.destroySandboxAfterUse,
+	}
+	if err := service.appendAudit(
+		ctx, recordIdentity, request.Access, OperationSandboxUse, request.InvocationID,
+	); err != nil {
+		releaseLease = true
+		return SandboxCleanupReceipt{}, withContextCause(ctx, err)
+	}
 	var record Record
 	var material CredentialMaterial
 	defer func() {
