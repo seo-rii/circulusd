@@ -1,3 +1,5 @@
+//go:build linux
+
 // objectstore-qualify checks native S3 conditional-write behavior in one
 // explicitly configured existing bucket. It creates only a random .doctor
 // probe object and conditionally removes that object. It never provisions a

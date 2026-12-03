@@ -13,8 +13,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"syscall"
-	"time"
 
 	"github.com/hancomac/circulusd/internal/canonical"
 )
@@ -257,37 +255,11 @@ func (store *FileStore) withKeyLock(ctx context.Context, bucket Bucket, key stri
 	if err := acquireExclusiveLock(ctx, file); err != nil {
 		return err
 	}
-	defer syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	defer releaseExclusiveLock(file)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return operation()
-}
-
-// acquireExclusiveLock takes an exclusive advisory lock on file while honoring
-// the caller's context. flock(2) blocks on a conflicting lock unless LOCK_NB is
-// set, so a blocking LOCK_EX would ignore ctx for the entire wait — a request
-// deadline could not interrupt a contended key. Instead poll with a
-// non-blocking flock and wait for the lock or ctx between attempts.
-func acquireExclusiveLock(ctx context.Context, file *os.File) error {
-	const pollInterval = 2 * time.Millisecond
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) {
-			return fmt.Errorf("lock object: %w", err)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(pollInterval):
-		}
-	}
 }
 
 // ensureParentDirectories creates each missing directory in the object's parent

@@ -1,3 +1,5 @@
+//go:build linux
+
 // native-owner-observe controls an explicitly selected local S3 relay and
 // records one authenticated pending write. It does not issue qualification
 // evidence or start, signal, or stop any native owner process.
