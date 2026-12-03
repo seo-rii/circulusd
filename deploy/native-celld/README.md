@@ -126,5 +126,15 @@ configuration. Git runs without inherited `GIT_*` settings, replace objects or
 a configured work tree. Cargo does not inherit `CARGO_*`, `RUSTFLAGS`,
 `RUSTC*` or `RUSTDOC*` settings, except network-only `CARGO_NET_*` and
 `CARGO_HTTP_*`. A successful build
+`circulusd-native-source.json`. Cargo inherits only a fixed list of variables:
+`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`,
+`TERM`, `RUSTUP_HOME`, the proxy and CA variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+`NO_PROXY`, `ALL_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) and network-only
+`CARGO_NET_*` and `CARGO_HTTP_*`. Compiler, linker and toolchain settings such
+as `CC`, `CFLAGS`, `RUSTFLAGS`, `RUSTUP_TOOLCHAIN` or `RUSTY_V8_ARCHIVE` do not
+pass. If the build host needs another variable, name it with
+`--pass-environment NAME` (repeatable; Cargo, rustc and `RUSTY_V8_*` settings
+are refused). The provenance lists the names that were inherited as
+`inheritedEnvironment`. A successful build
 retains a mode `0700` executable and mode `0600` provenance, without claiming
 qualification. The final status JSON is the authoritative process result.
