@@ -102,7 +102,9 @@ export function brokerPublicError(value: unknown): void {
 
 const base = ["snapshot", "operationKey"];
 const effectBase = [...base, "key", "operationDigest"];
-const operationFields: Readonly<Record<string, readonly string[]>> = {
+// The body fields of each broker operation. The broker ingress admits only
+// these bodies, and parseSessionBrokerRequest checks them again in the cell.
+export const SESSION_BROKER_BODY_FIELDS = Object.freeze({
   "read-turn": [],
   "lookup-operation": ["kind", "operationKey", "operationDigest"],
   "acquire-step": [...base, "nowUnixMs", "budget"],
@@ -117,7 +119,8 @@ const operationFields: Readonly<Record<string, readonly string[]>> = {
   "renew-lease": ["turnId", "fence", "operationKey", "nowUnixMs"],
   "request-abort": ["turnId", "operationKey", "abortReason"],
   "finalize-abort": ["turnId", "operationKey"],
-};
+} as const satisfies Readonly<Record<string, readonly string[]>>);
+const operationFields: Readonly<Record<string, readonly string[]>> = SESSION_BROKER_BODY_FIELDS;
 
 export function isSessionBrokerTurnControl(operation: string): operation is "renew-lease" | "request-abort" | "finalize-abort" {
   return operation === "renew-lease" || operation === "request-abort" || operation === "finalize-abort";
@@ -155,6 +158,12 @@ export function parseSessionBrokerRequest(value: unknown): SessionBrokerRequest 
   if (request.operation === "settle-recovery" && !["failed", "interrupted_unknown"].includes(body.kind as string)) {
     sessionError("INVALID_ARGUMENT", "unknown recovery settlement kind");
   }
+  // The core settle_effect command validates the settlement's fields; the
+  // broker reads its kind first, so it must at least be an object.
+  if (request.operation === "settle" && (body.settlement === null || typeof body.settlement !== "object" || Array.isArray(body.settlement))) {
+    sessionError("INVALID_ARGUMENT", "settlement must be an object");
+  }
+  if (request.operation === "settle-recovery" && body.error === null) sessionError("INVALID_ARGUMENT", "a recovery settlement requires its public error");
   return structuredClone(value) as SessionBrokerRequest;
 }
 

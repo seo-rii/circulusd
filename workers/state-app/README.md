@@ -14,7 +14,7 @@ deployed to celld. The Worker entry is `src/host/worker.ts`, and
   Workspace aggregates. `src/control/` holds the user, extension-state,
   capability-generation and audit aggregates.
 - **`src/host/`** contains the Durable Object classes, the transactional
-  aggregate kernel, history storage and the 20 host RPC operations
+  aggregate kernel, history storage and the 21 host RPC operations
   (`src/host/rpc.ts`). It also contains the authenticated HTTP ingress
   (`src/host/ingress.ts`), which handles these paths:
   - `/circulusd/state/v1/session-events:read`
@@ -50,10 +50,11 @@ deployed to celld. The Worker entry is `src/host/worker.ts`, and
 - **Fixtures.** Both sides read the shared fixtures in
   `packages/protocol-types/fixtures/state-app-*.json`.
 - **Schema digests.** Each host RPC operation has a `schemaDigest`, derived by
-  `scripts/generate-rpc-digests.mjs` from the files in its
-  `SCHEMA_SOURCE_FILES` list. `test/host.rpc.test.ts` checks the digests
+  `scripts/generate-rpc-digests.mjs` from `SCHEMA_SOURCE_FILES`, every module
+  that `src/host/cells.ts` imports directly or indirectly (protocol-types
+  included). `test/host.rpc.test.ts` checks the digests
   against `src/host/rpc.ts`, and other tests, Go constants and fixtures also
-  pin them. Editing any listed source changes every digest; run
+  pin them. Editing any of those sources changes every digest; run
   `update:rpc-digests` to rewrite every pinned copy and fixture MAC, and
   `check:rpc-digests` to confirm they are current.
 

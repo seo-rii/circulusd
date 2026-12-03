@@ -58,6 +58,12 @@ const (
 	logicalDigestDomain = "circulusd.sandboxrpc.operation.v1\x00"
 	nonceProofDomain    = "circulusd.sandboxrpc.HandshakeNonce.v1\x00"
 	processIDDomain     = "circulusd.sandboxrpc.ProcessID.v1\x00"
+
+	// processCapability is the capability the handshake and GetCapabilities
+	// report. Its processContainmentAttribute names the kill domain sandboxd
+	// gives each process: "cgroup" or "process-group".
+	processCapability           = "sandbox.process"
+	processContainmentAttribute = "process_containment"
 )
 
 func protocolVersion() *v1.ProtocolVersion {

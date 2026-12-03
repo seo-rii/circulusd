@@ -34,13 +34,13 @@ const (
 	ingressSchemaDigest = "sha256:6365dfa4e6e73b349508a46688cfcaacdeacece11cd11ed2d7f3e40af49ad3ee"
 
 	hostProtocol     = "circulus.v1alpha1"
-	hostSchemaDigest = "sha256:3690f60ba745ccd74d4890ff4404e850d11664e90daed9f1a54255c008746891"
+	hostSchemaDigest = "sha256:da597caefac7c411c9a664b4f2bee941dd1e2d3dd3d414adfd9ea0cb5013dae1"
 
 	dispatchStartIngressPath         = "/circulusd/state/v1/session-dispatch-start:claim"
 	dispatchStartIngressContentType  = "application/vnd.circulusd.state-dispatch-start-ingress+cbor"
 	dispatchStartIngressProtocol     = "circulus.state-dispatch-start-ingress.v1alpha1"
 	dispatchStartIngressSchemaDigest = "sha256:a86295cc9ad723e50c8729318e4ec4994faa7b4c64c30a718696de8fa6edc724"
-	dispatchStartHostSchemaDigest    = "sha256:0d14c708ff2b84d3b6b160aea4249019094c4b21a81521d4d96fc1ce235e86f8"
+	dispatchStartHostSchemaDigest    = "sha256:ba8c4a0a0a178759ebe9bb139266295e31d00e0181b4b16525b768c1506abb98"
 	dispatchStartRequestMACDomain    = "circulusd.state-dispatch-start-ingress.request.v1"
 	dispatchStartResponseMACDomain   = "circulusd.state-dispatch-start-ingress.response.v1"
 
@@ -871,6 +871,13 @@ func (client *Client) invokeAuthenticatedIngress(
 	contentTypes := response.Header.Values("Content-Type")
 	keyIDs := response.Header.Values(keyIDHeader)
 	signatures := response.Header.Values(signatureHeader)
+	// The state app signs every answer, failures included. A server error
+	// without any signature header comes from something in front of it (a
+	// load balancer, a proxy, the platform) and says nothing about the
+	// request's outcome, like a lost connection; it is not a forged reply.
+	if response.StatusCode >= http.StatusInternalServerError && len(keyIDs) == 0 && len(signatures) == 0 {
+		return nil, fmt.Errorf("%w: unsigned HTTP %d", ErrTransport, response.StatusCode)
+	}
 	_, hasContentEncoding := response.Header[http.CanonicalHeaderKey("Content-Encoding")]
 	if len(contentTypes) != 1 || contentTypes[0] != contract.contentType ||
 		len(keyIDs) != 1 || keyIDs[0] != keyID ||
@@ -918,6 +925,11 @@ func (client *Client) invokeAuthenticatedIngress(
 	}
 	wantSignature := keyedDigest(responseKey[:], responseFrame)
 	if !hmac.Equal(receivedSignature, wantSignature[:]) {
+		if undecodableRequestRejection(contract, keyID, responseKey, requestDigest, response.StatusCode, contentTypes[0], body, receivedSignature) {
+			return nil, fmt.Errorf("%w: %w", ErrRequestNotDecoded, &RemoteError{
+				Code: "INVALID_ARGUMENT", Message: safeHostErrorMessages["INVALID_ARGUMENT"], Status: response.StatusCode,
+			})
+		}
 		return nil, ErrUnauthenticatedResponse
 	}
 

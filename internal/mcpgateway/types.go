@@ -33,6 +33,7 @@ var (
 	ErrAuthorizationMismatch = errors.New("mcp gateway: tool authorization permit mismatch")
 	ErrInvocationConflict    = errors.New("mcp gateway: invocation reused with different request")
 	ErrInvocationNotFound    = errors.New("mcp gateway: invocation not found")
+	ErrInvocationRetired     = errors.New("mcp gateway: invocation was retired and cannot be provisioned again")
 	ErrEffectInFlight        = errors.New("mcp gateway: another effect is active for the turn")
 	ErrInvalidTransition     = errors.New("mcp gateway: invalid state transition")
 	ErrConcurrentTransition  = errors.New("mcp gateway: stale effect revision")

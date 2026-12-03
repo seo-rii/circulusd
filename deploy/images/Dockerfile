@@ -25,7 +25,7 @@ ARG RUNTIME_BASE=busybox:1.37
 
 FROM golang:${GO_VERSION}-bookworm AS build
 # The daemons need no cgo (they use golang.org/x/sys, not cgo); build static.
-# GOWORK=off so the single-module go.work does not alter module resolution.
+# GOWORK=off so a go.work file in the build context cannot alter module resolution.
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-mod=readonly
 WORKDIR /src
 COPY go.mod go.sum ./

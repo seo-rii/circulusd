@@ -164,9 +164,6 @@ func (store *AccountStore) CommitLoginAttempt(ctx context.Context, username stri
 			return false, auth.ErrAccountVersionConflict
 		}
 		current := state.accounts[index]
-		if event.At.Before(state.creationTimes[username]) {
-			return false, auth.ErrAuthenticationClock
-		}
 		if current.Version != version {
 			return false, auth.ErrAccountVersionConflict
 		}
@@ -294,7 +291,7 @@ func (store *AccountStore) transactWith(ctx context.Context, growth bool, apply 
 		if err != nil {
 			return err
 		}
-		changed, err := apply(tx, state, store.now().UTC())
+		changed, err := apply(tx, state, state.chain.clampNow(store.now().UTC()))
 		if err != nil {
 			return err
 		}
@@ -321,11 +318,13 @@ func (store *AccountStore) transactWith(ctx context.Context, growth bool, apply 
 }
 
 // objectTransaction runs one callback on objectID and confirms the exact
-// commit token's durability before returning.
+// commit token's durability before returning. A storage may re-invoke the
+// callback; only its last invocation must have completed.
 func (store *AccountStore) objectTransaction(ctx context.Context, objectID string, callback func(celld.Transaction) error) error {
-	started, completed := 0, 0
+	started, complete := 0, false
 	token, err := store.source.Transaction(ctx, objectID, func(tx celld.Transaction) error {
 		started++
+		complete = false
 		if nilInterface(tx) {
 			return ErrUnavailable
 		}
@@ -335,13 +334,13 @@ func (store *AccountStore) objectTransaction(ctx context.Context, objectID strin
 		if err := callback(tx); err != nil {
 			return err
 		}
-		completed++
+		complete = true
 		return nil
 	})
 	if err != nil {
 		return store.safeError(ctx, err)
 	}
-	if started == 0 || started != completed || token.ObjectID != objectID || token.Revision == 0 {
+	if started == 0 || !complete || token.ObjectID != objectID || token.Revision == 0 {
 		return ErrUnavailable
 	}
 	if err := ctx.Err(); err != nil {

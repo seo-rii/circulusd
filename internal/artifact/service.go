@@ -101,7 +101,7 @@ func NewService(config Config) (*Service, error) {
 	}, nil
 }
 
-func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateRequest) (ArtifactRef, error) {
+func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateRequest) (_ ArtifactRef, resultErr error) {
 	if err := validateAccess(request.Access); err != nil {
 		return ArtifactRef{}, err
 	}
@@ -206,7 +206,13 @@ func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateR
 	defer func() {
 		if cancelRecovery != nil {
 			cancelRecovery()
-			<-recoveryHeartbeatDone
+			// A failed heartbeat cancels the recovery work, which then fails
+			// with context.Canceled although the caller canceled nothing.
+			// Report the heartbeat failure instead.
+			heartbeatErr := <-recoveryHeartbeatDone
+			if heartbeatErr != nil && resultErr != nil && ctx.Err() == nil && errors.Is(resultErr, context.Canceled) {
+				resultErr = fmt.Errorf("heartbeat artifact invocation: %w", heartbeatErr)
+			}
 		}
 	}()
 	if found {
@@ -472,8 +478,14 @@ func (service *Service) Open(ctx context.Context, request OpenRequest) (OpenedAr
 		return OpenedArtifact{}, ErrStorageCorruption
 	}
 	object, err := service.blobs.Get(ctx, record.ObjectKey)
+	if errors.Is(err, ErrBlobNotFound) {
+		// An active record whose object is gone is lost data.
+		return OpenedArtifact{}, fmt.Errorf("%w: artifact object is missing", ErrStorageCorruption)
+	}
 	if err != nil {
-		return OpenedArtifact{}, fmt.Errorf("%w: load artifact object", ErrStorageCorruption)
+		// A cancellation or an unreachable store says nothing about the
+		// stored bytes; report it as it is so the caller can retry.
+		return OpenedArtifact{}, fmt.Errorf("load artifact object: %w", err)
 	}
 	if object.Key != record.ObjectKey || object.Version == "" || object.Digest != record.ContentDigest || int64(len(object.Data)) != record.Size ||
 		!validDigest(object.Digest) || digestBytes(object.Data) != object.Digest {
@@ -704,7 +716,13 @@ func (service *Service) CollectGarbage(ctx context.Context) (GCResult, error) {
 	if heartbeatErr != nil {
 		workErrors = append(workErrors, heartbeatErr)
 	}
-	if releaseErr := service.repository.ReleaseGC(ctx, lease, checkpoint); releaseErr != nil {
+	// Release the lease even when the caller's context ended the work early:
+	// otherwise the next collector waits for the lease to expire and the
+	// progress recorded in checkpoint is lost. A release after the lease
+	// expired is pointless, so the lease duration bounds it.
+	releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), service.gcLeaseDuration)
+	defer cancelRelease()
+	if releaseErr := service.repository.ReleaseGC(releaseCtx, lease, checkpoint); releaseErr != nil {
 		workErrors = append(workErrors, releaseErr)
 	}
 	return result, errors.Join(workErrors...)

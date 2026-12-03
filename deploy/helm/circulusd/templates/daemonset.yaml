@@ -1,7 +1,10 @@
 {{- include "circulusd.validateProfile" . -}}
 {{- $sockDir := .Values.socketDir -}}
-{{- $uid := .Values.runAsUser -}}
-{{- $peer := .Values.controlPeerUID -}}
+{{- /* Values files decode numbers as floats, which print as 1e+06 from one
+million up; int64 keeps every UID/GID a plain integer. */}}
+{{- $uid := int64 .Values.runAsUser -}}
+{{- $gid := int64 .Values.runAsGroup -}}
+{{- $peer := int64 .Values.controlPeerUID -}}
 {{- $img := include "circulusd.image" . -}}
 {{- $devProfile := eq .Values.profile "development-reference" -}}
 {{- $cpSock := printf "%s/%s" $sockDir (ternary "platformd-dev.sock" "platformd.sock" $devProfile) -}}
@@ -44,9 +47,12 @@ spec:
       hostNetwork: false
       terminationGracePeriodSeconds: 30
       securityContext:
+        {{- if or (hasKey .Values.podSecurityContext "runAsUser") (hasKey .Values.podSecurityContext "runAsGroup") }}
+        {{- fail "set runAsUser and runAsGroup at the top level of the values, not in podSecurityContext" }}
+        {{- end }}
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
         runAsUser: {{ $uid }}
-        runAsGroup: {{ .Values.runAsGroup }}
+        runAsGroup: {{ $gid }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -73,7 +79,7 @@ spec:
             - "circulusd"
             - {{ $sockDir | quote }}
             - {{ $uid | quote }}
-            - {{ .Values.runAsGroup | quote }}
+            - {{ $gid | quote }}
           securityContext:
             runAsUser: 0
             runAsGroup: 0
@@ -157,8 +163,8 @@ spec:
             - "circulusd"
             - {{ $agentdSock | quote }}
             - {{ $peer | quote }}
-            {{- with .Values.daemons.agentd.extraArgs }}
-            {{- toYaml . | nindent 12 }}
+            {{- range .Values.daemons.agentd.extraArgs }}
+            - {{ . | quote }}
             {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
@@ -189,8 +195,8 @@ spec:
             - "circulusd"
             - {{ $executordSock | quote }}
             - {{ $peer | quote }}
-            {{- with .Values.daemons.executord.extraArgs }}
-            {{- toYaml . | nindent 12 }}
+            {{- range .Values.daemons.executord.extraArgs }}
+            - {{ . | quote }}
             {{- end }}
           securityContext:
             {{- if .Values.privilege.executord.privileged }}

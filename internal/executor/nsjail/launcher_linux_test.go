@@ -772,6 +772,13 @@ type launcherFixture struct {
 
 func newLauncherFixture(t *testing.T) launcherFixture {
 	t.Helper()
+	return newLauncherFixtureWithCgroupRoot(t, "")
+}
+
+// newLauncherFixtureWithCgroupRoot uses cgroupRoot as the planner's cgroup
+// root, or a private temporary directory when it is empty.
+func newLauncherFixtureWithCgroupRoot(t *testing.T, cgroupRoot string) launcherFixture {
+	t.Helper()
 	base, err := os.MkdirTemp("/tmp", "n")
 	if err != nil {
 		t.Fatalf("MkdirTemp() error = %v", err)
@@ -783,9 +790,13 @@ func newLauncherFixture(t *testing.T) launcherFixture {
 	})
 	environmentRoot := filepath.Join(base, "environments")
 	sandboxRoot := filepath.Join(base, "sandboxes")
-	cgroupRoot := filepath.Join(base, "cgroup")
+	privateDirectories := []string{environmentRoot, sandboxRoot}
+	if cgroupRoot == "" {
+		cgroupRoot = filepath.Join(base, "cgroup")
+		privateDirectories = append(privateDirectories, cgroupRoot)
+	}
 	binaryPath := filepath.Join(base, "nsjail")
-	for _, directory := range []string{environmentRoot, sandboxRoot, cgroupRoot} {
+	for _, directory := range privateDirectories {
 		if err := os.Mkdir(directory, 0o700); err != nil {
 			t.Fatal(err)
 		}

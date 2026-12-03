@@ -84,6 +84,19 @@ func Encode(checkpoint Checkpoint) ([]byte, error) {
 // the caller's pinned public key. A decoded checkpoint attests its historical
 // snapshot; it never proves that a later live head or credential is unchanged.
 func Decode(encoded []byte, publicKey ed25519.PublicKey) (Checkpoint, error) {
+	checkpoint, err := decodeFrame(encoded)
+	if err != nil {
+		return Checkpoint{}, err
+	}
+	if err := Verify(checkpoint, publicKey); err != nil {
+		return Checkpoint{}, err
+	}
+	return checkpoint, nil
+}
+
+// decodeFrame parses a bounded canonical checkpoint frame without verifying
+// its signature.
+func decodeFrame(encoded []byte) (Checkpoint, error) {
 	value, err := canonical.Decode(encoded, checkpointOptions())
 	if err != nil {
 		return Checkpoint{}, ErrInvalidCheckpoint
@@ -104,9 +117,6 @@ func Decode(encoded []byte, publicKey ed25519.PublicKey) (Checkpoint, error) {
 	}
 	checkpoint := Checkpoint{Claims: claims, Signature: bytes.Clone(signature)}
 	copy(checkpoint.SigningDigest[:], digest)
-	if err := Verify(checkpoint, publicKey); err != nil {
-		return Checkpoint{}, err
-	}
 	return checkpoint, nil
 }
 

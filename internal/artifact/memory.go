@@ -267,29 +267,6 @@ func (repository *MemoryRepository) TombstoneArtifact(ctx context.Context, artif
 	return cloneArtifactRecord(record), true, nil
 }
 
-func (repository *MemoryRepository) TombstoneExpired(ctx context.Context, now time.Time) (int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	repository.mu.Lock()
-	defer repository.mu.Unlock()
-	count := 0
-	instant := now.UTC()
-	for artifactID, record := range repository.artifacts {
-		if record.State != ArtifactActive || instant.Before(record.RetainUntil) {
-			continue
-		}
-		record.State = ArtifactTombstoned
-		record.TombstonedAt = &instant
-		repository.artifacts[artifactID] = record
-		repository.used[record.TenantID] -= record.Size
-		repository.activeByObject[record.ObjectKey]--
-		repository.recordTombstoneLocked(record.ObjectKey, instant)
-		count++
-	}
-	return count, nil
-}
-
 func (repository *MemoryRepository) TombstoneExpiredPage(ctx context.Context, lease GCLease, now time.Time, after string, limit int) (int, string, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, "", false, err
@@ -329,27 +306,6 @@ func (repository *MemoryRepository) recordTombstoneLocked(objectKey string, inst
 	if latest, found := repository.latestTombstoneByObject[objectKey]; !found || instant.After(latest) {
 		repository.latestTombstoneByObject[objectKey] = instant
 	}
-}
-
-func (repository *MemoryRepository) AbandonInflight(ctx context.Context, startedBefore time.Time) (int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	repository.mu.Lock()
-	defer repository.mu.Unlock()
-	count := 0
-	for invocationID, record := range repository.invocations {
-		if record.State != InvocationInflight || record.StartedAt.After(startedBefore) {
-			continue
-		}
-		record.State = InvocationAbandoned
-		record.Generation++
-		repository.invocations[invocationID] = record
-		repository.reserved[record.TenantID] -= record.Size
-		repository.inflightByObject[record.ObjectKey]--
-		count++
-	}
-	return count, nil
 }
 
 func (repository *MemoryRepository) AbandonInflightPage(ctx context.Context, lease GCLease, heartbeatBefore time.Time, after string, limit int) (int, string, bool, error) {
@@ -564,36 +520,6 @@ func (repository *MemoryRepository) ClaimSweepLeased(ctx context.Context, lease 
 	return claim, true, nil
 }
 
-func (repository *MemoryRepository) FinishSweep(ctx context.Context, claim SweepClaim, deleted bool, now time.Time) (int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	repository.mu.Lock()
-	defer repository.mu.Unlock()
-	current, found := repository.sweeps[claim.ObjectKey]
-	if !found || current.claim != claim {
-		return 0, ErrRepositoryConflict
-	}
-	if !deleted {
-		return 0, nil
-	}
-	repository.removeSweepLocked(current)
-	count := 0
-	instant := now.UTC()
-	for _, artifactID := range repository.artifactIDsByObject[claim.ObjectKey] {
-		record := repository.artifacts[artifactID]
-		if record.State != ArtifactTombstoned {
-			continue
-		}
-		record.State = ArtifactPurged
-		record.PurgedAt = &instant
-		repository.artifacts[artifactID] = record
-		count++
-	}
-	delete(repository.latestTombstoneByObject, claim.ObjectKey)
-	return count, nil
-}
-
 func (repository *MemoryRepository) RetireSweepLeased(ctx context.Context, lease GCLease, claim SweepClaim) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -778,23 +704,6 @@ func (store *MemoryBlobStore) Head(ctx context.Context, key string) (BlobInfo, e
 		Key: object.Key, Version: object.Version, Digest: object.Digest,
 		Size: int64(len(object.Data)), CreatedAt: object.CreatedAt,
 	}, nil
-}
-
-func (store *MemoryBlobStore) List(ctx context.Context) ([]BlobInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	store.mu.RLock()
-	objects := make([]BlobInfo, 0, len(store.objects))
-	for _, object := range store.objects {
-		objects = append(objects, BlobInfo{
-			Key: object.Key, Version: object.Version, Digest: object.Digest,
-			Size: int64(len(object.Data)), CreatedAt: object.CreatedAt,
-		})
-	}
-	store.mu.RUnlock()
-	sort.Slice(objects, func(left, right int) bool { return objects[left].Key < objects[right].Key })
-	return objects, nil
 }
 
 func (store *MemoryBlobStore) ListPage(ctx context.Context, request BlobListRequest) (BlobListPage, error) {

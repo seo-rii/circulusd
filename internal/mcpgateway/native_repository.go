@@ -23,6 +23,10 @@ type NativeRepositoryConfig struct {
 	// SettledRetention is how long a settled invocation stays readable after
 	// its last grant expired. Zero selects one hour; at most seven days.
 	SettledRetention time.Duration
+	// UnsettledRetention is how long an invocation without a settled outcome
+	// keeps its records after its last grant expired, before it is retired.
+	// Zero selects 24 hours; at most thirty days.
+	UnsettledRetention time.Duration
 }
 
 func (NativeRepositoryConfig) String() string   { return "native-mcp-repository-config<redacted>" }
@@ -39,6 +43,7 @@ type nativeRepositorySource interface {
 // permit, effect and outbox row requires the exact native commit's barrier.
 type NativeRepository struct {
 	source         nativeRepositorySource
+	encoded        nativeEncodedMemo
 	binding        dependency.Binding
 	descriptor     dependency.Descriptor
 	check          func() error
@@ -46,8 +51,11 @@ type NativeRepository struct {
 	maximumRecords int
 	maximumBytes   int
 	retention      time.Duration
-	now            func() time.Time
-	factory        *NativeFactory
+	// unsettledRetention ends the retention of an invocation whose outcome
+	// was never settled.
+	unsettledRetention time.Duration
+	now                func() time.Time
+	factory            *NativeFactory
 }
 
 func (*NativeRepository) String() string   { return "native-mcp-repository<redacted>" }
@@ -63,7 +71,8 @@ func NewNativeRepository(config NativeRepositoryConfig) (*NativeRepository, erro
 	if err != nil || source == nil {
 		return nil, dependency.ErrUnverifiedDependency
 	}
-	if config.SettledRetention < 0 || config.SettledRetention > maximumNativeSettledRetention {
+	if config.SettledRetention < 0 || config.SettledRetention > maximumNativeSettledRetention ||
+		config.UnsettledRetention < 0 || config.UnsettledRetention > maximumNativeUnsettledRetention {
 		return nil, ErrInvalidConfiguration
 	}
 	repository, err := newNativeRepository(source, config.Source, func() error {
@@ -75,6 +84,9 @@ func NewNativeRepository(config NativeRepositoryConfig) (*NativeRepository, erro
 	}
 	if config.SettledRetention != 0 {
 		repository.retention = config.SettledRetention
+	}
+	if config.UnsettledRetention != 0 {
+		repository.unsettledRetention = config.UnsettledRetention
 	}
 	return repository, nil
 }
@@ -90,7 +102,8 @@ func newNativeRepository(source nativeRepositorySource, binding dependency.Bindi
 		return nil, err
 	}
 	return &NativeRepository{source: source, binding: binding, descriptor: descriptor, check: check, objectID: objectID,
-		maximumRecords: records, maximumBytes: maximumBytes, retention: defaultNativeSettledRetention, now: now}, nil
+		maximumRecords: records, maximumBytes: maximumBytes, retention: defaultNativeSettledRetention,
+		unsettledRetention: defaultNativeUnsettledRetention, now: now}, nil
 }
 
 func (repository *NativeRepository) ready(ctx context.Context) error {
@@ -132,7 +145,7 @@ func nativeRepositoryError(ctx context.Context, err error) error {
 	}
 	for _, allowed := range []error{ErrInvalidRequest, ErrInvocationNotFound, ErrInvocationConflict, ErrConcurrentTransition,
 		ErrStaleAuthority, ErrAuthorityMismatch, ErrAuthorizationMismatch, ErrToolNotAllowed, ErrAuditUnavailable,
-		ErrEffectInFlight, ErrInvalidTransition, ErrDispatchNotDurable, ErrServerRequestDenied} {
+		ErrEffectInFlight, ErrInvalidTransition, ErrDispatchNotDurable, ErrServerRequestDenied, ErrInvocationRetired} {
 		if errors.Is(err, allowed) {
 			return allowed
 		}
@@ -159,7 +172,7 @@ func nativeStateOperation[T any](ctx context.Context, repository *NativeReposito
 		if err != nil || len(encoded) > repository.maximumBytes {
 			return ErrStoreUnavailable
 		}
-		working, err := decodeNativeState(encoded, repository.objectID, repository.maximumRecords, repository.maximumBytes)
+		working, err := repository.decodeState(encoded)
 		if err != nil {
 			return ErrStoreUnavailable
 		}
@@ -174,6 +187,7 @@ func nativeStateOperation[T any](ctx context.Context, repository *NativeReposito
 		if err != nil {
 			return ErrStoreUnavailable
 		}
+		repository.encoded.remember(next)
 		if !bytes.Equal(encoded, next) {
 			if err := transaction.WriteState(next); err != nil {
 				return ErrStoreUnavailable

@@ -964,7 +964,6 @@ func (launcher *WorkerdProcessLauncher) runLaunch(pending *workerdPendingLaunch)
 		})
 	}()
 	readinessSucceeded := false
-	earlyExit := false
 	select {
 	case probeErr := <-probeResult:
 		if probeErr == nil {
@@ -988,7 +987,6 @@ func (launcher *WorkerdProcessLauncher) runLaunch(pending *workerdPendingLaunch)
 			exitErr = errors.New("process exited without an error")
 		}
 		resultErr = fmt.Errorf("%w: shard %q generation %d: %w", ErrWorkerdExitedBeforeReady, pending.key.shardID, pending.key.generation, exitErr)
-		earlyExit = true
 	}
 
 	if readinessSucceeded {
@@ -999,21 +997,16 @@ func (launcher *WorkerdProcessLauncher) runLaunch(pending *workerdPendingLaunch)
 				exitErr = errors.New("process exited without an error")
 			}
 			resultErr = fmt.Errorf("%w: shard %q generation %d: %w", ErrWorkerdExitedBeforeReady, pending.key.shardID, pending.key.generation, exitErr)
-			earlyExit = true
 			readinessSucceeded = false
 		}
 		instance.mu.Unlock()
 	}
 
+	// A generation that never became ready, or was never published, has
+	// served no request, so it gets no SIGTERM grace period: it is killed at
+	// once. Only a published generation is stopped gracefully.
 	if !readinessSucceeded {
-		if earlyExit {
-			stop := launcher.beginWorkerdStop(instance, true)
-			if stopErr := launcher.waitWorkerdStop(context.Background(), stop); stopErr != nil {
-				resultErr = errors.Join(resultErr, stopErr)
-			}
-			return
-		}
-		stop := launcher.beginWorkerdStop(instance, false)
+		stop := launcher.beginWorkerdStop(instance, true)
 		if stopErr := launcher.waitWorkerdStop(context.Background(), stop); stopErr != nil {
 			resultErr = errors.Join(resultErr, stopErr)
 		}
@@ -1028,7 +1021,7 @@ func (launcher *WorkerdProcessLauncher) runLaunch(pending *workerdPendingLaunch)
 	oldInstance := launcher.current[shardKey]
 	launcher.mu.Unlock()
 	if abandoned || stale || closing {
-		stop := launcher.beginWorkerdStop(instance, false)
+		stop := launcher.beginWorkerdStop(instance, true)
 		stopErr := launcher.waitWorkerdStop(context.Background(), stop)
 		if closing {
 			resultErr = ErrWorkerdLauncherClosed
@@ -1045,7 +1038,7 @@ func (launcher *WorkerdProcessLauncher) runLaunch(pending *workerdPendingLaunch)
 	if oldInstance != nil && oldInstance != instance {
 		stop := launcher.beginWorkerdStop(oldInstance, false)
 		if stopErr := launcher.waitWorkerdStop(context.Background(), stop); stopErr != nil {
-			cleanup := launcher.beginWorkerdStop(instance, false)
+			cleanup := launcher.beginWorkerdStop(instance, true)
 			cleanupErr := launcher.waitWorkerdStop(context.Background(), cleanup)
 			resultErr = errors.Join(fmt.Errorf("replace workerd shard generation: %w", stopErr), cleanupErr)
 			return
@@ -1065,7 +1058,7 @@ func (launcher *WorkerdProcessLauncher) runLaunch(pending *workerdPendingLaunch)
 	if finalAbandoned || finalStale || finalClosed || finalExited {
 		instance.mu.Unlock()
 		launcher.mu.Unlock()
-		stop := launcher.beginWorkerdStop(instance, false)
+		stop := launcher.beginWorkerdStop(instance, true)
 		stopErr := launcher.waitWorkerdStop(context.Background(), stop)
 		if finalClosed {
 			resultErr = ErrWorkerdLauncherClosed
@@ -1835,6 +1828,10 @@ func (writer *boundedWorkerdWriter) Write(content []byte) (int, error) {
 	return written, nil
 }
 
+// workerdOutputWaitDelay bounds how long Wait keeps reading output after the
+// workerd leader has exited.
+const workerdOutputWaitDelay = time.Second
+
 type osWorkerdProcessStarter struct {
 	start func(*exec.Cmd) error
 }
@@ -1850,6 +1847,11 @@ func (starter osWorkerdProcessStarter) Start(command workerdLaunchCommand) (work
 	copy(process.ExtraFiles, command.ExtraFiles)
 	process.Stdout = command.Stdout
 	process.Stderr = command.Stderr
+	// Stdout and Stderr are bounded in-memory writers, so os/exec copies from
+	// pipes, and Wait would also wait for every descendant that inherited a
+	// write end. The leader's exit must be observed when it happens, so Wait
+	// stops waiting for that output shortly after the leader exits.
+	process.WaitDelay = workerdOutputWaitDelay
 	process.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if command.CgroupFD >= 0 {
 		process.SysProcAttr.UseCgroupFD = true

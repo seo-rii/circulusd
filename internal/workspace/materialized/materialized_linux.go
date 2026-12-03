@@ -65,6 +65,15 @@ var (
 	ErrInvalidContext = errors.New("materialized workspace: nil context")
 )
 
+// MaxScanDepth bounds how deeply Scan descends below the root. Scan holds one
+// descriptor per directory level, so without a bound a sandbox could make the
+// daemon run out of file descriptors with one deep chain of directories.
+const MaxScanDepth = 128
+
+// scanBeforeFileOpen lets tests replace a file between the stat and the open
+// of a scanned regular file. It is nil outside tests.
+var scanBeforeFileOpen func(directoryFD int, name string)
+
 // Limits are mandatory invocation-scoped quota limits. MaxEntries includes
 // files, directories, and symlinks but not the implicit root directory.
 type Limits struct {
@@ -132,10 +141,13 @@ func Materialize(ctx context.Context, target string, snapshot Snapshot, source B
 		return err
 	}
 
-	canonicalEntries, err := manifest.Canonicalize(snapshot.Entries)
+	// RootDigest would canonicalize the entries a second time; at 50,000
+	// entries that pass costs tens of milliseconds.
+	canonicalSnapshot, err := manifest.NewCanonical(snapshot.Entries)
 	if err != nil {
 		return fmt.Errorf("canonicalize snapshot: %w", err)
 	}
+	canonicalEntries := canonicalSnapshot.Entries()
 	if len(canonicalEntries) > limits.MaxEntries {
 		return fmt.Errorf("%w: %d entries exceed maximum %d", ErrLimitExceeded, len(canonicalEntries), limits.MaxEntries)
 	}
@@ -154,7 +166,7 @@ func Materialize(ctx context.Context, target string, snapshot Snapshot, source B
 		}
 		totalBytes += entry.Size
 	}
-	actualRootDigest, err := manifest.RootDigest(canonicalEntries)
+	actualRootDigest, err := canonicalSnapshot.RootDigest()
 	if err != nil {
 		return fmt.Errorf("digest snapshot: %w", err)
 	}
@@ -393,7 +405,7 @@ func Scan(ctx context.Context, root string, limits Limits) (ScanResult, error) {
 	if err := unix.Fstat(rootFD, &rootBefore); err != nil {
 		return ScanResult{}, fmt.Errorf("stat scan root: %w", err)
 	}
-	if err := state.scanDirectory(ctx, rootFD, ""); err != nil {
+	if err := state.scanDirectory(ctx, rootFD, "", 0); err != nil {
 		return ScanResult{}, err
 	}
 	var rootAfter unix.Stat_t
@@ -405,15 +417,15 @@ func Scan(ctx context.Context, root string, limits Limits) (ScanResult, error) {
 		return ScanResult{}, fmt.Errorf("%w: root changed during scan", ErrConcurrentMutation)
 	}
 
-	canonicalEntries, err := manifest.Canonicalize(state.entries)
+	canonicalScan, err := manifest.NewCanonical(state.entries)
 	if err != nil {
 		return ScanResult{}, fmt.Errorf("canonicalize full scan: %w", err)
 	}
-	rootDigest, err := manifest.RootDigest(canonicalEntries)
+	rootDigest, err := canonicalScan.RootDigest()
 	if err != nil {
 		return ScanResult{}, fmt.Errorf("digest full scan: %w", err)
 	}
-	return ScanResult{entries: canonicalEntries, rootDigest: rootDigest, totalBytes: state.totalBytes}, nil
+	return ScanResult{entries: canonicalScan.Entries(), rootDigest: rootDigest, totalBytes: state.totalBytes}, nil
 }
 
 type scanState struct {
@@ -422,7 +434,7 @@ type scanState struct {
 	totalBytes int64
 }
 
-func (state *scanState) scanDirectory(ctx context.Context, directoryFD int, prefix string) error {
+func (state *scanState) scanDirectory(ctx context.Context, directoryFD int, prefix string, depth int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -504,8 +516,15 @@ func (state *scanState) scanDirectory(ctx context.Context, directoryFD int, pref
 			if before.Size > state.limits.MaxTotalBytes-state.totalBytes {
 				return fmt.Errorf("%w: total content exceeds %d bytes", ErrLimitExceeded, state.limits.MaxTotalBytes)
 			}
+			if scanBeforeFileOpen != nil {
+				scanBeforeFileOpen(directoryFD, name)
+			}
+			// The name can be replaced by a FIFO or device between the stat
+			// above and this open. O_NONBLOCK keeps such an open from
+			// blocking (a FIFO without a writer would block forever, deaf to
+			// ctx); the fstat below then reports the replacement.
 			fileFD, err := unix.Openat2(directoryFD, name, &unix.OpenHow{
-				Flags:   uint64(unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW),
+				Flags:   uint64(unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK),
 				Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
 			})
 			if err != nil {
@@ -514,20 +533,24 @@ func (state *scanState) scanDirectory(ctx context.Context, directoryFD int, pref
 				}
 				return fmt.Errorf("open file %q: %w", entryPath, err)
 			}
-			file := os.NewFile(uintptr(fileFD), entryPath)
-			if file == nil {
-				_ = unix.Close(fileFD)
-				return fmt.Errorf("open file %q: invalid descriptor", entryPath)
-			}
 			var opened unix.Stat_t
 			if err := unix.Fstat(fileFD, &opened); err != nil {
-				_ = file.Close()
+				_ = unix.Close(fileFD)
 				return fmt.Errorf("stat opened file %q: %w", entryPath, err)
 			}
 			if before.Dev != opened.Dev || before.Ino != opened.Ino || before.Mode != opened.Mode ||
 				before.Nlink != opened.Nlink || before.Size != opened.Size || before.Mtim != opened.Mtim || before.Ctim != opened.Ctim {
-				_ = file.Close()
+				_ = unix.Close(fileFD)
 				return fmt.Errorf("%w: file %q changed before open", ErrConcurrentMutation, entryPath)
+			}
+			if err := unix.SetNonblock(fileFD, false); err != nil {
+				_ = unix.Close(fileFD)
+				return fmt.Errorf("open file %q: %w", entryPath, err)
+			}
+			file := os.NewFile(uintptr(fileFD), entryPath)
+			if file == nil {
+				_ = unix.Close(fileFD)
+				return fmt.Errorf("open file %q: invalid descriptor", entryPath)
 			}
 			xattrBytes, xattrErr := unix.Flistxattr(fileFD, nil)
 			if xattrErr != nil && !errors.Is(xattrErr, unix.ENOTSUP) && !errors.Is(xattrErr, unix.EOPNOTSUPP) {
@@ -566,6 +589,9 @@ func (state *scanState) scanDirectory(ctx context.Context, directoryFD int, pref
 			})
 
 		case unix.S_IFDIR:
+			if depth >= MaxScanDepth {
+				return fmt.Errorf("%w: directory %q is deeper than %d levels", ErrLimitExceeded, entryPath, MaxScanDepth)
+			}
 			subdirectoryFD, err := unix.Openat2(directoryFD, name, &unix.OpenHow{
 				Flags:   uint64(unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW),
 				Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
@@ -596,7 +622,7 @@ func (state *scanState) scanDirectory(ctx context.Context, directoryFD int, pref
 				return fmt.Errorf("%w: directory %q has extended attributes", ErrUnsupportedFileType, entryPath)
 			}
 			state.entries = append(state.entries, manifest.Entry{Path: entryPath, Type: manifest.Directory, Mode: uint32(before.Mode & 0o777)})
-			if err := state.scanDirectory(ctx, subdirectoryFD, entryPath); err != nil {
+			if err := state.scanDirectory(ctx, subdirectoryFD, entryPath, depth+1); err != nil {
 				_ = unix.Close(subdirectoryFD)
 				return err
 			}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -489,6 +490,24 @@ func TestSessionEventPageValidatesSnapshotAndEveryEventFamily(t *testing.T) {
 		t.Fatalf("ReadSessionEventPage() = %#v", got)
 	}
 
+	// An effect can be externally committed without a result artifact; the
+	// state app then records a null resultRef.
+	withoutResult := page
+	withoutResult.Events = append([]platformapi.SessionPublicEvent(nil), page.Events...)
+	withoutResult.Events[4].ResultRef = ""
+	reader.page = withoutResult
+	got, err = service.ReadSessionEventPage(context.Background(), stateEventRequest(0, 16))
+	if err != nil || len(got.Events) != 7 || got.Events[4].ExternalCommitID != "commit-tool" || got.Events[4].ResultRef != "" {
+		t.Fatalf("ReadSessionEventPage(external commit without result) = %#v, %v", got, err)
+	}
+	invalidResult := page
+	invalidResult.Events = append([]platformapi.SessionPublicEvent(nil), page.Events...)
+	invalidResult.Events[4].ResultRef = "result\x00tool"
+	reader.page = invalidResult
+	if _, err := service.ReadSessionEventPage(context.Background(), stateEventRequest(0, 16)); !errors.Is(err, platformapi.ErrRepositoryFailure) {
+		t.Fatalf("ReadSessionEventPage(control character in resultRef) error = %v, want ErrRepositoryFailure", err)
+	}
+
 	active := emptyStateEventPage()
 	active.Snapshot.ActiveTurnID = stateEventString("turn-active")
 	active.Snapshot.TurnStatus = stateEventTurnStatus(platformapi.TurnActive)
@@ -913,4 +932,28 @@ func stateEventString(value string) *string {
 
 func stateEventTurnStatus(value platformapi.TurnStatus) *platformapi.TurnStatus {
 	return &value
+}
+
+// Review 2026-12-02 P-7: an authorizer that could not decide is a repository
+// failure, not a denial; only ErrAccessDenied is.
+func TestStateEventAuthorizerFailureIsNotReportedAsDenial(t *testing.T) {
+	t.Parallel()
+	for name, scenario := range map[string]struct{ authorizer, want error }{
+		"denied":  {authorizer: fmt.Errorf("%w: private membership detail", platformapi.ErrAccessDenied), want: platformapi.ErrAccessDenied},
+		"outage":  {authorizer: errors.New("private authorization source outage"), want: platformapi.ErrRepositoryFailure},
+		"missing": {authorizer: platformapi.ErrSessionNotFound, want: platformapi.ErrRepositoryFailure},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			reader := &stateEventReader{page: emptyStateEventPage()}
+			service := newStateEventService(t, reader, &stateEventAuthorizer{err: scenario.authorizer})
+			_, err := service.ReadSessionEventPage(context.Background(), stateEventRequest(0, 1))
+			if err != scenario.want {
+				t.Fatalf("ReadSessionEventPage() error = %v, want exactly %v", err, scenario.want)
+			}
+			if reader.calls != 0 {
+				t.Fatalf("reader calls = %d without a permit, want 0", reader.calls)
+			}
+		})
+	}
 }
