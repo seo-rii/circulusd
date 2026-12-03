@@ -6659,7 +6659,7 @@ turn.completed
 - 동시에 두 mutable writer lease 획득 불가.
 - write 권한 없는 invocation이 lease 없이 실행되고 `/workspace` write가 차단된다.
 - overlayfs diff를 지원하는 구성에서 overlay mutation set과 full-scan diff 결과가 동일하다.
-- write lease 대기열은 strict FIFO이며 같은 invocation의 재시도는 원래 위치를 유지한다(§18.1).
+- write lease 대기열은 strict FIFO이며 queue token을 가진 재시도는 원래 위치를 유지한다(§18.1).
 - write lease 갱신은 다음 `renewalSequence`만 받고 `maximumHoldDeadline`을 넘지 못한다. 만료 뒤의 갱신과 commit은 실패한다(§18.1).
 - hot revision window 밖 revision의 materialization은 `FAILED_PRECONDITION`으로 거부되고, archive된 invocation은 commit replay와 ledger 조회에 hot record와 같이 응답한다(§18.3).
 - `deleting` 또는 `deleted` object의 protection은 `OBJECT_DELETING`으로 실패하고, 그 object를 참조하는 revision은 commit되지 않는다(§16.4.2).
@@ -6770,8 +6770,8 @@ turn.completed
 - credential·account audit chain의 tail이 segment 크기에 이르면 seal되고, state 크기가 traffic에 비례해 자라지 않는다(§48.4).
 - audit prefix는 그 prefix를 덮는 서명된 checkpoint가 있을 때에만 제거된다. 고정되지 않은 key나 binding에서 제거된 key로 서명한 checkpoint는 prune을 허가하지 않는다(§48.4).
 - 일반 append가 한도에서 멈춘 Audit segment에도 checkpoint와 prune entry가 들어간다(§48.4).
-- Model/MCP Gateway native state에서 settle된 invocation은 settled retention이 지난 뒤에만 정리되고, 결과가 확정되지 않았거나 진행 중인 invocation은 유지된다(§27.8, §28.4).
-- PAT의 성공한 사용은 첫 사용과 사용 audit 간격이 지난 사용만 durable하게 기록된다(§37.10).
+- Model/MCP Gateway native state에서 settle된 invocation은 settled retention이 지난 뒤에만 정리되고, 결과가 확정되지 않았거나 진행 중인 invocation은 settled retention 경과만으로 정리되지 않는다(§27.8, §28.4).
+- PAT의 첫 사용과 사용 audit 간격이 지난 사용은 durable하게 기록된다(§37.10).
 
 ### 53.20 인증과 control socket
 
