@@ -1748,7 +1748,7 @@ sweep 대상:
 
 GC는 active revision이나 in-flight workspace commit이 참조하는 object를 삭제해서는 안 된다.
 
-Workspace의 retained snapshot 집합은 Workspace DO hot state의 revision window(현재 revision을 포함한 최근 16개, §18.3)다. window 밖으로 archive된 revision은 mark root가 아니므로 그 object는 GC될 수 있고, 그 revision의 materialization은 `FAILED_PRECONDITION`으로 거부한다. live materialization ticket이 고정한 revision은 archive하지 않는다.
+Workspace의 retained snapshot 집합은 Workspace DO hot state의 revision window(현재 revision을 포함한 최근 16개, §18.3)다. window 밖으로 archive된 revision은 mark root가 아니므로 그 object는 GC될 수 있고, 그 revision의 materialization은 `FAILED_PRECONDITION`으로 거부한다. live materialization ticket이 고정한 revision은 archive하지 않는다. 단 read-only ticket은 현재 revision을 포함한 최근 32개 revision에서만 발급하며, 그보다 오래된 revision의 read-only ticket은 mutation마다 회수한다(§18.3).
 
 생성 시각 기반 grace만으로는 이 요구를 충족할 수 없다. 오래되어 현재 참조가 없는 blob을 동시에 진행 중인 Workspace commit이 dedup으로 다시 참조하면, grace는 그 blob을 보호하지 못한다. 따라서 GC는 다음 guard 모델을 사용한다([ADR-007]).
 
@@ -2178,7 +2178,7 @@ Workspace DO hot state는 command마다 decode·검증하는 하나의 host reco
 
 | Hot record | Window | 비고 |
 |---|---|---|
-| revision | 16개(현재 revision 포함) | retained snapshot 집합(§16.4). committed invocation의 ledger record는 그 revision과 함께 archive된다. live materialization ticket이 고정한 revision은 archive하지 않는다 |
+| revision | 16개(현재 revision 포함) | retained snapshot 집합(§16.4). committed invocation의 ledger record는 그 revision과 함께 archive된다. live materialization ticket이 고정한 revision은 archive하지 않는다(read-only ticket은 최근 32개 revision 안에서만 고정한다) |
 | commit 없이 종결된 invocation | 32개 | released, expired, canceled, timed out, admission expired, fail policy conflict receipt만 있는 invocation. active·queued invocation은 archive하지 않는다 |
 | 예약된 lease ID | 64개 | active lease와 queue가 참조하지 않는 ID |
 | 예약된 materialization ticket ID | 64개 | live ticket이 참조하지 않는 ID |
@@ -2186,6 +2186,8 @@ Workspace DO hot state는 command마다 decode·검증하는 하나의 host reco
 - archive된 invocation도 commit replay, ledger 조회, 복구(§18.4)에 hot record와 같이 응답한다. archive된 lease, ticket, commit ID의 재사용은 계속 거부한다.
 - commit되지 않은 archive invocation은 다음 attempt에서 hot state로 돌아온다.
 - active lease, 대기 중인 waiter, live ticket이 고정한 snapshot은 hot에 남는다. 만료된 read-only ticket은 mutation마다 trusted 시각 기준으로 제거한다.
+- read-only ticket은 현재 revision을 포함한 최근 32개 revision에만 발급하고, revision이 그 범위를 벗어나면 mutation이 그 ticket을 회수한다. `workspace.read`만 가진 principal이 오래된 revision을 고정해 hot window를 키우거나 writer를 막을 수 없게 하기 위해서다. 회수된 ticket ID는 재사용할 수 없다.
+- live read-only ticket은 workspace당 최대 32개다. 그 이상은 하나가 만료될 때까지 `RESOURCE_EXHAUSTED`로 거부한다.
 - hot window 밖 revision은 materialize할 수 없다(`FAILED_PRECONDITION`).
 - 한 command의 archive index 삽입은 최대 16개다. 그보다 큰 backlog(예: schema migration 직후)는 이후 command가 차례로 비운다. state schema 4는 schema 3 state를 migrate한다.
 

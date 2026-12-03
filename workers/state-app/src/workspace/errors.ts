@@ -7,7 +7,8 @@ export type WorkspaceAggregateErrorCode =
   | "PERMISSION_DENIED"
   | "FAILED_PRECONDITION"
   | "STALE_GENERATION"
-  | "LEASE_EXPIRED";
+  | "LEASE_EXPIRED"
+  | "RESOURCE_EXHAUSTED";
 
 export class WorkspaceAggregateError extends Error {
   readonly code: WorkspaceAggregateErrorCode;

@@ -1004,6 +1004,18 @@ function pruneExpiredReadOnlyTickets(state: WorkspaceAggregateState, now: number
 }
 
 /**
+ * Revokes the read-only tickets of revisions outside
+ * `WORKSPACE_HOT_RETENTION.pinnedRevisions`, so that no reader keeps an old
+ * revision, and every revision after it, hot.
+ */
+function revokeStaleReadOnlyTickets(state: WorkspaceAggregateState): void {
+  const oldestPinnable = state.revision - WORKSPACE_HOT_RETENTION.pinnedRevisions + 1;
+  state.materializationTickets = state.materializationTickets.filter(
+    (ticket) => ticket.accessMode !== "read_only" || ticket.revision >= oldestPinnable,
+  );
+}
+
+/**
  * Moves the oldest records beyond WORKSPACE_HOT_RETENTION into the archive,
  * within the session's insertion budget. Anything the active lease, the queue or
  * a live ticket can still reference stays hot.
@@ -1016,6 +1028,7 @@ async function compactHotState(
   if (port === undefined) {
     return;
   }
+  revokeStaleReadOnlyTickets(state);
   const pinnedRevisions = new Set(state.materializationTickets.map((ticket) => ticket.revision));
   while (state.revisions.length > WORKSPACE_HOT_RETENTION.revisions) {
     const oldest = state.revisions[0];
@@ -3471,6 +3484,22 @@ async function applyCommandToHotState(
       if (command.accessMode === "read_only") {
         if (command.leaseFence !== null) {
           workspaceError("INVALID_ARGUMENT", "read-only materialization cannot carry a lease");
+        }
+        if (requestedRevision <= next.revision - WORKSPACE_HOT_RETENTION.pinnedRevisions) {
+          // Such a ticket would be revoked by this very mutation.
+          workspaceError(
+            "FAILED_PRECONDITION",
+            `workspace revision ${requestedRevision} is too old to pin with a read-only ticket`,
+          );
+        }
+        const liveReadOnly = next.materializationTickets.filter(
+          (ticket) => ticket.accessMode === "read_only" && now < ticket.expiresAt,
+        ).length;
+        if (liveReadOnly >= WORKSPACE_HOT_RETENTION.liveReadOnlyTickets) {
+          workspaceError(
+            "RESOURCE_EXHAUSTED",
+            "the workspace has the maximum number of live read-only materialization tickets",
+          );
         }
       } else if (command.accessMode === "read_write") {
         if (command.leaseFence === null) {
