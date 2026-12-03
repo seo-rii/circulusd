@@ -1552,6 +1552,8 @@ interface EffectRecord {
 
 `unknown`과 `needs_confirmation`은 effect state가 아니다. `dispatched` 자체가 "외부 I/O가 일어났을 수도 있다"를 뜻하며, 결과를 확정할 수 없는 경우는 replay policy에 따라 재시도, `blocked`, 또는 `interrupted_unknown` settlement로 처리한다(§35.7). settlement 종류는 `success`, `error`, `interrupted_unknown`, `abandoned`다.
 
+tool effect의 settlement가 `success`가 아니면 Pi adapter는 turn을 끝내지 않는다. 해당 tool call의 결과를 `isError: true`인 tool result로 모델에 전달하고, 같은 batch에서 아직 dispatch하지 않은 tool call은 dispatch하지 않은 채 "실행되지 않음" tool result(`isError: true`)로 채운 뒤 다음 model request로 진행한다. model effect의 settlement가 `success`가 아니면 turn은 terminal error로 끝난다.
+
 Effect state 전이:
 
 | 현재 | 다음 | 조건 |
@@ -2016,14 +2018,9 @@ Quota 정산:
 
 ### 17.7 Experimental FUSE mode
 
-FUSE는 고급 실험 모드로 MAY 제공한다.
+**예약.** FUSE projection(`fuse-experimental`)은 설정 schema(§45)가 받지 않는 값이다. `workspace.projectionMode`와 `execution.workspaceProjection`은 `materialized-manifest`만 받으며 parser는 다른 값을 거부한다. wire enum과 `SandboxSpec`의 projection 값에는 `fuse-experimental`이 남아 있지만 reference NsJail provider는 `materialized-manifest`가 아닌 projection의 sandbox 생성을 거부한다. FUSE projection의 mount, diff, commit 규칙이 정의되기 전까지 예약으로 둔다.
 
-```yaml
-workspace:
-  projectionMode: fuse-experimental
-```
-
-기본값:
+설정에 쓸 수 있는 값:
 
 ```yaml
 workspace:
@@ -3874,6 +3871,7 @@ Reference state app의 abort 진입점은 broker 연산이다. 세 turn 제어 �
 
 - `request-abort`는 active turn이면 abort 요청(1단계)을 기록하고, queued turn이면 `cancel_queued_turn`으로 취소를 기록한다. 취소된 queued turn은 FIFO 위치를 유지하다가 head가 될 때 `aborted`로 건너뛴다. 처음 요청한 reason만 남고, 다른 operation key의 두 번째 요청은 거부한다. 그 Session의 broker authority를 가진 caller는 누구나 abort를 요청할 수 있다.
 - `finalize-abort`는 abort가 요청된 active turn을 active effect가 없거나 안전하게 settle된 뒤 `aborted`로 종결한다(5단계).
+- 현재 구현 상태: Go `stateappbroker.Store`는 세 연산(`RenewTurnLease`, `RequestTurnAbort`, `FinalizeTurnAbort`)을 제공한다. `internal/turncontrol.Runner`는 turn 실행 동안 남은 lease 시간의 약 1/3 시점에 lease를 갱신하고, 갱신이 거부되거나 lease가 만료되거나 wall-clock deadline에 도달하면 turn을 즉시 취소한다(fail closed). `turncontrol.Abort`는 request → 로컬 실행 정지 → finalize 순서로 abort를 중계한다. 다른 operation key의 request가 거부되면 owner의 현재 turn snapshot으로 abort가 이미 기록됐는지 확인한 뒤 정지와 finalize를 이어 가므로, 먼저 기록된 abort가 정지나 finalize 단계에서 실패했더라도 새 key의 재시도로 끝낼 수 있다. finalize operation key는 요청 key가 아니라 turn에 결속하며, finalize가 거부됐을 때는 snapshot에 settle되지 않은 active effect가 있을 때에만 대기 상태로 보고한다. 다만 production Go turn runner와 public abort route(§36.7)가 아직 없어 두 진입점의 실제 호출처는 없다.
 - 현재 구현 상태: Go `stateappbroker.Store`는 세 연산(`RenewTurnLease`, `RequestTurnAbort`, `FinalizeTurnAbort`)을 제공한다. `internal/turncontrol.Runner`는 turn 실행 동안 lease의 남은 시간이 약 1/3로 줄었을 때(남은 시간의 1/2에서 2/3가 지난 시점) lease를 갱신한다. state app이 갱신을 거부하거나(stale fence, active가 아닌 turn, 만료된 lease, wall-clock deadline) 갱신 receipt가 유효하지 않거나 lease가 만료되면 turn을 즉시 취소한다(fail closed). transport 오류처럼 lease 상태를 알려 주지 않는 실패는 lease가 남아 있는 동안 같은 operation key로 다시 시도한다. `turncontrol.Abort`는 request → 로컬 실행 정지 → finalize 순서로 abort를 중계한다. 다만 production Go turn runner와 public abort route(§36.7)가 아직 없어 두 진입점의 실제 호출처는 없다.
 
 ## 35. Tool Invocation 보장
@@ -5026,22 +5024,46 @@ bundle/
 
 ### 42.1 Release manifest
 
-```yaml
-release:
-  version: 0.3.0
-  architecture: x86_64
+release manifest는 bundle의 `release-manifest.json`이며 wire 형식은 `api/json-schema/v1alpha/release-manifest.schema.json`이다. 아래는 `candidate` release의 완전한 예시다. `<sha256>`은 lowercase hexadecimal 64자 digest, `<commit>`은 lowercase hexadecimal 40자 git commit, `<signature>`는 64-byte Ed25519 signature의 padded standard base64(88자)를 나타내는 자리표시자다. 표식 주석(`spec:release-manifest-example`) 사이의 블록은 자리표시자를 채운 뒤 release manifest 검증을 그대로 통과해야 하는 test 입력이므로 표식을 유지한다.
 
-  components:
-    platformd: sha256:...
-    agentd: sha256:...
-    executord: sha256:...
-    sandboxd: sha256:...
-    workerd: sha256:...
-    celld: sha256:...
-    nsjail: sha256:...
-    firecracker: sha256:...
-    jailer: sha256:...
+<!-- spec:release-manifest-example:begin -->
+```json
+{
+  "schemaVersion": 1,
+  "release": {"version": "0.3.0", "status": "candidate", "architectures": ["x86_64"]},
+  "toolchains": {"go": "1.26.9", "node": "24.1.0", "pnpm": "10.30.0", "protoc": "3.21.12", "protocGenGo": "1.36.10", "protocGenConnectGo": "1.19.1"},
+  "components": [
+    {"name": "platformd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/platformd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "platformd.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "agentd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/agentd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "agentd.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "executord", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/executord", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "executord.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "sandboxd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/sandboxd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "sandboxd.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "workerd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/workerd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "workerd.gz", "sha256": "<sha256>", "extractionRecipe": "gzip-single-file-v1", "extractedExecutableSha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "celld", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/celld", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "celld.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "session-host", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/session-host", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "session-host.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "pi-runtime", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/pi-runtime", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "pi-runtime.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
+    {"name": "state-app", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/state-app", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "state-app.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]}
+  ],
+  "protocolCompatibility": [
+    {"pair": "platformd-agentd", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "platformd-executord", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "session-host-dynamic-worker", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "executord-sandboxd", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"},
+    {"pair": "state-app-schema", "minimum": {"major": 1, "minor": 0}, "maximum": {"major": 1, "minor": 0}, "descriptorSha256": "<sha256>"}
+  ],
+  "signatures": [{"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}]
+}
 ```
+<!-- spec:release-manifest-example:end -->
+
+규칙:
+
+- `release.status`는 `development`, `candidate`, `production` 중 하나다. `release.architectures`는 `x86_64`, `aarch64` 중 중복 없는 1개 이상이다.
+- component 이름은 `^[a-z][a-z0-9-]{0,63}$`이고 manifest 안에서 고유하다. 각 component는 `name`, `version`, `commit`, `license`, HTTPS `source`, `qualification`, `artifacts`를 가진다.
+- `candidate`와 `production` release는 다음 9개 component를 모두 포함해야 한다: `platformd`, `agentd`, `executord`, `sandboxd`, `workerd`, `celld`, `session-host`, `pi-runtime`, `state-app`. `nsjail`, `firecracker`, `jailer`, object store처럼 그 밖의 component는 같은 형식으로 추가한다.
+- `candidate`와 `production` release는 §50.3의 다섯 protocol pair를 모두 `protocolCompatibility`에 가지며, manifest signature가 1개 이상이고 `unresolvedArtifacts`가 비어 있어야 한다. 모든 component는 release의 각 architecture(또는 `any`)에 대한 artifact를 가지며, 모든 artifact는 양수 `sizeBytes`와 `signature`를 가진다. `toolchains`는 `protocGenGo`와 `protocGenConnectGo`도 pin한다.
+- `workerd` artifact는 `extractionRecipe: gzip-single-file-v1`과 `extractedExecutableSha256`을 함께 가진다(§45).
+- `development` release는 위 필수 component, signature, protocol pair 요구를 받지 않으며 `unresolvedArtifacts`에 아직 없는 artifact를 적을 수 있다. release signature 검증은 `candidate`와 `production` 상태만 받으므로 `development` manifest는 production startup의 근거가 될 수 없다.
+- 이 검증은 형식과 promotion 완전성만 확인한다. signature bytes의 신뢰는 offline release trust root로 따로 검증한다.
 
 모든 rootfs/image/seccomp bundle도 digest와 signature를 갖는다.
 
@@ -5535,7 +5557,7 @@ parser가 하나의 값만 받는 항목. 이 값들은 선택지가 아니라 �
 - `models.default`는 `models.endpoints`의 key여야 한다.
 - 설치 profile은 활성 backend 집합을 고정한다. `lightweight`는 nsjail만, `docker`는 docker만, `firecracker`는 firecracker만 활성이고 각자가 default backend다. `full`은 default backend가 `docker` 또는 `nsjail`이며, `strictInstall: true`이면 세 backend가 모두 활성이어야 한다. `development`는 nsjail 또는 docker가 활성이고 firecracker는 비활성이다. 위 예시는 `full` profile이다.
 
-이 schema에 없는 key는 거부된다. 본문에서 언급하지만 설정 schema에 아직 없는 key(예: `sessions.concurrentTurnPolicy`, §34.1)와 값(예: `execution.sandboxScope: workspace`, §25)은 예약이다.
+이 schema에 없는 key는 거부된다. 본문에서 언급하지만 설정 schema에 아직 없는 key(예: `sessions.concurrentTurnPolicy`, §34.1)와 값(예: `execution.sandboxScope: workspace`, §25; `workspace.projectionMode: fuse-experimental`, §17.7)은 예약이다.
 
 이 파일은 production-shaped 구성 예시이며 `platformd-dev`가 읽지 않는다.
 development diagnostic shell은 `--listen`과 `--socket`만으로 시작하며 production
@@ -5546,7 +5568,21 @@ port의 literal-loopback HTTP origin이어야 한다. Reference service는 celld
 `--listen 127.0.0.1:8080`으로 시작한다. celld의 internal/operator listener나
 private route를 application protocol로 사용하지 않는다.
 
-state read와 dispatch-start 권한은 서로 다른 key ID와 root-key 파일을 사용한다.
+state app에 대한 application 요청 권한은 네 credential role로 나뉘며, role마다 서로
+다른 key ID와 root-key 파일을 사용한다.
+
+| Role | 설정 key | 서명하는 state-app ingress |
+|---|---|---|
+| read | `readKeyId`, `readRootKeyFile` | Session event와 blob 읽기 |
+| dispatch start | `dispatchStartKeyId`, `dispatchStartRootKeyFile` | dispatch attempt의 start claim(§35.1.2) |
+| admission | `admissionKeyId`, `admissionRootKeyFile` | turn admission과 admission planning(§33.2) |
+| broker | `brokerKeyId`, `brokerRootKeyFile` | Session broker 연산(engine step, dispatch, settlement, 복구, turn 제어; §34.4) |
+
+state app은 각 ingress에서 그 role에 구성된 key만 받으므로 한 role의 key로 서명한
+요청은 다른 role의 ingress에서 거부된다. 서로 다른 role이 같은 key ID나 같은 key
+material을 쓰는 구성은 state app과 platformd 양쪽에서 거부한다. role별 ingress path,
+Worker binding, key rotation 절차는 `docs/reference/state-app-credentials.md`를 따른다.
+
 key material을 YAML에 직접 넣지 않으며, 모든 credential/evidence/root 경로는
 서로 다른 canonical absolute non-root 파일이어야 한다. credential 파일 내용은
 공백이나 개행이 없는 canonical lowercase hex이고, decode 결과는 32..256
@@ -5554,10 +5590,10 @@ bytes여야 한다. Linux credential loader는 모든 경로 component를 pinned
 순회하며 symbolic/magic link를 거부한다. credential parent는 root 또는 platformd
 effective UID 소유이고 group/other writable이 아니어야 한다(root-owned sticky
 directory는 허용한다). 최종 credential은 platformd effective UID가 소유한
-link-count 1의 regular file이며 mode는 정확히 `0400` 또는 `0600`이어야 한다. 두
-credential은 path, device/inode, decoded key material이 모두 달라야 한다.
+link-count 1의 regular file이며 mode는 정확히 `0400` 또는 `0600`이어야 한다. 네
+credential은 key ID, path, device/inode, decoded key material이 모두 달라야 한다.
 
-startup은 두 파일 descriptor를 함께 고정하고 `fstat` 전후의 identity, metadata,
+startup은 네 파일 descriptor를 함께 고정하고 `fstat` 전후의 identity, metadata,
 size가 같은 bounded snapshot을 한 번만 읽는다. client가 key를 복사한 뒤 encoded와
 decoded loader buffer를 지우며, 비-Linux build는 안전하지 않은 fallback 없이
 fail-closed한다. request별 파일 재읽기는 key rotation protocol로 간주하지 않는다.
@@ -5693,8 +5729,8 @@ request는 canonical CBOR exact map
 schema digest는
 `sha256:33c8297cba9d6460e219e31e8c080927ed6275407c6eb159ea1f4d06fc87910f`,
 nonce는 정확히 32-byte byte string이다. request는 256 bytes, depth 2, item 16을
-넘을 수 없다. challenge는 비밀이나 authority가 아니므로 state read 또는
-dispatch-start HMAC header/key를 이 route에 재사용하지 않는다.
+넘을 수 없다. challenge는 비밀이나 authority가 아니므로 어느 credential
+role의 HMAC header/key도 이 route에 재사용하지 않는다.
 
 response는 status `200`, 같은 exact content type, `Cache-Control: no-store`, no content
 encoding인 canonical CBOR exact map
@@ -6245,24 +6281,7 @@ sandbox cache는 모두 없어도 정상 동작해야 한다.
 
 ## 50. 업그레이드
 
-모든 component와 execution artifact는 release manifest로 고정한다.
-
-```yaml
-release:
-  version: 0.3.0
-
-  components:
-    workerd: sha256:...
-    celld: sha256:...
-    piRuntime: sha256:...
-    platformd: sha256:...
-    agentd: sha256:...
-    executord: sha256:...
-    sandboxd: sha256:...
-    nsjail: sha256:...
-    firecracker: sha256:...
-    jailer: sha256:...
-```
+모든 component와 execution artifact는 release manifest로 고정한다. manifest의 형식, 필수 component, 예시는 §42.1을 따른다.
 
 ### 50.1 Upgrade order
 
