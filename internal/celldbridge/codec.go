@@ -222,9 +222,8 @@ func commitValue(request CommitRequest, withDigest bool) (canonical.Map, error) 
 	if withDigest {
 		value["requestDigest"] = digestText(request.RequestDigest)
 	}
-	if _, err := canonical.Encode(value, wireOptions(MaximumTransactionBytes)); err != nil {
-		return nil, ErrInvalidRequest
-	}
+	// The wire bound is enforced where the value is encoded: storageDigest
+	// for the commit digest and call for the request envelope.
 	return value, nil
 }
 
@@ -246,11 +245,60 @@ func CommitDigest(request CommitRequest) (celld.Digest, error) {
 // bound; canonical.StructuredDigest's default 16 MiB bound is too small for a
 // maximum-size state plus its CAS envelope.
 func storageDigest(domain string, payload canonical.Value) (string, error) {
-	encoded, err := canonical.Encode(canonical.Array{"circulusd.hash", int64(1), domain, int64(1), payload}, wireOptions(MaximumTransactionBytes))
+	encoded, err := encodeDigestPayload(domain, payload)
 	if err != nil {
+		return "", err
+	}
+	return encodedStorageDigest(domain, encoded)
+}
+
+// digestFrame is the canonical encoding of the digest frame
+// ["circulusd.hash", 1, domain, 1, payload] without its payload: the header
+// of a five-element array followed by the first four elements. The canonical
+// encoding of an array is its header followed by each element's own encoding,
+// so the frame's encoding is this prefix followed by the payload's encoding.
+func digestFrame(domain string) ([]byte, error) {
+	frame := []byte{0x85}
+	for _, element := range []canonical.Value{"circulusd.hash", int64(1), domain, int64(1)} {
+		encoded, err := canonical.Encode(element, wireOptions(MaximumTransactionBytes))
+		if err != nil {
+			return nil, ErrInvalidRequest
+		}
+		frame = append(frame, encoded...)
+	}
+	return frame, nil
+}
+
+// encodeDigestPayload encodes payload with the bounds that keep the framed
+// value within wireOptions(MaximumTransactionBytes): the frame takes bytes,
+// one level of depth and five items. A payload encoded this way can be both
+// sent and digested without being encoded again.
+func encodeDigestPayload(domain string, payload canonical.Value) ([]byte, error) {
+	frame, err := digestFrame(domain)
+	if err != nil {
+		return nil, err
+	}
+	options := wireOptions(MaximumTransactionBytes - len(frame))
+	options.MaxDepth--
+	options.MaxItems -= 5
+	encoded, err := canonical.Encode(payload, options)
+	if err != nil {
+		return nil, ErrInvalidRequest
+	}
+	return encoded, nil
+}
+
+// encodedStorageDigest is storageDigest of a payload already encoded by
+// encodeDigestPayload with the same domain.
+func encodedStorageDigest(domain string, encoded []byte) (string, error) {
+	frame, err := digestFrame(domain)
+	if err != nil || len(frame)+len(encoded) > MaximumTransactionBytes {
 		return "", ErrInvalidRequest
 	}
-	return fmt.Sprintf("sha256:%x", sha256.Sum256(encoded)), nil
+	hash := sha256.New()
+	hash.Write(frame)
+	hash.Write(encoded)
+	return fmt.Sprintf("sha256:%x", hash.Sum(nil)), nil
 }
 
 func directionalKey(root []byte, direction string) [32]byte {

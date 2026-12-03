@@ -208,11 +208,12 @@ func (client *Client) call(ctx context.Context, operation string, body canonical
 	}
 	envelope := canonical.Map{"protocol": storageProtocol, "major": int64(1), "minor": int64(0), "schemaDigest": storageSchema,
 		"requestId": id, "sentAtUnixMs": now, "operation": operation, "body": body}
-	encoded, err := canonical.Encode(envelope, wireOptions(MaximumTransactionBytes))
+	// One encoding serves as the request body and as the payload of its digest.
+	encoded, err := encodeDigestPayload("circulusd.native.storage.request", envelope)
 	if err != nil {
 		return nil, ErrInvalidRequest
 	}
-	digest, err := storageDigest("circulusd.native.storage.request", envelope)
+	digest, err := encodedStorageDigest("circulusd.native.storage.request", encoded)
 	if err != nil {
 		return nil, ErrInvalidRequest
 	}
