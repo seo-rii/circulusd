@@ -426,14 +426,24 @@ func (handler *rpcHandler) Handshake(ctx context.Context, request *connect.Reque
 		MaximumFrameSize: maximumMessageBytes,
 		DescriptorDigest: descriptorDigest(),
 		ServerPeer:       v1.ProtocolPeer_PROTOCOL_PEER_SANDBOXD,
-		Status: &v1.CapabilityStatus{
-			Name:         "sandbox.process",
-			Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE,
-		},
-		NonceProof: proof,
+		Status:           handler.processCapabilityStatus(),
+		NonceProof:       proof,
 	})
 	response.Header().Set(sessionHeader, session)
 	return response, nil
+}
+
+// processCapabilityStatus reports the process capability and, when the
+// runner states it, the kill domain each process gets.
+func (handler *rpcHandler) processCapabilityStatus() *v1.CapabilityStatus {
+	status := &v1.CapabilityStatus{
+		Name:         processCapability,
+		Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE,
+	}
+	if containment := handler.supervisor.ProcessContainment(); containment != "" {
+		status.Attributes = map[string]string{processContainmentAttribute: string(containment)}
+	}
+	return status
 }
 
 func (handler *rpcHandler) GetCapabilities(ctx context.Context, request *connect.Request[v1.GetCapabilitiesRequest]) (*connect.Response[v1.GetCapabilitiesResponse], error) {
@@ -449,11 +459,8 @@ func (handler *rpcHandler) GetCapabilities(ctx context.Context, request *connect
 		return nil, redactedError(err)
 	}
 	return connect.NewResponse(&v1.GetCapabilitiesResponse{
-		Meta: handler.responseMeta(request.Msg.GetMeta()),
-		Capabilities: []*v1.CapabilityStatus{{
-			Name:         "sandbox.process",
-			Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE,
-		}},
+		Meta:             handler.responseMeta(request.Msg.GetMeta()),
+		Capabilities:     []*v1.CapabilityStatus{handler.processCapabilityStatus()},
 		ProtocolVersion:  protocolVersion(),
 		DescriptorDigest: descriptorDigest(),
 	}), nil
@@ -1068,7 +1075,7 @@ func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.
 	}
 	if len(handler.operations) >= handler.keyLimit {
 		handler.mu.Unlock()
-		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("idempotency ledger is full"))
+		return nil, exhaustedError(ExhaustedIdempotencyLedger, "idempotency ledger is full")
 	}
 	call := &operationCall{digest: digest, done: make(chan struct{})}
 	handler.operations[key] = call
@@ -1101,8 +1108,15 @@ func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.
 		call.err = err
 		if (err == nil && rule.keepSuccess) || (err != nil && rule.keepFailure) {
 			call.expiresAt = handler.now().Add(idempotencyReceiptRetention)
-			if call.expiresAt.Before(rule.until) {
-				call.expiresAt = rule.until
+			if !rule.until.IsZero() {
+				// The permits behind until are judged by the wall clock.
+				// Without a monotonic reading the receipt expires by that
+				// clock too, so a wall-clock step cannot drop it while the
+				// permits still admit a retry.
+				call.expiresAt = call.expiresAt.Round(0)
+				if call.expiresAt.Before(rule.until) {
+					call.expiresAt = rule.until
+				}
 			}
 		} else {
 			// Joined callers still read this outcome from call.
@@ -1168,6 +1182,9 @@ func redactedError(err error) error {
 			message = "sandbox process state rejected the request"
 		case connect.CodeResourceExhausted:
 			message = "sandbox resource bound was exceeded"
+			if reason := ExhaustedReason(connectError); reason != "" {
+				return exhaustedError(reason, message)
+			}
 		case connect.CodeCanceled:
 			return connect.NewError(connect.CodeCanceled, context.Canceled)
 		case connect.CodeDeadlineExceeded:
@@ -1194,9 +1211,9 @@ func redactedError(err error) error {
 		errors.Is(err, sandboxd.ErrStdinClosed), errors.Is(err, sandboxd.ErrProcessExited):
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("process state does not permit this operation"))
 	case errors.Is(err, sandboxd.ErrOutputBackpressure):
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("process output backpressure limit was exceeded"))
+		return exhaustedError(ExhaustedOutputBackpressure, "process output backpressure limit was exceeded")
 	case errors.Is(err, sandboxd.ErrAttachmentLimit):
-		return connect.NewError(connect.CodeResourceExhausted, errors.New("process attachment capacity exhausted"))
+		return exhaustedError(ExhaustedAttachmentCapacity, "process attachment capacity exhausted")
 	case errors.Is(err, sandboxd.ErrReplayUnavailable):
 		return connect.NewError(connect.CodeOutOfRange, errors.New("requested process replay is unavailable"))
 	default:

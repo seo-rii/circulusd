@@ -754,6 +754,35 @@ func TestReadSessionEventsRejectsUnauthenticatedOrMalformedResponses(t *testing.
 			want: ErrUnauthenticatedResponse,
 		},
 		{
+			name: "unsigned gateway error from an intermediary",
+			edit: func(response *wireResponse) {
+				response.status = http.StatusBadGateway
+				response.contentType = "text/html"
+				response.keyID = ""
+				response.signature = ""
+				response.body = []byte("<html>bad gateway</html>")
+			},
+			want: ErrTransport,
+		},
+		{
+			name: "unsigned unavailable with the ingress content type",
+			edit: func(response *wireResponse) {
+				response.status = http.StatusServiceUnavailable
+				response.keyID = ""
+				response.signature = ""
+				response.body = nil
+			},
+			want: ErrTransport,
+		},
+		{
+			name: "server error naming the key without a signature",
+			edit: func(response *wireResponse) {
+				response.status = http.StatusServiceUnavailable
+				response.signature = ""
+			},
+			want: ErrUnauthenticatedResponse,
+		},
+		{
 			name: "tampered body",
 			edit: func(response *wireResponse) {
 				response.body[len(response.body)-1] ^= 1
@@ -867,7 +896,7 @@ func TestReadSessionEventsRejectsUnauthenticatedOrMalformedResponses(t *testing.
 			}))
 			client := newTestClient(t, endpoint, rootKey, func() (string, error) { return validID("req", 1), nil }, time.Second)
 			_, err := client.ReadSessionEvents(context.Background(), validRequest(1))
-			if !errors.Is(err, test.want) {
+			if !errors.Is(err, test.want) || test.want == ErrTransport && errors.Is(err, ErrUnauthenticatedResponse) {
 				t.Fatalf("ReadSessionEvents() error = %v, want %v", err, test.want)
 			}
 		})
@@ -1744,7 +1773,7 @@ func claimResultMap(
 func claimSuccessEnvelope(requestID string, result canonical.Value) canonical.Map {
 	return canonical.Map{
 		"protocol": "circulus.v1alpha1", "major": int64(1), "minor": int64(0),
-		"schemaDigest": "sha256:678b08510c52ab09d0841c75a4e114ec871f2f4623a956801081270d787fbda5",
+		"schemaDigest": "sha256:a100945c43c3022a8c088e13157a6f0c800631d2fbb7939f9b64d5647fcf3d1b",
 		"requestId":    requestID,
 		"payload":      canonical.Map{"ok": true, "result": result},
 	}
@@ -1798,7 +1827,7 @@ func requestIDFromBody(t *testing.T, body []byte) string {
 func baseEnvelope(requestID string, payload canonical.Map) canonical.Map {
 	return canonical.Map{
 		"protocol": "circulus.v1alpha1", "major": int64(1), "minor": int64(0),
-		"schemaDigest": "sha256:d76aaec4f4ed1097023438c6cfc71e8cf0902d0efdf50cf4ef6a5a0da1112edf",
+		"schemaDigest": "sha256:afd33cb3a07e017c59c3c868a07f403285f91d7e1ca0067c77bb757114805182",
 		"requestId":    requestID, "payload": payload,
 	}
 }

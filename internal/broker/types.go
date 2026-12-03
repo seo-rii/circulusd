@@ -27,6 +27,10 @@ var (
 	ErrDispatchAlreadyStarted     = errors.New("broker: dispatch attempt already started")
 	ErrDispatchStartUnknown       = errors.New("broker: dispatch start outcome unknown")
 	ErrDispatchStarterUnavailable = errors.New("broker: dispatch starter unavailable")
+	// ErrDispatchStartExpired reports a fresh start claim that came back too
+	// late for its provider to be started inside the start grace. The claim is
+	// consumed and the provider was not called.
+	ErrDispatchStartExpired = errors.New("broker: dispatch start claim returned past its start window")
 )
 
 type Digest [32]byte
@@ -495,6 +499,13 @@ type RecoveryRequest struct {
 	Reason              *v1.PublicError
 }
 
+// RecoveryDecision is the outcome of one recovery operation. DispatchAttempt
+// is the attempt the decision is about; for RecoveryReplay that is the newly
+// reserved attempt carried by DispatchPermit, on the first response and on
+// every replay of the operation. PreparationPermit accompanies
+// RecoveryDispatch. With RecoveryReplay only the call that reserved the retry
+// returns it: the dispatch consumed it, and a replay returns DispatchPermit
+// alone.
 type RecoveryDecision struct {
 	Action            RecoveryAction
 	EffectKey         EffectKey
@@ -506,6 +517,15 @@ type RecoveryDecision struct {
 	DispatchPermit    *DispatchPermit
 	SettlementReceipt *SettlementReceipt
 	BlockReceipt      *BlockReceipt
+	// NotBefore is set with RecoveryWaitExternal when the wait is for a
+	// claimed attempt's start grace: the permit deadline plus
+	// DispatchStartGrace. Before it no recovery operation can close the
+	// attempt. From it on, a recovery under a new operation key decides by
+	// replay policy; the operation that returned this decision keeps
+	// replaying the wait, because its key is bound to the receipts it already
+	// produced. It is zero when the wait has no such bound, for example an
+	// in-progress ledger record of a turn that was not aborted.
+	NotBefore time.Time
 }
 
 // DurableStore is the authoritative Session-state adapter. Every mutation is

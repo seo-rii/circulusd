@@ -146,7 +146,10 @@ func (service *SessionTurnService) CreateTurn(ctx context.Context, request Creat
 	if contextErr := ctx.Err(); contextErr != nil {
 		return CreateTurnResult{}, contextErr
 	}
-	if err != nil || ValidateAuthorizationPermit(permit, authorizationRequest) != nil {
+	if err != nil {
+		return CreateTurnResult{}, AuthorizationError(err)
+	}
+	if ValidateAuthorizationPermit(permit, authorizationRequest) != nil {
 		return CreateTurnResult{}, ErrAccessDenied
 	}
 	turnID, err := service.newTurnID()

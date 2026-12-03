@@ -262,6 +262,7 @@ func Run(ctx context.Context, plan Plan) (Report, error) {
 		return Report{}, fmt.Errorf("doctor: clock moved backwards")
 	}
 	evaluationError := collector.Evaluate(reportProfile)
+	results := collector.Report().Results
 	report := Report{
 		SchemaVersion:      reportSchemaVersion,
 		APIVersion:         reportAPIVersion,
@@ -278,8 +279,8 @@ func Run(ctx context.Context, plan Plan) (Report, error) {
 		FinishedAt:         finishedAt,
 		ObservedAt:         finishedAt,
 		ProfileQualified:   evaluationError == nil,
-		ProductionEligible: reportProfile.Production && evaluationError == nil,
-		Results:            collector.Report().Results,
+		ProductionEligible: productionEligible(reportProfile.Production, evaluationError == nil, results),
+		Results:            results,
 	}
 	if evaluationError != nil {
 		report.FailureReason = strings.TrimSpace(evaluationError.Error())
@@ -364,16 +365,7 @@ func validateReport(report Report) error {
 		Required:   report.RequiredComponents,
 	})
 	qualified := evaluationError == nil
-	eligible := report.ProductionProfile && qualified
-	if eligible {
-		for _, result := range report.Results {
-			if result.Status == conformance.Pass &&
-				result.Evidence.Class != conformance.EvidenceClassExternal &&
-				result.Evidence.Class != conformance.EvidenceClassHostObservation {
-				return fmt.Errorf("doctor: production report contains non-production PASS evidence")
-			}
-		}
-	}
+	eligible := productionEligible(report.ProductionProfile, qualified, report.Results)
 	failureReason := ""
 	if evaluationError != nil {
 		failureReason = strings.TrimSpace(evaluationError.Error())
@@ -383,6 +375,24 @@ func validateReport(report Report) error {
 		return fmt.Errorf("doctor: report qualification summary is invalid")
 	}
 	return nil
+}
+
+// productionEligible is true only for a qualified production profile whose
+// every PASS, required or optional, carries production evidence. An optional
+// reference-only PASS keeps the report and its qualification but withholds
+// production eligibility.
+func productionEligible(production, qualified bool, results []conformance.Result) bool {
+	if !production || !qualified {
+		return false
+	}
+	for _, result := range results {
+		if result.Status == conformance.Pass &&
+			result.Evidence.Class != conformance.EvidenceClassExternal &&
+			result.Evidence.Class != conformance.EvidenceClassHostObservation {
+			return false
+		}
+	}
+	return true
 }
 
 func validRequiredComponents(components []string) bool {

@@ -47,6 +47,10 @@ func ValidateBounds(b Bounds) error {
 			return ErrInvalidConfig
 		}
 	}
+	// One transaction must be able to stage a state of the largest size.
+	if b.MaxTransactionBytes < b.MaxStateBytes {
+		return ErrInvalidConfig
+	}
 	return nil
 }
 
@@ -147,8 +151,12 @@ func (s *Storage) Transaction(ctx context.Context, objectID string, callback fun
 		if !validSnapshot(snapshot, objectID, s.bounds) {
 			return celld.CommitToken{}, ErrInvalidResponse
 		}
+		// The footprint bounds what the callback reads and stages on top of the
+		// snapshot. The snapshot state has its own bound (MaxStateBytes) and is
+		// not charged: charging it would refuse a same-size rewrite of a state
+		// near that bound.
 		tx := &transaction{ctx: ctx, transport: s.transport, bounds: s.bounds, snapshot: snapshot.SnapshotRef,
-			state: bytes.Clone(snapshot.State), reads: map[string]receiptRead{}, writes: map[string]celld.StoredReceipt{}, footprint: len(snapshot.State)}
+			state: bytes.Clone(snapshot.State), reads: map[string]receiptRead{}, writes: map[string]celld.StoredReceipt{}}
 		callbackErr := runCallback(tx, callback)
 		if err = ctx.Err(); err != nil {
 			return celld.CommitToken{}, err
@@ -219,9 +227,9 @@ func (s *Storage) DurabilityBarrier(ctx context.Context, token celld.CommitToken
 	if err != nil {
 		return nativeError(ctx, err)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	// A confirmation that matches this token and fresh marker is a fact about
+	// storage, not about the context: a context that ended after the reply
+	// must not report a durable commit as failed.
 	if response.Token != token || response.Marker != request.Marker || response.ObservedRevision < token.Revision ||
 		response.ObservedRevision > MaximumRevision || response.BarrierSerial == 0 || response.BarrierSerial > MaximumRevision {
 		return ErrInvalidResponse
@@ -470,9 +478,10 @@ func nativeError(ctx context.Context, err error) error {
 	if contextErr := ctx.Err(); contextErr != nil {
 		return contextErr
 	}
-	// ErrInvalidRequest and ErrIdempotencyConflict are definite, not committed
-	// rejections; reporting them as unavailable would invite endless retries.
-	for _, safe := range []error{context.Canceled, context.DeadlineExceeded, ErrSnapshotConflict, ErrInvalidRequest, celld.ErrIdempotencyConflict,
+	// ErrInvalidRequest, ErrIdempotencyConflict and ErrCorruptState are definite,
+	// not committed rejections; reporting them as unavailable would invite
+	// endless retries.
+	for _, safe := range []error{context.Canceled, context.DeadlineExceeded, ErrSnapshotConflict, ErrInvalidRequest, celld.ErrIdempotencyConflict, ErrCorruptState,
 		ErrInvalidResponse, ErrUnauthenticatedResponse, ErrClosed, dependency.ErrUnverifiedDependency} {
 		if errors.Is(err, safe) {
 			return safe
