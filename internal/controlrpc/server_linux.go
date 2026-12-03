@@ -644,7 +644,48 @@ func validateClientSocketPath(path string, socketOwnerUID uint32) error {
 	if err := validateCanonicalSocketPath(path); err != nil {
 		return err
 	}
-	return validateSocketDirectory(filepath.Dir(path), socketOwnerUID)
+	directory := filepath.Dir(path)
+	if err := validateSocketDirectory(directory, socketOwnerUID); err != nil {
+		return err
+	}
+	return validateSocketAncestors(directory, socketOwnerUID, uint32(os.Geteuid()))
+}
+
+// validateSocketAncestors checks every directory above the socket directory,
+// up to the filesystem root. Whoever can rename an entry in one of them can
+// replace the socket directory, so each must belong to root, to the server or
+// to this client, and must not let anyone else create or rename entries.
+func validateSocketAncestors(directory string, serverUID, clientUID uint32) error {
+	for ancestor := filepath.Dir(directory); ; ancestor = filepath.Dir(ancestor) {
+		info, err := os.Lstat(ancestor)
+		if err != nil {
+			return fmt.Errorf("controlrpc: inspect socket path ancestor: %w", err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !info.IsDir() || !ok || stat == nil {
+			return fmt.Errorf("controlrpc: socket path ancestor %q is not an inspectable directory", ancestor)
+		}
+		if err := checkSocketAncestor(ancestor, stat.Uid, info.Mode(), serverUID, clientUID); err != nil {
+			return err
+		}
+		if ancestor == string(filepath.Separator) {
+			return nil
+		}
+	}
+}
+
+// checkSocketAncestor accepts an ancestor owned by root, the server or the
+// client. Group or other write access is accepted only together with the
+// sticky bit, which keeps other users from renaming entries they do not own
+// (as in /tmp).
+func checkSocketAncestor(path string, ownerUID uint32, mode os.FileMode, serverUID, clientUID uint32) error {
+	if ownerUID != 0 && ownerUID != serverUID && ownerUID != clientUID {
+		return fmt.Errorf("controlrpc: socket path ancestor %q is owned by UID %d, want root, the server UID %d or this client", path, ownerUID, serverUID)
+	}
+	if mode.Perm()&0o022 != 0 && mode&os.ModeSticky == 0 {
+		return fmt.Errorf("controlrpc: socket path ancestor %q is group or other writable without the sticky bit", path)
+	}
+	return nil
 }
 
 func validateSocketDirectory(path string, effectiveUID uint32) error {
@@ -742,11 +783,19 @@ func (policy socketAccessPolicy) checkClientSocket(identity socketIdentity) erro
 }
 
 // checkSocketOwner pins the socket owner to the expected server UID when the
-// client was given one. Without it the observed owner is trusted; the parent
-// directory and SO_PEERCRED checks are still bound to that owner.
-func checkSocketOwner(identity socketIdentity, expectedServerUID *uint32) error {
-	if expectedServerUID != nil && identity.uid != *expectedServerUID {
-		return fmt.Errorf("controlrpc: Unix socket is owned by UID %d, want %d", identity.uid, *expectedServerUID)
+// client was given one. Without it only a socket owned by this client's own
+// UID or by root is accepted: any other owner is a server the caller never
+// named, and nothing else distinguishes it from a look-alike. The parent
+// directory and SO_PEERCRED checks are bound to the accepted owner.
+func checkSocketOwner(identity socketIdentity, expectedServerUID *uint32, clientUID uint32) error {
+	if expectedServerUID != nil {
+		if identity.uid != *expectedServerUID {
+			return fmt.Errorf("controlrpc: Unix socket is owned by UID %d, want %d", identity.uid, *expectedServerUID)
+		}
+		return nil
+	}
+	if identity.uid != 0 && identity.uid != clientUID {
+		return fmt.Errorf("controlrpc: Unix socket is owned by UID %d, which is neither this client's UID nor root; name the expected server UID to accept it", identity.uid)
 	}
 	return nil
 }
