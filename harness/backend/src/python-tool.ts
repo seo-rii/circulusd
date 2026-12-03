@@ -270,9 +270,11 @@ function preparePythonSource(code: string): string {
     linecache.cache[filename] = (len(compiled), None, compiled.splitlines(True), filename)
     # Before 3.13 the default excepthook is C code that reads source lines
     # from the file on disk, never from linecache; the traceback module
-    # reads linecache. A hook the user code installs still replaces this one.
+    # reads linecache. This also replaces a hook a site module installed
+    # (Ubuntu's apport one delegates to the C default); a hook the user code
+    # installs still replaces this one.
     import sys
-    if sys.version_info < (3, 13) and sys.excepthook is sys.__excepthook__:
+    if sys.version_info < (3, 13):
         import traceback
         sys.excepthook = traceback.print_exception
     # Keep the user's __main__ module and globals, without helper bindings.
