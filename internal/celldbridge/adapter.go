@@ -47,6 +47,10 @@ func ValidateBounds(b Bounds) error {
 			return ErrInvalidConfig
 		}
 	}
+	// One transaction must be able to stage a state of the largest size.
+	if b.MaxTransactionBytes < b.MaxStateBytes {
+		return ErrInvalidConfig
+	}
 	return nil
 }
 
@@ -147,8 +151,12 @@ func (s *Storage) Transaction(ctx context.Context, objectID string, callback fun
 		if !validSnapshot(snapshot, objectID, s.bounds) {
 			return celld.CommitToken{}, ErrInvalidResponse
 		}
+		// The footprint bounds what the callback reads and stages on top of the
+		// snapshot. The snapshot state has its own bound (MaxStateBytes) and is
+		// not charged: charging it would refuse a same-size rewrite of a state
+		// near that bound.
 		tx := &transaction{ctx: ctx, transport: s.transport, bounds: s.bounds, snapshot: snapshot.SnapshotRef,
-			state: bytes.Clone(snapshot.State), reads: map[string]receiptRead{}, writes: map[string]celld.StoredReceipt{}, footprint: len(snapshot.State)}
+			state: bytes.Clone(snapshot.State), reads: map[string]receiptRead{}, writes: map[string]celld.StoredReceipt{}}
 		callbackErr := runCallback(tx, callback)
 		if err = ctx.Err(); err != nil {
 			return celld.CommitToken{}, err
