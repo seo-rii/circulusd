@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the selected native fork with private persistent logs and a RAM bound."""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -224,39 +225,49 @@ def main():
     validate_source(source)
     output = arguments.output.absolute()
     output.mkdir(mode=0o700)
-    build_root = arguments.build_root
-    remove_build_root = build_root is None
-    if remove_build_root:
-        build_root = Path(tempfile.mkdtemp(prefix="circulusd-native-celld-build-", dir="/dev/shm"))
-        build_root.chmod(0o700)
-        home = build_root / "cargo"
-        cache = home / "registry/cache/index.crates.io-1949cf8c6b5b557f"
-        cache.mkdir(parents=True)
-        original = Path.home() / ".cargo/registry/cache/index.crates.io-1949cf8c6b5b557f"
-        for package in tomllib.loads((source / "Cargo.lock").read_text())["package"]:
-            if package.get("source", "").startswith("registry+"):
-                name = package["name"] + "-" + package["version"] + ".crate"
-                if (original / name).exists():
-                    shutil.copyfile(original / name, cache / name)
-        shutil.copytree(Path.home() / ".cargo/registry/index", home / "registry/index")
-    else:
-        build_root = build_root.resolve(strict=True)
-        metadata = build_root.stat()
-        allowed_parents = {Path("/dev/shm"), source.parent}
-        if build_root.parent not in allowed_parents or not build_root.name.startswith("circulusd-native-celld-build-") or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o777 != 0o700:
-            raise SystemExit("build root must be an owned private native build cache")
-    logs = Path.home() / "logs"
-    logs.mkdir(mode=0o700, exist_ok=True)
-    logs.chmod(0o700)
-    fd, log = tempfile.mkstemp(prefix="circulusd-native-celld-build-", suffix=".log", dir=logs)
-    os.fchmod(fd, 0o600)
-    status = log + ".status.json"
-    process = subprocess.Popen([
-        sys.executable, str(Path(__file__).resolve()), "--source", str(source),
-        "--output", str(output), "--build-root", str(build_root), "--status", status,
-        *(["--remove-build-root"] if remove_build_root else []),
-        *(argument for name in arguments.pass_environment for argument in ("--pass-environment", name)),
-    ], stdout=fd, stderr=subprocess.STDOUT, start_new_session=True)
+    created_build_root = None
+    try:
+        build_root = arguments.build_root
+        remove_build_root = build_root is None
+        if remove_build_root:
+            build_root = created_build_root = Path(tempfile.mkdtemp(prefix="circulusd-native-celld-build-", dir="/dev/shm"))
+            build_root.chmod(0o700)
+            home = build_root / "cargo"
+            cache = home / "registry/cache/index.crates.io-1949cf8c6b5b557f"
+            cache.mkdir(parents=True)
+            original = Path.home() / ".cargo/registry/cache/index.crates.io-1949cf8c6b5b557f"
+            for package in tomllib.loads((source / "Cargo.lock").read_text())["package"]:
+                if package.get("source", "").startswith("registry+"):
+                    name = package["name"] + "-" + package["version"] + ".crate"
+                    if (original / name).exists():
+                        shutil.copyfile(original / name, cache / name)
+            shutil.copytree(Path.home() / ".cargo/registry/index", home / "registry/index")
+        else:
+            build_root = build_root.resolve(strict=True)
+            metadata = build_root.stat()
+            allowed_parents = {Path("/dev/shm"), source.parent}
+            if build_root.parent not in allowed_parents or not build_root.name.startswith("circulusd-native-celld-build-") or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o777 != 0o700:
+                raise SystemExit("build root must be an owned private native build cache")
+        logs = Path.home() / "logs"
+        logs.mkdir(mode=0o700, exist_ok=True)
+        logs.chmod(0o700)
+        fd, log = tempfile.mkstemp(prefix="circulusd-native-celld-build-", suffix=".log", dir=logs)
+        os.fchmod(fd, 0o600)
+        status = log + ".status.json"
+        process = subprocess.Popen([
+            sys.executable, str(Path(__file__).resolve()), "--source", str(source),
+            "--output", str(output), "--build-root", str(build_root), "--status", status,
+            *(["--remove-build-root"] if remove_build_root else []),
+            *(argument for name in arguments.pass_environment for argument in ("--pass-environment", name)),
+        ], stdout=fd, stderr=subprocess.STDOUT, start_new_session=True)
+    except BaseException:
+        # Nothing has been built yet. Leave neither the new output directory nor a
+        # tmpfs cache behind, so the same command can be run again once fixed.
+        if created_build_root is not None:
+            shutil.rmtree(created_build_root, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            output.rmdir()
+        raise
     os.close(fd)
     print(json.dumps({"pid": process.pid, "log": log, "status": status,
                       "buildRoot": str(build_root), "output": str(output)}, sort_keys=True))
