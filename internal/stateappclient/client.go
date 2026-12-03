@@ -918,6 +918,11 @@ func (client *Client) invokeAuthenticatedIngress(
 	}
 	wantSignature := keyedDigest(responseKey[:], responseFrame)
 	if !hmac.Equal(receivedSignature, wantSignature[:]) {
+		if undecodableRequestRejection(contract, keyID, responseKey, requestDigest, response.StatusCode, contentTypes[0], body, receivedSignature) {
+			return nil, fmt.Errorf("%w: %w", ErrRequestNotDecoded, &RemoteError{
+				Code: "INVALID_ARGUMENT", Message: safeHostErrorMessages["INVALID_ARGUMENT"], Status: response.StatusCode,
+			})
+		}
 		return nil, ErrUnauthenticatedResponse
 	}
 
