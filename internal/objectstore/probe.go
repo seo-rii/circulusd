@@ -67,7 +67,10 @@ func ProbeCAS(ctx context.Context, config ProbeConfig) conformance.Result {
 			reason += ": " + err.Error()
 		}
 		status := conformance.Fail
-		if errors.Is(err, ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		// Rejected credentials keep the probe from running at all, like an
+		// unreachable endpoint; they say nothing about the store's semantics.
+		if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrAccessDenied) ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			status = conformance.Unavailable
 		}
 		return conformance.Result{Component: component, Status: status, Reason: reason, Evidence: evidence}
