@@ -56,6 +56,8 @@ export const PYTHON_TIMEOUT_MS = positiveInteger(process.env.CIRCULUSD_TEST_PYTH
 export const PYTHON_OUTPUT_LIMIT = 16 * 1024;
 export const PYTHON_CODE_LIMIT_BYTES = 64 * 1024;
 export const PYTHON_STDIN_LIMIT_BYTES = 256 * 1024;
+/** How long buffered output is still collected after the script itself has exited. */
+export const PYTHON_OUTPUT_DRAIN_MS = 500;
 
 const PROBE_SCRIPT = "import sys; print(sys.version.split()[0]); print(sys.executable)";
 
@@ -212,8 +214,12 @@ function preparePythonSource(code: string): string {
   const encoded = Buffer.from(code, "utf8").toString("base64");
   return `def __circulusd_prepare_python():
     import base64
+    import linecache
     source = base64.b64decode("${encoded}").decode("utf-8")
-    filename = globals().get("__file__", "<string>")
+    # Not __file__: that file holds this wrapper, so a traceback would quote
+    # the wrapper's lines (the base64 payload among them) for the user's.
+    filename = "script.py"
+    compiled = source
     try:
         body = compile(source, filename, "exec", dont_inherit=True)
     except SyntaxError as original_error:
@@ -260,7 +266,19 @@ function preparePythonSource(code: string): string {
             body = compile(candidate, filename, "exec", dont_inherit=True)
         except SyntaxError:
             raise original_error from None
+        compiled = candidate
         print('note: the code arrived on a single line with literal "\\\\n" escapes; they were converted to real newlines before running.', flush=True)
+    # Tracebacks read source lines from here; an entry without an mtime is never re-read from disk.
+    linecache.cache[filename] = (len(compiled), None, compiled.splitlines(True), filename)
+    # Before 3.13 the default excepthook is C code that reads source lines
+    # from the file on disk, never from linecache; the traceback module
+    # reads linecache. This also replaces a hook a site module installed
+    # (Ubuntu's apport one delegates to the C default); a hook the user code
+    # installs still replaces this one.
+    import sys
+    if sys.version_info < (3, 13):
+        import traceback
+        sys.excepthook = traceback.print_exception
     # Keep the user's __main__ module and globals, without helper bindings.
     del globals()["__circulusd_prepare_python"]
     return body
@@ -442,8 +460,16 @@ function spawnCollect(
       settle();
       reject(error);
     });
-    child.on("close", (exitCode, signal) => {
+    let finished = false;
+    let drain: NodeJS.Timeout | undefined;
+    const finish = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(drain);
       settle();
+      // A descendant may still hold the pipes; stop reading so nothing keeps them (or the event loop) alive.
+      child.stdout.destroy();
+      child.stderr.destroy();
       resolve({
         stdout: stdout.finish(),
         stderr: stderr.finish(),
@@ -453,7 +479,19 @@ function spawnCollect(
         cancelled,
         durationMs: Date.now() - started,
       });
+    };
+    // 'close' waits for every holder of the output pipes. A descendant that
+    // left the process group (start_new_session, setsid) survives killTree and
+    // can hold them for as long as it lives, so the script's own exit plus a
+    // short drain window ends the call. A descendant still in the group would
+    // otherwise outlive the call, so the group is killed before it ends.
+    child.on("exit", (exitCode, signal) => {
+      drain = setTimeout(() => {
+        killTree(child);
+        finish(exitCode, signal);
+      }, PYTHON_OUTPUT_DRAIN_MS);
     });
+    child.on("close", finish);
     // EPIPE when the script exits without reading stdin is not an error.
     child.stdin.on("error", () => {});
     child.stdin.end(options.stdin);

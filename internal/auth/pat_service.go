@@ -227,7 +227,7 @@ func (service *PATService) Authenticate(
 			}
 			return PATPrincipal{}, fmt.Errorf("load PAT: %w", err)
 		}
-		now := service.now().UTC()
+		now := patUseTime(record, service.now())
 		if err := verifyPATSnapshot(plaintext, record, requiredScope, now); err != nil {
 			return PATPrincipal{}, err
 		}

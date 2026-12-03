@@ -101,7 +101,7 @@ func TestQualifyReportReferenceProbePassesButIsNotPromotable(t *testing.T) {
 
 func TestQualifyReportNonReferenceProbeSatisfiesProductionProfile(t *testing.T) {
 	t.Parallel()
-	report := QualifyReport(context.Background(), fakeProbe{provenance: Provenance{Version: "1.0", Reference: false}})
+	report := QualifyReport(context.Background(), fakeProbe{provenance: Provenance{Version: "1.0", BinaryDigest: "sha256:" + strings.Repeat("ab", 32), Reference: false}})
 	for _, result := range report.Results {
 		if result.Status != conformance.Pass {
 			t.Fatalf("component %q = %s, want PASS", result.Component, result.Status)
@@ -185,5 +185,32 @@ func TestRequiredChecksMatchDoctorComponentSet(t *testing.T) {
 		if components[i] != want[i] {
 			t.Fatalf("component set drifted from the doctor profile: got %v, want %v", components, want)
 		}
+	}
+}
+
+func TestQualifyReportProbeWithoutBinaryDigestIsNotPromotable(t *testing.T) {
+	t.Parallel()
+	// The zero Provenance is what a test double returns when it sets nothing.
+	report := QualifyReport(context.Background(), fakeProbe{})
+	if len(report.Results) == 0 {
+		t.Fatal("QualifyReport returned no results")
+	}
+	required := make([]string, 0, len(report.Results))
+	for _, result := range report.Results {
+		if result.Status != conformance.Pass {
+			t.Fatalf("component %q = %s, want PASS", result.Component, result.Status)
+		}
+		if result.Evidence.Class != conformance.EvidenceClassReferenceOnly {
+			t.Fatalf("component %q evidence = %+v, want reference-only without a binary digest", result.Component, result.Evidence)
+		}
+		required = append(required, result.Component)
+	}
+	collector := conformance.NewCollector()
+	if err := collector.Merge(report); err != nil {
+		t.Fatalf("Merge() error = %v", err)
+	}
+	profile := conformance.Profile{Name: "production", Production: true, Required: required}
+	if err := collector.Evaluate(profile); err == nil {
+		t.Fatal("production profile accepted a PASS from a probe that named no binary")
 	}
 }

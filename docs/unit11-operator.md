@@ -458,11 +458,15 @@ caller. Configure `CIRCULUSD_STATE_ADMISSION_POLICY` as an immutable object or
 JSON string containing exactly `{"turnLeaseTTLms":120000}`; permitted TTLs are
 1–300000 milliseconds. An optional `maxTurnWallClockMs` (default 7200000, more
 than the TTL and at most 86400000) bounds how long one turn's lease can be
-renewed. Missing or malformed policy prevents planning, lease renewal, and
-activation-time lease grants.
+renewed. Missing or malformed policy prevents planning, admission through
+`session-turn:admit`, lease renewal, and activation-time lease grants.
 
 A turn's lease is granted when it becomes active, so a queued turn does not
-expire while the turn before it runs. The lease holder extends it with the
+expire while the turn before it runs. This also holds for a turn that is
+admitted directly as active: its lease is the owner's time plus the policy TTL.
+The `leaseExpiresAt` in an admission request is only the recorded admission
+lease and must still be in the future; it never sets the granted lease. The
+lease holder extends it with the
 broker `renew-lease` operation (its exact fence; the new expiry is
 min(now + TTL, activation + maxTurnWallClockMs)). The broker `request-abort`
 operation aborts the active turn or cancels a queued one, and
