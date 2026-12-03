@@ -102,7 +102,9 @@ export function brokerPublicError(value: unknown): void {
 
 const base = ["snapshot", "operationKey"];
 const effectBase = [...base, "key", "operationDigest"];
-const operationFields: Readonly<Record<string, readonly string[]>> = {
+// The body fields of each broker operation. The broker ingress admits only
+// these bodies, and parseSessionBrokerRequest checks them again in the cell.
+export const SESSION_BROKER_BODY_FIELDS = Object.freeze({
   "read-turn": [],
   "lookup-operation": ["kind", "operationKey", "operationDigest"],
   "acquire-step": [...base, "nowUnixMs", "budget"],
@@ -117,7 +119,8 @@ const operationFields: Readonly<Record<string, readonly string[]>> = {
   "renew-lease": ["turnId", "fence", "operationKey", "nowUnixMs"],
   "request-abort": ["turnId", "operationKey", "abortReason"],
   "finalize-abort": ["turnId", "operationKey"],
-};
+} as const satisfies Readonly<Record<string, readonly string[]>>);
+const operationFields: Readonly<Record<string, readonly string[]>> = SESSION_BROKER_BODY_FIELDS;
 
 export function isSessionBrokerTurnControl(operation: string): operation is "renew-lease" | "request-abort" | "finalize-abort" {
   return operation === "renew-lease" || operation === "request-abort" || operation === "finalize-abort";

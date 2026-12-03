@@ -24,8 +24,10 @@ import { ADMISSION_PLANNING_FIELDS, parseSessionAdmissionPlanningRequest,
 import {
   HOST_RPC_CONTRACTS,
   HOST_RPC_FALLBACK_REQUEST_ID,
+  SAFE_ERROR_MESSAGES,
   type HostRpcErrorCode,
 } from "./rpc.ts";
+import { SESSION_BROKER_BODY_FIELDS } from "../session/broker-validation.ts";
 
 const INGRESS_PATH = "/circulusd/state/v1/session-events:read";
 const INGRESS_CONTENT_TYPE = "application/vnd.circulusd.state-ingress+cbor";
@@ -138,34 +140,6 @@ const HOST_CONTRACT = HOST_RPC_CONTRACTS["session.read-events"];
 const DISPATCH_START_HOST_CONTRACT = HOST_RPC_CONTRACTS["session.execute"];
 const ZERO_DIGEST = `sha256:${"0".repeat(64)}` as const;
 const textEncoder = new TextEncoder();
-
-// Byte-identical to rpc.ts and Go stateappclient's safeHostErrorMessages: the Go
-// client rejects any other code and message pair as an invalid response.
-const SAFE_HOST_ERROR_MESSAGES = Object.freeze({
-  INVALID_ARGUMENT: "The RPC request is invalid.",
-  NOT_FOUND: "The requested resource was not found.",
-  ALREADY_EXISTS: "The requested resource already exists.",
-  CONFLICT: "The operation conflicts with current state.",
-  IDEMPOTENCY_CONFLICT: "The idempotency key conflicts with an earlier request.",
-  PERMISSION_DENIED: "The operation is not permitted.",
-  FAILED_PRECONDITION: "A required precondition was not satisfied.",
-  STALE_GENERATION: "The supplied generation is stale.",
-  STALE_DISPATCH_ATTEMPT: "The supplied dispatch attempt is stale.",
-  DISPATCH_ALREADY_STARTED: "The dispatch attempt already has a start claim.",
-  DIGEST_MISMATCH: "A supplied digest does not match its value.",
-  NEEDS_CONFIRMATION: "The operation requires confirmation.",
-  ABORTED: "The operation was aborted.",
-  LEASE_EXPIRED: "The supplied lease has expired.",
-  RESOURCE_EXHAUSTED: "The RPC response exceeds its operation limit.",
-  STORAGE_CONTRACT: "The durable storage contract is unavailable.",
-  CELL_ID_MISMATCH: "The request was routed to the wrong durable cell.",
-  NOT_INITIALIZED: "The durable aggregate is not initialized.",
-  INITIALIZATION_CONFLICT: "The initialization conflicts with stored state.",
-  STRUCTURED_CLONE_FAILED: "The value cannot cross the durable storage boundary.",
-  CORRUPT_STATE: "The durable aggregate state is invalid.",
-  INVALID_AGGREGATE_OUTPUT: "The aggregate produced an invalid result.",
-  INTERNAL_ERROR: "The operation could not be completed.",
-} as const satisfies Readonly<Record<HostRpcErrorCode, string>>);
 
 type IngressSecretEnvironment = Env & {
   readonly CIRCULUSD_STATE_BROKER_CURRENT_KEY_ID?: string;
@@ -354,22 +328,7 @@ const BROKER_INGRESS = Object.freeze({
 
 // Body semantics and trusted policy are checked atomically by SessionCell.
 // This boundary only admits the fixed union, never a generic aggregate command.
-const BROKER_BODY_FIELDS = Object.freeze({
-  "read-turn": [],
-  "lookup-operation": ["kind", "operationKey", "operationDigest"],
-  "acquire-step": ["snapshot", "operationKey", "nowUnixMs", "budget"],
-  "commit-step": ["snapshot", "operationKey", "requestDigest", "permitOpaque", "nowUnixMs", "step"],
-  dispatch: ["snapshot", "key", "operationKey", "operationDigest", "preparationOpaque", "providerRequestId", "providerRouteDigest", "nowUnixMs", "deadlineUnixMs"],
-  "claim-start": ["snapshot", "key", "dispatchOpaque", "commandDigest", "nowUnixMs"],
-  confirm: ["snapshot", "key", "operationKey", "operationDigest", "dispatchAttempt", "providerRequestId", "providerRouteDigest", "externalCommitId", "resultRef"],
-  settle: ["snapshot", "key", "operationKey", "operationDigest", "dispatchAttempt", "externalCommitId", "resultRef", "error", "settlement"],
-  block: ["snapshot", "key", "operationKey", "operationDigest", "reason"],
-  "prepare-retry": ["snapshot", "key", "operationKey", "operationDigest", "nowUnixMs", "deadlineUnixMs", "userConfirmed"],
-  "settle-recovery": ["snapshot", "key", "operationKey", "operationDigest", "kind", "error"],
-  "renew-lease": ["turnId", "fence", "operationKey", "nowUnixMs"],
-  "request-abort": ["turnId", "operationKey", "abortReason"],
-  "finalize-abort": ["turnId", "operationKey"],
-} as const);
+const BROKER_BODY_FIELDS = SESSION_BROKER_BODY_FIELDS;
 
 function ordinaryBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
@@ -554,7 +513,7 @@ function hostFailureEnvelope(
     requestId,
     payload: {
       ok: false,
-      error: { code, message: SAFE_HOST_ERROR_MESSAGES[code] },
+      error: { code, message: SAFE_ERROR_MESSAGES[code] },
     },
   };
 }
@@ -772,7 +731,7 @@ async function sanitizeHostResponse(
     !hasExactFields(payload.error, ["code", "message"]) ||
     typeof payload.error.code !== "string" ||
     !Object.prototype.hasOwnProperty.call(
-      SAFE_HOST_ERROR_MESSAGES,
+      SAFE_ERROR_MESSAGES,
       payload.error.code,
     )
   ) {

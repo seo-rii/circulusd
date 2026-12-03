@@ -96,9 +96,11 @@ function assertLive(state: SessionAggregateState, now: number, allowAbort = fals
 }
 // A durable start claim is never reopened. Until trusted time passes the
 // attempt's permit deadline plus the start grace, its provider may still be
-// called, so no transition may close or replace the attempt. Afterwards the
-// attempt may be closed as unknown (interrupted, blocked, or replaced by
-// attempt+1); the caller's subordinate-ledger reading cannot override this.
+// called, so no transition may close the attempt as unknown or replace it.
+// Afterwards the attempt may be closed as unknown (interrupted, blocked, or
+// replaced by attempt+1). A terminal external fact still settles it at any
+// time (SPEC §35.7): confirm records a commit, and settle-recovery with kind
+// "failed" records a matching invocation-ledger failure.
 function assertStartClosable(effect: SessionEffect, now: number): void {
   if (effect.lastDispatch?.start !== null && effect.lastDispatch?.start !== undefined &&
     !dispatchStartGraceElapsed(effect, now)) {
