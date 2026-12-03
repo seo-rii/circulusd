@@ -173,9 +173,9 @@ func runServe(args []string) int {
 		writeJSON(response, http.StatusOK, map[string]any{"sessions": sandboxes.list()})
 	}))
 	mux.HandleFunc("DELETE /v1/sessions/{session}", authorized(func(response http.ResponseWriter, request *http.Request) {
-		key := safeDirectory(request.PathValue("session"))
-		if !sandboxes.closeSession(key) {
-			writeJSON(response, http.StatusNotFound, map[string]string{"error": "no sandbox for session " + key})
+		session := request.PathValue("session")
+		if !sandboxes.closeSession(session) {
+			writeJSON(response, http.StatusNotFound, map[string]string{"error": "no sandbox for session " + session})
 			return
 		}
 		writeJSON(response, http.StatusAccepted, map[string]string{"status": "stopping"})

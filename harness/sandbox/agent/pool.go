@@ -68,7 +68,7 @@ func (p *pool) run(ctx context.Context, request runRequest) (*runResult, error) 
 	if err := validateRunRequest(request); err != nil {
 		return nil, err // before a sandbox is launched for it
 	}
-	sb, err := p.acquire(safeDirectory(request.SessionID), request.SessionID)
+	sb, err := p.acquire(request.SessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -112,12 +112,15 @@ func (p *pool) run(ctx context.Context, request runRequest) (*runResult, error) 
 	return result, nil
 }
 
-func (p *pool) acquire(key, sessionID string) (*sessionSandbox, error) {
+// acquire returns the session's sandbox, creating it on first use. Sessions
+// are keyed by their exact id: distinct ids never share a sandbox.
+func (p *pool) acquire(sessionID string) (*sessionSandbox, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return nil, errors.New("sandbox agent is shutting down")
 	}
+	key := sessionID
 	sb := p.sessions[key]
 	if sb == nil {
 		if len(p.sessions) >= p.limit {
