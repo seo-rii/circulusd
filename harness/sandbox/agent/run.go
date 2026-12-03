@@ -16,6 +16,7 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/hancomac/circulusd/api/generated/circulus/v1alpha"
+	"github.com/hancomac/circulusd/internal/sandboxrpc"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -138,16 +139,32 @@ func digestBytes(digest string, fallback []byte) []byte {
 
 // shouldRelaunch reports errors that a fresh sandboxd generation cures: a full
 // idempotency ledger, or a sandboxd that no longer answers (gone or wedged).
-// Anything else (a permit rejected, a protocol violation) would recur.
+// Anything else (a permit rejected, a protocol violation) would recur. Other
+// resource_exhausted errors name a bound on one attachment or one message, so
+// they are no reason to throw the session's sandbox and workspace away.
 func shouldRelaunch(err error) bool {
 	if err == nil {
 		return false
 	}
 	switch connect.CodeOf(err) {
-	case connect.CodeResourceExhausted, connect.CodeUnavailable, connect.CodeDeadlineExceeded:
+	case connect.CodeResourceExhausted:
+		return sandboxrpc.ExhaustedReason(err) == sandboxrpc.ExhaustedIdempotencyLedger
+	case connect.CodeUnavailable, connect.CodeDeadlineExceeded:
 		return true
 	}
 	return errors.Is(err, context.DeadlineExceeded)
+}
+
+// canReattach reports stream failures after which the process is still there
+// to be followed from the last seen sequence: sandboxd disconnected this
+// attachment for lagging behind a terminated process, or it had no attachment
+// capacity left at that moment.
+func canReattach(err error) bool {
+	switch sandboxrpc.ExhaustedReason(err) {
+	case sandboxrpc.ExhaustedOutputBackpressure, sandboxrpc.ExhaustedAttachmentCapacity:
+		return true
+	}
+	return false
 }
 
 // errInvalidRequest marks caller mistakes (reported as 400, not 500).
@@ -431,9 +448,10 @@ func (c *capture) push(chunk []byte) {
 
 // collect follows the process event stream until the exit event. One Attach
 // RPC is bounded by the protocol's maximum deadline, so a long run re-attaches
-// after the last seen sequence; any other stream failure is fatal. feed starts
-// once the first event shows the stream is attached, and is stopped before
-// the executor sends a cancel of its own.
+// after the last seen sequence. It does the same when sandboxd disconnects a
+// lagging attachment or has no attachment capacity; any other stream failure
+// is fatal. feed starts once the first event shows the stream is attached, and
+// is stopped before the executor sends a cancel of its own.
 func (e *executor) collect(ctx context.Context, handle *v1.ProcessHandle, timeout time.Duration, feed *stdinFeed) (*runResult, error) {
 	var stdout, stderr capture
 	started := time.Now()
@@ -509,7 +527,7 @@ func (e *executor) collect(ctx context.Context, handle *v1.ProcessHandle, timeou
 			e.cancel(handle, "no exit within deadline")
 			return nil, fmt.Errorf("sandbox process did not report an exit within its deadline (%v)", streamErr)
 		}
-		if streamErr != nil && !attachExpired {
+		if streamErr != nil && !attachExpired && !canReattach(streamErr) {
 			_ = feed.stop()
 			e.cancel(handle, "attach stream failed")
 			return nil, fmt.Errorf("sandbox process stream failed: %w", streamErr)
