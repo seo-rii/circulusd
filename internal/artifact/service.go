@@ -472,8 +472,14 @@ func (service *Service) Open(ctx context.Context, request OpenRequest) (OpenedAr
 		return OpenedArtifact{}, ErrStorageCorruption
 	}
 	object, err := service.blobs.Get(ctx, record.ObjectKey)
+	if errors.Is(err, ErrBlobNotFound) {
+		// An active record whose object is gone is lost data.
+		return OpenedArtifact{}, fmt.Errorf("%w: artifact object is missing", ErrStorageCorruption)
+	}
 	if err != nil {
-		return OpenedArtifact{}, fmt.Errorf("%w: load artifact object", ErrStorageCorruption)
+		// A cancellation or an unreachable store says nothing about the
+		// stored bytes; report it as it is so the caller can retry.
+		return OpenedArtifact{}, fmt.Errorf("load artifact object: %w", err)
 	}
 	if object.Key != record.ObjectKey || object.Version == "" || object.Digest != record.ContentDigest || int64(len(object.Data)) != record.Size ||
 		!validDigest(object.Digest) || digestBytes(object.Data) != object.Digest {
