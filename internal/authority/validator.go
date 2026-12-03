@@ -137,7 +137,7 @@ func (validator *Validator) ValidateAdmission(
 	}
 	now := validator.currentTime()
 	if now.UnixNano() < claims.issuedAtUnixNano {
-		return ErrInvalidAuthority
+		return ErrAuthorityNotYetValid
 	}
 	if err := validateSnapshot(snapshot, now, true); err != nil {
 		return err
@@ -184,10 +184,11 @@ func (validator *Validator) Renew(
 	if err != nil {
 		return TurnAuthority{}, err
 	}
+	// An authority issued after the current time (the host clock stepped
+	// back) is renewed like any other: the new one is issued from now and
+	// expires at most one TTL from now, so the holder is not locked out until
+	// the clock catches up.
 	now := validator.currentTime()
-	if now.UnixNano() < claims.issuedAtUnixNano {
-		return TurnAuthority{}, ErrInvalidAuthority
-	}
 	if err := validateSnapshot(snapshot, now, true); err != nil {
 		return TurnAuthority{}, err
 	}
@@ -315,10 +316,9 @@ func (validator *Validator) ValidateSettlement(
 	if err != nil {
 		return err
 	}
+	// Settlement does not depend on wall-clock time, so a host clock that
+	// stepped back since issue does not invalidate it either.
 	now := validator.currentTime()
-	if now.UnixNano() < claims.issuedAtUnixNano {
-		return ErrInvalidAuthority
-	}
 	if err := validateSnapshot(snapshot, now, false); err != nil {
 		return err
 	}
