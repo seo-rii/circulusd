@@ -176,10 +176,9 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 		if !socketSet {
 			*socketPath = roleSocketPath
 		}
-		if !filepath.IsAbs(*socketPath) || filepath.Clean(*socketPath) != *socketPath ||
-			*socketPath == string(filepath.Separator) || *timeout <= 0 || *timeout > maximumControlTimeout {
+		if !validControlSocketPath(*socketPath) || *timeout <= 0 || *timeout > maximumControlTimeout {
 			if dependencies.stderr != nil {
-				fmt.Fprintln(dependencies.stderr, "platformctl: socket must be canonical and absolute and timeout must be within (0, 5m]")
+				fmt.Fprintln(dependencies.stderr, "platformctl: socket must be canonical, absolute, at most 107 bytes and free of control characters, and timeout must be within (0, 5m]")
 			}
 			return 2
 		}
@@ -358,9 +357,7 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 	controlSockets := []string{*platformdSocket, *agentdSocket, *executordSocket}
 	seenControlSockets := make(map[string]struct{}, len(controlSockets))
 	for _, path := range controlSockets {
-		if !filepath.IsAbs(path) || filepath.Clean(path) != path ||
-			path == string(filepath.Separator) || len(path) > maximumControlPathBytes ||
-			!utf8.ValidString(path) || strings.IndexFunc(path, unicode.IsControl) >= 0 {
+		if !validControlSocketPath(path) {
 			invalidControlSocket = true
 		}
 		if _, duplicate := seenControlSockets[path]; duplicate {
@@ -679,4 +676,13 @@ func defaultDependencies() commandDependencies {
 			return response, nil
 		},
 	}
+}
+
+// validControlSocketPath is the path rule both subcommands apply to a control
+// socket before dialing it: canonical, absolute, not the root, short enough
+// for sockaddr_un, valid UTF-8 and free of control characters.
+func validControlSocketPath(path string) bool {
+	return filepath.IsAbs(path) && filepath.Clean(path) == path &&
+		path != string(filepath.Separator) && len(path) <= maximumControlPathBytes &&
+		utf8.ValidString(path) && strings.IndexFunc(path, unicode.IsControl) < 0
 }

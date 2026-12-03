@@ -370,7 +370,7 @@ platformctl capabilities [--server-role ROLE] [--socket PATH] [--timeout DURATIO
 | Flag | Default | Meaning |
 |---|---|---|
 | `--server-role` | `platformd` | Role the server must authenticate as: `platformd`, `agentd` or `executord`. |
-| `--socket` | the role's socket | Control socket path. Canonical and absolute. Defaults to `/run/pi-platform/platformd.sock`, `/run/pi-platform/agentd.sock` or `/run/pi-platform/executord.sock` for the selected role. |
+| `--socket` | the role's socket | Control socket path. Canonical and absolute, at most 107 bytes, and free of control characters. Defaults to `/run/pi-platform/platformd.sock`, `/run/pi-platform/agentd.sock` or `/run/pi-platform/executord.sock` for the selected role. |
 | `--timeout` | `30s` | Request timeout. Must be greater than 0 and at most `5m`. |
 | `--server-uid` | none | UID that must own the socket and serve it. Without it, the socket must be owned by the caller's UID or by root. |
 | `--socket-group` | none | GID the socket may be shared with. Without it, only a `0600` socket is accepted. |
