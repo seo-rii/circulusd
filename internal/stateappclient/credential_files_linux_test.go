@@ -127,6 +127,59 @@ func TestLoadRootKeyFileRejectsNonCanonicalKeyEncodingWithoutDisclosure(t *testi
 	}
 }
 
+func TestLoadRootKeyFileNamesTheRuleItBreaks(t *testing.T) {
+	t.Parallel()
+
+	ownerUID := uint32(os.Geteuid())
+	valid := strings.Repeat("31", 32)
+	contents := func(text string, mode os.FileMode) func(*testing.T) string {
+		return func(t *testing.T) string {
+			path := filepath.Join(t.TempDir(), "root.key")
+			if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}
+	}
+	tests := map[string]struct {
+		path  func(*testing.T) string
+		owner uint32
+		want  string
+	}{
+		"trailing newline":          {contents(valid+"\n", 0o600), ownerUID, "ends with a newline"},
+		"maximum, trailing newline": {contents(strings.Repeat("31", 256)+"\n", 0o600), ownerUID, "ends with a newline"},
+		"odd length":                {contents(valid+"1", 0o600), ownerUID, "odd number of hexadecimal digits"},
+		"too short":                 {contents(valid[:62], 0o600), ownerUID, "holds 62 bytes; a key is 64 to 512"},
+		"too long":                  {contents(strings.Repeat("31", 257), 0o600), ownerUID, "holds 514 bytes"},
+		"group readable":            {contents(valid, 0o640), ownerUID, "mode is 0640; it must be 0400 or 0600"},
+		"other owner":               {contents(valid, 0o600), ownerUID ^ 1, "not owned by the service user"},
+		"directory":                 {func(t *testing.T) string { return t.TempDir() }, ownerUID, "not a regular file"},
+		"hard link": {func(t *testing.T) string {
+			path := contents(valid, 0o600)(t)
+			if err := os.Link(path, path+".alias"); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}, ownerUID, "more than one hard link"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := loadRootKeyFile(test.path(t), test.owner)
+			if !errors.Is(err, ErrInvalidCredentialFile) || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("loadRootKeyFile() error = %v, want one naming %q", err, test.want)
+			}
+			if strings.Contains(err.Error(), valid[:16]) {
+				t.Fatal("loadRootKeyFile() disclosed credential file contents in its error")
+			}
+		})
+	}
+}
+
 func TestLoadRootKeyFileRejectsUnsafeFilesystemObjects(t *testing.T) {
 	t.Parallel()
 
