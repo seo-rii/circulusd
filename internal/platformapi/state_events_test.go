@@ -489,6 +489,24 @@ func TestSessionEventPageValidatesSnapshotAndEveryEventFamily(t *testing.T) {
 		t.Fatalf("ReadSessionEventPage() = %#v", got)
 	}
 
+	// An effect can be externally committed without a result artifact; the
+	// state app then records a null resultRef.
+	withoutResult := page
+	withoutResult.Events = append([]platformapi.SessionPublicEvent(nil), page.Events...)
+	withoutResult.Events[4].ResultRef = ""
+	reader.page = withoutResult
+	got, err = service.ReadSessionEventPage(context.Background(), stateEventRequest(0, 16))
+	if err != nil || len(got.Events) != 7 || got.Events[4].ExternalCommitID != "commit-tool" || got.Events[4].ResultRef != "" {
+		t.Fatalf("ReadSessionEventPage(external commit without result) = %#v, %v", got, err)
+	}
+	invalidResult := page
+	invalidResult.Events = append([]platformapi.SessionPublicEvent(nil), page.Events...)
+	invalidResult.Events[4].ResultRef = "result\x00tool"
+	reader.page = invalidResult
+	if _, err := service.ReadSessionEventPage(context.Background(), stateEventRequest(0, 16)); !errors.Is(err, platformapi.ErrRepositoryFailure) {
+		t.Fatalf("ReadSessionEventPage(control character in resultRef) error = %v, want ErrRepositoryFailure", err)
+	}
+
 	active := emptyStateEventPage()
 	active.Snapshot.ActiveTurnID = stateEventString("turn-active")
 	active.Snapshot.TurnStatus = stateEventTurnStatus(platformapi.TurnActive)

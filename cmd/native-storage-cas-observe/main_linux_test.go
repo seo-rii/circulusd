@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -298,6 +299,72 @@ func TestRunFailureDoesNotRetainSuccessfulFactsOrProviderMessages(t *testing.T) 
 	encoded, _ := os.ReadFile(outputPath)
 	if len(encoded) != 0 || stdout.Len() != 0 || strings.Contains(stderr.String(), "private-provider-message") || strings.Contains(stderr.String(), "fixture-secret") {
 		t.Fatal("failed observation fabricated facts or disclosed provider text")
+	}
+	// The reserved report is removed, so the same command can run again once
+	// the store answers.
+	if _, err := os.Lstat(outputPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unavailable observation left a reserved report: %v", err)
+	}
+	stderr.Reset()
+	if code := run(context.Background(), []string{"--config", configPath, "--output", outputPath}, &stdout, &stderr, func(string) string { return "" }); code != 0 {
+		t.Fatalf("rerun after an unavailable observation: code %d: %s", code, stderr.String())
+	}
+}
+
+func TestRunRetainsFactsOfUnenforcedPreconditions(t *testing.T) {
+	for name, test := range map[string]struct {
+		fixture *conditionalFixture
+		stale   uint32
+	}{
+		// The store accepts every conditional write: status 0 is the fact.
+		"ignored preconditions": {&conditionalFixture{ignorePreconditions: true}, 0},
+		// The store refuses, but not with the 412 the contract requires.
+		"wrong rejection status": {&conditionalFixture{staleFailure: 409}, 409},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath, outputPath := privateConfig(t, fixtureOptions(t, test.fixture))
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), []string{"--config", configPath, "--output", outputPath}, &stdout, &stderr, func(string) string { return "" })
+			if code != 1 || !strings.HasPrefix(stderr.String(), "FAIL: the store did not enforce conditional writes") || stdout.Len() != 0 {
+				t.Fatalf("completed negative observation: code %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
+			}
+			if strings.Contains(stderr.String(), "private-provider-message") || strings.Contains(stderr.String(), "fixture-secret") {
+				t.Fatal("negative observation disclosed provider text")
+			}
+			encoded, err := os.ReadFile(outputPath)
+			if err != nil {
+				t.Fatalf("negative observation was not retained: %v", err)
+			}
+			var facts issuance.CASFacts
+			if issuance.DecodeStrict(encoded, &facts) != nil || facts.InitialETag == "" || facts.StaleUpdateStatus != test.stale ||
+				facts.Winners != 0 || facts.CurrentETag != "" {
+				t.Fatalf("retained facts = %+v", facts)
+			}
+			test.fixture.mu.Lock()
+			defer test.fixture.mu.Unlock()
+			if test.fixture.data != nil {
+				t.Fatalf("probe object left behind: %q", test.fixture.data)
+			}
+		})
+	}
+}
+
+func TestObserveSeparatesViolationsFromUnavailableStores(t *testing.T) {
+	observed := func(fixture *conditionalFixture) error {
+		_, err := observe(context.Background(), fixtureOptions(t, fixture), time.Second, bytes.NewReader(make([]byte, 16)))
+		return err
+	}
+	if err := observed(&conditionalFixture{ignorePreconditions: true}); !errors.Is(err, errViolation) {
+		t.Fatalf("ignored preconditions: %v, want a violation", err)
+	}
+	if err := observed(&conditionalFixture{staleFailure: 409}); !errors.Is(err, errViolation) {
+		t.Fatalf("409 instead of 412: %v, want a violation", err)
+	}
+	// A server error is not an answer about the precondition.
+	for _, fixture := range []*conditionalFixture{{staleFailure: 503}, {firstFailure: 503}} {
+		if err := observed(fixture); err == nil || errors.Is(err, errViolation) {
+			t.Fatalf("server error: %v, want an unavailable observation", err)
+		}
 	}
 }
 

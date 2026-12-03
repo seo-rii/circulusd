@@ -33,8 +33,20 @@ def digest(path):
     return "sha256:" + value.hexdigest()
 
 
+def git(source, *arguments):
+    # The checkout's own Git state is not reviewed input. Inherited GIT_* variables, replace
+    # objects, a configured work tree, an fsmonitor hook, an external diff driver or a textconv
+    # filter could each make Git describe a tree other than the one Cargo compiles.
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    environment["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return subprocess.check_output([
+        "git", "-C", str(source), "--work-tree=" + str(source), "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false", *arguments,
+    ], env=environment)
+
+
 def validate_source(source):
-    actual = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+    actual = git(source, "rev-parse", "HEAD").decode().strip()
     if actual != COMMIT:
         raise ValueError("not the pinned source commit")
     package = Path(__file__).resolve().parent
@@ -47,23 +59,35 @@ def validate_source(source):
     fixture = "fixtures/state-production-probe-v1alpha1.json"
     if digest(source / "crates/circulusd-native-proof" / fixture) != digest(package / fixture):
         raise ValueError("native proof fixture differs from reviewed source")
-    patch = subprocess.check_output([
-        "git", "-C", str(source), "diff", COMMIT, "--", "crates/celld/Cargo.toml",
+    # `git diff` trusts the index for entries marked assume-unchanged or skip-worktree and so
+    # reports no edit to them. `ls-files -v` tags an ordinary tracked file "H".
+    flagged = [line for line in git(source, "ls-files", "-v").decode().splitlines() if not line.startswith("H ")]
+    if flagged:
+        raise ValueError("tracked source files are hidden from comparison")
+    patch = git(
+        source, "diff", "--no-ext-diff", "--no-textconv", COMMIT, "--", "crates/celld/Cargo.toml",
         "crates/celld/lib.rs", "crates/celld/fleet.rs", "crates/celld/main.rs",
         "crates/celld/control_plane.rs", "crates/celld/js/harness.js",
-    ])
+    )
     if patch != (package / "celld-native.patch").read_bytes():
         raise ValueError("native source patch differs from reviewed patch")
-    changed = set(subprocess.check_output(["git", "-C", str(source), "diff", COMMIT, "--name-only"], text=True).splitlines())
+    changed = set(git(source, "diff", "--no-ext-diff", "--no-textconv", COMMIT, "--name-only").decode().splitlines())
     allowed = {"Cargo.lock", "crates/celld/Cargo.toml", "crates/celld/lib.rs", "crates/celld/fleet.rs", "crates/celld/main.rs", "crates/celld/control_plane.rs", "crates/celld/js/harness.js"}
     if not changed <= allowed:
         raise ValueError("unexpected source edits")
     # `git diff` ignores untracked files, yet Cargo builds any new module, build script or
     # .cargo/config it finds. Only the copied proof crate and apply.py's record may be new.
-    untracked = set(subprocess.check_output(["git", "-C", str(source), "ls-files", "--others", "--exclude-standard"], text=True).splitlines())
+    # Ignored files are listed too: .git/info/exclude and a user's global excludes are not
+    # reviewed input, and Cargo reads a file whether or not Git ignores it.
+    untracked = set(git(source, "ls-files", "--others").decode().splitlines())
     expected = {"circulusd-native-source.json", "crates/circulusd-native-proof/Cargo.toml", "crates/circulusd-native-proof/src/lib.rs", "crates/circulusd-native-proof/" + fixture}
     if not untracked <= expected:
         raise ValueError("unexpected untracked source files")
+    # Cargo merges .cargo/config.toml from every directory above the one it runs in. Those
+    # directories are outside the checkout, so neither comparison above can see them.
+    for directory in source.parents:
+        if any((directory / ".cargo" / name).exists() for name in ("config", "config.toml")):
+            raise ValueError("Cargo configuration above the source checkout")
     return {"patchDigest": digest(package / "celld-native.patch"), "nativeProofSourceDigest": digest(payload), "cargoLockDigest": digest(source / "Cargo.lock")}
 
 
@@ -92,6 +116,9 @@ def build(source, output, build_root, status, remove_build_root=False, pass_envi
             "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1",
             "RUSTY_V8_CACHE": str(build_root / "v8cache"),
         })
+        # A reused build root is CARGO_HOME; a configuration left in it would apply as well.
+        if any((build_root / "cargo" / name).exists() for name in ("config", "config.toml")):
+            raise ValueError("Cargo configuration in the build root")
         compiler = subprocess.check_output(["rustc", "+1.97.0", "--version"], text=True).strip()
         command = ["cargo", "+1.97.0", "build", "--locked", "--release", "--package", "celld", "--jobs", "1"]
         print("compiler", compiler, flush=True)
