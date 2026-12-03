@@ -87,6 +87,12 @@ type trackedStop struct {
 	reason  string
 }
 
+// defaultManagerStopTimeout bounds one ShardProcess.Stop call. A workerd stop
+// is at most a 30 s grace period plus a 30 s cgroup drain; a call that has not
+// returned by then fails as retryable, so one hung stop cannot hold Sweep,
+// Observe, a launch or an admission barrier forever. Sweep retries it.
+const defaultManagerStopTimeout = 2 * time.Minute
+
 type releaseCleanup struct {
 	placementGeneration uint64
 	key                 shardProcessKey
@@ -111,6 +117,7 @@ type Manager struct {
 	pendingSessions     map[identity.ID]*launchPending
 	pendingScopes       map[string]*launchPending
 	pendingStops        map[shardProcessKey]*stopPending
+	stopTimeout         time.Duration
 	retryShardIDs       map[string]string
 	nextShardSequence   uint64
 	nextShardGeneration ShardGeneration
@@ -146,6 +153,7 @@ func NewManager(launcher Launcher, limits Limits) (*Manager, error) {
 		pendingSessions:     make(map[identity.ID]*launchPending),
 		pendingScopes:       make(map[string]*launchPending),
 		pendingStops:        make(map[shardProcessKey]*stopPending),
+		stopTimeout:         defaultManagerStopTimeout,
 		retryShardIDs:       make(map[string]string),
 		nextShardSequence:   1,
 		nextShardGeneration: 1,
@@ -1068,7 +1076,9 @@ func (manager *Manager) firstPendingStopLocked(matches func(shardProcessKey, *st
 func (manager *Manager) startTrackedStop(stop trackedStop) {
 	stop.pending.startOnce.Do(func() {
 		go func() {
-			err := stop.pending.process.Stop(context.Background())
+			stopCtx, cancel := context.WithTimeout(context.Background(), manager.stopTimeout)
+			err := stop.pending.process.Stop(stopCtx)
+			cancel()
 			terminal := errors.Is(err, ErrTerminalShardCleanup)
 			manager.mu.Lock()
 			stop.pending.err = err
