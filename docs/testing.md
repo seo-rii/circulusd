@@ -291,7 +291,7 @@ them, run `git grep` with the old digest.
 
 ## State-app host RPC schema digests
 
-Each of the 20 state-app host RPC operations has a `schemaDigest` in
+Each of the 21 state-app host RPC operations has a `schemaDigest` in
 `HOST_RPC_SIZE_CONTRACTS` in `workers/state-app/src/host/rpc.ts`. The
 operations are the `session.*`, `workspace.*`, `user.*`, `extension-state.*`,
 `capability-generation.*` and `audit.*` operations. Each digest identifies the
@@ -302,7 +302,7 @@ schema document.
 `workers/state-app/scripts/generate-rpc-digests.mjs` derives the digest. It
 returns `sha256:` and the hex SHA-256 of this input:
 
-1. the string `circulusd.state-host.rpc-source.v2` and a NUL byte;
+1. the string `circulusd.state-host.rpc-source.v3` and a NUL byte;
 2. the operation name and a NUL byte;
 3. for each path in `SCHEMA_SOURCE_FILES`, in order:
    - the path as written, a NUL byte, the source length in bytes as a decimal
@@ -312,10 +312,14 @@ returns `sha256:` and the hex SHA-256 of this input:
 Before the length and text are taken, CRLF line endings are converted to LF.
 In `src/host/rpc.ts`, every `sha256:` followed by 64 hex digits is also
 replaced with `sha256:<derived>`, so the pinned digests do not feed into their
-own hash. `SCHEMA_SOURCE_FILES` lists sources from `packages/protocol-types/src`
-and from the state-app `control`, `host`, `session` and `workspace`
-directories. Its paths are relative to `workers/state-app/test/`. Any change
-to a listed file changes every operation's digest, even a comment-only change.
+own hash. `SCHEMA_SOURCE_FILES` is derived, not written by hand: it is every
+module reachable from `workers/state-app/src/host/cells.ts`, the module that
+defines the host RPC cells, through `import`, `export … from` and dynamic
+`import()` (type-only imports included), with `@circulusd/protocol-types`
+resolved to `packages/protocol-types/src/index.ts`, sorted. Its paths are
+relative to `workers/state-app/test/`. An import the script cannot resolve
+fails the script. Any change to a file in that closure changes every
+operation's digest, even a comment-only change.
 
 To print the current digests (the script writes no files):
 
@@ -330,7 +334,7 @@ it with `rpc.ts`. It also compares `rpc.ts` with its own
 `GOLDEN_SCHEMA_DIGESTS` table. A changed digest is also pinned in these places:
 
 - `workers/state-app/src/host/rpc.ts` and
-  `workers/state-app/test/host.rpc.test.ts`, for all 20 operations;
+  `workers/state-app/test/host.rpc.test.ts`, for all 21 operations;
 - other state-app tests, such as `test/host.ingress.test.ts` and
   `test/host.dispatch-start-ingress.test.ts`;
 - the Go client constants `hostSchemaDigest` and

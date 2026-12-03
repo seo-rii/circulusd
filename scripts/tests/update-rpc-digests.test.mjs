@@ -49,7 +49,8 @@ test("a fixture whose request bytes carry a replaced digest is refused", () => {
   assert.throws(() => rewriteFixture(name, text, replacements), /request bytes carry a stale digest/);
 });
 
-test("a schema source change updates every pinned copy and re-signs fixture responses", (t) => {
+/** Copies the digest inputs, scripts and pinned copies into a scratch Git tree. */
+function copyDigestTree(t, extraFiles = []) {
   const directory = mkdtempSync(path.join(tmpdir(), "circulusd-rpc-digests-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const testModule = path.join(repository, "workers/state-app/test/host.rpc.test.ts");
@@ -59,7 +60,7 @@ test("a schema source change updates every pinned copy and re-signs fixture resp
     cwd: repository,
     encoding: "utf8",
   }).split("\n").filter(Boolean);
-  for (const file of new Set([...sources, ...scripts, rpcSource, ...pinnedCopies])) {
+  for (const file of new Set([...sources, ...scripts, rpcSource, ...pinnedCopies, ...extraFiles])) {
     mkdirSync(path.dirname(path.join(directory, file)), { recursive: true });
     cpSync(path.join(repository, file), path.join(directory, file));
   }
@@ -69,6 +70,28 @@ test("a schema source change updates every pinned copy and re-signs fixture resp
     cwd: directory,
     encoding: "utf8",
   });
+  return { directory, pinnedCopies, update };
+}
+
+test("every module the state-app cells import is a digest input", (t) => {
+  // These modules are imported by the cells (directly or through an index)
+  // and decide what text and state the RPCs accept.
+  const imported = [
+    "packages/protocol-types/src/unicode15-table.ts",
+    "packages/protocol-types/src/unicode15-stream-safe-table.ts",
+    "workers/state-app/src/workspace/recovery.ts",
+    "workers/state-app/src/host/names.ts",
+  ];
+  for (const file of imported) {
+    const { directory, update } = copyDigestTree(t, imported);
+    assert.equal(update("--check").status, 0);
+    appendFileSync(path.join(directory, file), "// schema change\n");
+    assert.equal(update("--check").status, 1, `${file} does not rotate the digests`);
+  }
+});
+
+test("a schema source change updates every pinned copy and re-signs fixture responses", (t) => {
+  const { directory, pinnedCopies, update } = copyDigestTree(t);
 
   appendFileSync(path.join(directory, "packages/protocol-types/src/errors.ts"), "// schema change\n");
   assert.equal(update("--check").status, 1);
