@@ -28,6 +28,11 @@ implementation is `src/index.ts`.
   `EphemeralEventSink`. A turn is admitted once per session and turn ID (the
   checkpoint's `sessionId` and `turnId`) across all engines of the host, so a
   second engine object cannot drive the same turn concurrently.
+  `EphemeralEventSink`. A delivery that outlives `maximumEphemeralDeliveryMs` pauses
+  the sink: later deltas are dropped rather than queued, and delivery resumes
+  once the late delivery settles. A failed delivery stops the sink for the
+  rest of the drive. The result's `ephemeralDeltasDropped` counts the deltas
+  not delivered.
 
 `workers/pi-runtime` provides the engine implementation,
 `LowLevelPiSessionHostAdapter`. The package has no build step. `exports` points

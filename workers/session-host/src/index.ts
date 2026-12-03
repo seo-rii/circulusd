@@ -201,6 +201,9 @@ export interface DriveTurnResult {
     { readonly type: "model_request" | "tool_request" | "turn_complete" | "turn_error" }
   >;
   readonly eventsObserved: number;
+  /** Ephemeral deltas not handed to the sink: while an earlier delivery was
+   * still in flight past maximumEphemeralDeliveryMs, or after the sink failed. */
+  readonly ephemeralDeltasDropped: number;
 }
 
 interface ValidatedDriveTurnOptions {
@@ -1192,7 +1195,12 @@ export class SessionHost {
     let iterator: AsyncIterator<AgentEvent> | undefined;
     let iteratorClosed = false;
     let eventsObserved = 0;
-    let ephemeralSinkAvailable = true;
+    // A delivery that failed disables the sink for the rest of the drive. A
+    // delivery that outlives its deadline only pauses it: later deltas are
+    // dropped instead of queued behind it, and delivery resumes once it settles.
+    let ephemeralSinkFailed = false;
+    let lateDelivery: Promise<boolean> | undefined;
+    let ephemeralDeltasDropped = 0;
     try {
       iterator = events[Symbol.asyncIterator]();
       while (true) {
@@ -1280,25 +1288,33 @@ export class SessionHost {
           });
         }
         if (cloned.type === "assistant_delta") {
-          if (ephemeralSinkAvailable) {
-            const expired = Promise.withResolvers<false>();
-            const timer = setTimeout(
-              () => expired.resolve(false),
-              this.#limits.maximumEphemeralDeliveryMs,
-            );
-            try {
-              ephemeralSinkAvailable = await Promise.race([
-                Promise.resolve().then(() => options.emit(cloned as EphemeralAgentEvent)).then(
-                  () => true,
-                  () => false,
-                ),
-                expired.promise,
-              ]);
-            } finally {
-              clearTimeout(timer);
-            }
-            // Stop using a stalled or failed sink so later deltas do not queue
-            // behind an unresolved delivery. Durable commits remain awaited.
+          if (ephemeralSinkFailed || lateDelivery !== undefined) {
+            ephemeralDeltasDropped += 1;
+            continue;
+          }
+          const delivery = Promise.resolve().then(() => options.emit(cloned as EphemeralAgentEvent)).then(
+            () => true,
+            () => false,
+          );
+          const expired = Promise.withResolvers<undefined>();
+          const timer = setTimeout(
+            () => expired.resolve(undefined),
+            this.#limits.maximumEphemeralDeliveryMs,
+          );
+          let delivered: boolean | undefined;
+          try {
+            delivered = await Promise.race([delivery, expired.promise]);
+          } finally {
+            clearTimeout(timer);
+          }
+          if (delivered === false) {
+            ephemeralSinkFailed = true;
+          } else if (delivered === undefined) {
+            lateDelivery = delivery;
+            void delivery.then((settled) => {
+              if (!settled) ephemeralSinkFailed = true;
+              if (lateDelivery === delivery) lateDelivery = undefined;
+            });
           }
           continue;
         }
@@ -1330,6 +1346,7 @@ export class SessionHost {
           return {
             boundary: cloned as DriveTurnResult["boundary"],
             eventsObserved,
+            ephemeralDeltasDropped,
           };
         }
       }
