@@ -20,6 +20,11 @@ const BUNDLE_SEGMENT_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})?$/;
 const SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:(?:0|[1-9]\d*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:(?:0|[1-9]\d*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const VERSION_RANGE_PATTERN = /^(?:(?:(?:<=|>=|<|>|=|~|\^)?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?: +(?:<=|>=|<|>|=|~|\^)?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))*|(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?\.x)$/;
 
+// Curated environments resolve package versions as unsigned 64-bit
+// major.minor.patch triples (internal/environment), so a range component or
+// a ^/~ upper bound past this value can never be evaluated.
+const MAX_VERSION_COMPONENT = "18446744073709551615";
+
 const MAX_FILES = 512;
 const MAX_FILE_BYTES = 1_048_576;
 const MAX_SCHEMA_BYTES = 262_144;
@@ -339,6 +344,33 @@ function normalizeJson(value: unknown, path: string): JsonValue {
   }
 }
 
+function exceedsVersionComponent(digits: string): boolean {
+  // Components have no leading zeros (VERSION_RANGE_PATTERN), so length then
+  // lexical order is numeric order.
+  return digits.length > MAX_VERSION_COMPONENT.length ||
+    (digits.length === MAX_VERSION_COMPONENT.length && digits > MAX_VERSION_COMPONENT);
+}
+
+function checkVersionRangeBounds(range: string, path: string): void {
+  for (const token of range.split(/ +/)) {
+    const operator = /^(?:<=|>=|<|>|=|~|\^)/.exec(token)?.[0] ?? "";
+    const components = token.slice(operator.length).replace(/\.x$/, "").split(".");
+    if (components.some(exceedsVersionComponent)) {
+      fail(path, `must not use a version number greater than ${MAX_VERSION_COMPONENT}`);
+    }
+    if (operator !== "^" && operator !== "~") {
+      continue;
+    }
+    // ^ and ~ imply an exclusive upper bound one above the first significant
+    // (^) or the minor (~) component; that bound must be representable too.
+    const [major = "0", minor = "0", patch = "0"] = components;
+    const bumped = operator === "~" ? minor : major !== "0" ? major : minor !== "0" ? minor : patch;
+    if (bumped === MAX_VERSION_COMPONENT) {
+      fail(path, `implies an upper bound greater than ${MAX_VERSION_COMPONENT}`);
+    }
+  }
+}
+
 function normalizeManifest(value: unknown): NormalizedExtensionManifest {
   const root = exactRecord(
     value,
@@ -480,6 +512,7 @@ function normalizeManifest(value: unknown): NormalizedExtensionManifest {
     if (!VERSION_RANGE_PATTERN.test(range)) {
       fail(`${path}.version`, "must be a bounded semantic-version comparator range");
     }
+    checkVersionRangeBounds(range, `${path}.version`);
     return { id: packageId, version: range };
   });
   packages.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));

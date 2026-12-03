@@ -1,0 +1,28 @@
+{
+  "description": "Numeric bounds of permissions.execution.packages[].version: curated versions are uint64 major.minor.patch triples, so every component and every implied ^/~ upper bound must be at most 18446744073709551615. packages/extension-manifest and internal/extensionregistry must give the same answer for every case.",
+  "cases": [
+    { "range": "18446744073709551615.x", "valid": true },
+    { "range": "18446744073709551615.18446744073709551615.x", "valid": true },
+    { "range": "18446744073709551615.0.0", "valid": true },
+    { "range": ">=18446744073709551615.18446744073709551615.18446744073709551615", "valid": true },
+    { "range": "<18446744073709551615.0.0", "valid": true },
+    { "range": "^18446744073709551614.0.0", "valid": true },
+    { "range": "~1.18446744073709551614.0", "valid": true },
+    { "range": "~1.0.18446744073709551615", "valid": true },
+    { "range": "^0.0.18446744073709551614", "valid": true },
+    { "range": "^0.18446744073709551614.18446744073709551615", "valid": true },
+    { "range": "^3.13.0", "valid": true },
+    { "range": "^18446744073709551616.0.0", "valid": false },
+    { "range": "~1.18446744073709551616.0", "valid": false },
+    { "range": "18446744073709551616.x", "valid": false },
+    { "range": "1.18446744073709551616.x", "valid": false },
+    { "range": ">=18446744073709551616.0.0", "valid": false },
+    { "range": "<1.0.18446744073709551616", "valid": false },
+    { "range": "=1.0.0 <18446744073709551616.0.0", "valid": false },
+    { "range": "99999999999999999999.0.0", "valid": false },
+    { "range": "^18446744073709551615.0.0", "valid": false },
+    { "range": "~1.18446744073709551615.0", "valid": false },
+    { "range": "^0.18446744073709551615.0", "valid": false },
+    { "range": "^0.0.18446744073709551615", "valid": false }
+  ]
+}

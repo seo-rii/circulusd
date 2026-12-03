@@ -346,6 +346,13 @@ const maxConstraintBytes = 128
 
 func normalizeConstraint(constraint string) (string, error) {
 	if wildcardConstraintPattern.MatchString(constraint) {
+		// Curated package versions are uint64 triples: a component past
+		// that range can never match, and the manifest compiler rejects it.
+		for _, component := range strings.Split(strings.TrimSuffix(constraint, ".x"), ".") {
+			if _, err := strconv.ParseUint(component, 10, 64); err != nil {
+				return "", fmt.Errorf("version constraint %q exceeds numeric bounds", constraint)
+			}
+		}
 		return constraint, nil
 	}
 	tokens := strings.Fields(constraint)
@@ -366,18 +373,18 @@ func normalizeConstraint(constraint string) (string, error) {
 		if match == nil {
 			return "", fmt.Errorf("version constraint %q is not supported by curated environments", constraint)
 		}
+		major, majorErr := strconv.ParseUint(match[1], 10, 64)
+		minor, minorErr := strconv.ParseUint(match[2], 10, 64)
+		patch, patchErr := strconv.ParseUint(match[3], 10, 64)
+		if majorErr != nil || minorErr != nil || patchErr != nil {
+			return "", fmt.Errorf("version constraint %q exceeds numeric bounds", constraint)
+		}
 		if operator != "^" && operator != "~" {
 			if operator == "" && len(tokens) > 1 {
 				operator = "="
 			}
 			normalized = append(normalized, operator+version)
 			continue
-		}
-		major, majorErr := strconv.ParseUint(match[1], 10, 64)
-		minor, minorErr := strconv.ParseUint(match[2], 10, 64)
-		patch, patchErr := strconv.ParseUint(match[3], 10, 64)
-		if majorErr != nil || minorErr != nil || patchErr != nil {
-			return "", fmt.Errorf("version constraint %q exceeds numeric bounds", constraint)
 		}
 		normalized = append(normalized, ">="+version)
 		switch {
