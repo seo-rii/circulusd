@@ -2,7 +2,10 @@ import { controlError } from "./errors.ts";
 import {
   GENERATION_STATE_MAX_BYTES,
   assertEncodedSize,
+  assertWithinReceiptWindow,
+  receiptWindowStart,
   semanticCommandDigest,
+  trimToReceiptWindow,
   validatedAuthority,
   validatedDataRecord,
   validatedDigest,
@@ -18,6 +21,7 @@ import {
   type CapabilityGenerationCommandOutcome,
   type CapabilityGenerationKind,
   type CapabilityGenerationRotation,
+  type ControlApplyContext,
   type ControlAuthoritySnapshot,
   type ControlPermission,
   type ControlSubjectKind,
@@ -126,14 +130,19 @@ function assertGenerationState(state: CapabilityGenerationAggregateState): void 
   validatedInteger(state.eventSequence, "state.eventSequence", 0);
   if (
     state.revision !== state.eventSequence ||
-    state.history.length !== state.eventSequence ||
-    state.commandReceipts.length !== state.eventSequence
+    state.history.length !== state.commandReceipts.length
   ) {
     controlError(
       "FAILED_PRECONDITION",
       "generation revision, history, and receipt counts must agree",
     );
   }
+  // Every event is one rotation, so history and receipts share one window.
+  const firstSequence = receiptWindowStart(
+    state.commandReceipts.length,
+    state.eventSequence,
+    "generation",
+  );
   let expectedGeneration = state.currentGeneration - state.history.length + 1;
   let previousTimestamp = -1;
   for (const [index, candidate] of state.history.entries()) {
@@ -186,7 +195,7 @@ function assertGenerationState(state: CapabilityGenerationAggregateState): void 
     }
     commandIds.add(commandId);
     validatedDigest(receipt.commandDigest, `receipt[${index}].commandDigest`);
-    if (receipt.committedSequence !== index + 1) {
+    if (receipt.committedSequence !== firstSequence + index) {
       controlError("FAILED_PRECONDITION", "generation receipt sequence is not contiguous");
     }
     const outcomeField = `receipt[${index}].outcome`;
@@ -293,6 +302,7 @@ export function assertCurrentCapabilityGeneration(
 export async function applyCapabilityGenerationCommand(
   state: CapabilityGenerationAggregateState,
   command: CapabilityGenerationCommand,
+  context?: ControlApplyContext,
 ): Promise<ApplyCapabilityGenerationCommandResult> {
   assertGenerationState(state);
   const commandRecord = validatedDataRecord(command, "command");
@@ -319,7 +329,10 @@ export async function applyCapabilityGenerationCommand(
     "command.expectedRevision",
     0,
   );
-  const now = validatedInteger(command.now, "command.now", 0);
+  // Authority validity and the recorded rotation time use the trusted host
+  // time; command.now is only the fallback of pure use without a host.
+  const commandNow = validatedInteger(command.now, "command.now", 0);
+  const now = context?.transactionTime ?? commandNow;
   const authority = validatedCurrentGenerationAuthority(
     state,
     command.authority,
@@ -368,6 +381,12 @@ export async function applyCapabilityGenerationCommand(
       replayed: true,
     };
   }
+  assertWithinReceiptWindow(
+    commandId,
+    expectedRevision,
+    state.eventSequence,
+    state.commandReceipts.length,
+  );
   if (expectedRevision !== state.revision) {
     controlError(
       "CONFLICT",
@@ -409,6 +428,8 @@ export async function applyCapabilityGenerationCommand(
     committedSequence: next.eventSequence,
     outcome,
   });
+  trimToReceiptWindow(next.history);
+  trimToReceiptWindow(next.commandReceipts);
   assertEncodedSize(
     next,
     "next state",

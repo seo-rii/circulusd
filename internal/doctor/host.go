@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/hancomac/circulusd/internal/conformance"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -69,22 +67,7 @@ func LocalHostSources() HostSources {
 			_, err := os.Stat(path)
 			return err
 		},
-		StatFS: func(path string) (FileSystemStats, error) {
-			var stats unix.Statfs_t
-			if err := unix.Statfs(path, &stats); err != nil {
-				return FileSystemStats{}, err
-			}
-			blockSize := uint64(stats.Bsize)
-			freeBlocks := stats.Bavail
-			freeBytes := uint64(math.MaxUint64)
-			if blockSize == 0 || freeBlocks <= math.MaxUint64/blockSize {
-				freeBytes = freeBlocks * blockSize
-			}
-			return FileSystemStats{
-				FreeBytes:  freeBytes,
-				FreeInodes: stats.Ffree,
-			}, nil
-		},
+		StatFS:   localFileSystemStats,
 		LookPath: exec.LookPath,
 		OpenReadWrite: func(path string) error {
 			file, err := os.OpenFile(path, os.O_RDWR, 0)

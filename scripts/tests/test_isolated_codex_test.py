@@ -131,6 +131,15 @@ class IsolatedCodexTest(unittest.TestCase):
         self.assertIn("--die-with-parent", prefix)
         self.assertEqual(prefix[prefix.index("--cap-drop") + 1], "ALL")
 
+    def test_isolation_probe_checks_this_hosts_home_and_checkout(self):
+        home = self.root / "operator-home"
+        home.mkdir()
+        with patch.object(runner.Path, "home", return_value=home):
+            _, mocked = self.worker(self.offline_responses())
+        inspector = mocked.call_args_list[0].args[1][-1]
+        for path in [str(home), str(runner.REPOSITORY), str(runner.REPOSITORY / "AGENTS.md"), "/proc/1/root" + str(home)]:
+            self.assertIn(json.dumps(path), inspector)
+
     def test_environment_is_cleared_and_only_explicit_virtual_paths_are_set(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-unrelated", "CODEX_HOME": "/host-secret", "CIRCULUSD_ISOLATION_CANARY": "synthetic-parent"}):
             prefix = self.sandbox_prefix()

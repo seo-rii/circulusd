@@ -14,6 +14,21 @@ func (gateway *Gateway) Apply(effect Effect, event Event) (Transition, error) {
 	if err := gateway.validateEffect(effect); err != nil {
 		return Transition{}, err
 	}
+	return gateway.apply(effect, event, true)
+}
+
+// applyChained applies an event to the Effect that the caller's previous
+// Apply or applyChained returned and that the caller alone still holds, such
+// as the working effect of a stream loop. A transition only produces valid
+// effects from valid ones, so the effect is not validated again, and its
+// request, which no transition changes, is shared rather than copied. Both
+// would otherwise cost time proportional to the whole request per streamed
+// event.
+func (gateway *Gateway) applyChained(effect Effect, event Event) (Transition, error) {
+	return gateway.apply(effect, event, false)
+}
+
+func (gateway *Gateway) apply(effect Effect, event Event, copyRequest bool) (Transition, error) {
 	if event.ExpectedRevision != effect.Revision {
 		return Transition{}, ErrConcurrentTransition
 	}
@@ -105,7 +120,9 @@ func (gateway *Gateway) Apply(effect Effect, event Event) (Transition, error) {
 	}
 
 	next := effect
-	next.Request = cloneModelRequest(effect.Request)
+	if copyRequest {
+		next.Request = cloneModelRequest(effect.Request)
+	}
 	next.Response = cloneResponse(effect.Response)
 	transition := Transition{}
 	switch event.Kind {

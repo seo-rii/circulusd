@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -24,6 +25,9 @@ const (
 	// processes to leave a cgroup before removing it.
 	processCgroupReleaseTimeout = 2 * time.Second
 	processCgroupPollInterval   = 5 * time.Millisecond
+	// maximumNestedProcessCgroups bounds how many cgroups a tool created
+	// below its own one release removes per attempt.
+	maximumNestedProcessCgroups = 4096
 )
 
 // NewCgroupExecRunner returns the os/exec runner with one cgroup v2 child of
@@ -143,8 +147,9 @@ func (group *processCgroup) killLocked() error {
 }
 
 // release kills every remaining member, waits a bounded time for them to
-// leave, and removes the cgroup. A cgroup that cannot be removed is left in
-// place; its name is never reused.
+// leave, and removes the cgroup together with any cgroups the tool created
+// below it. A cgroup that cannot be removed is left in place; its name is
+// never reused.
 func (group *processCgroup) release() {
 	group.mu.Lock()
 	defer group.mu.Unlock()
@@ -169,9 +174,56 @@ func (group *processCgroup) release() {
 		}
 		if populated, readErr := group.populatedLocked(); readErr == nil && populated {
 			_ = group.killLocked()
+		} else {
+			// cgroup.kill covers the whole subtree, but rmdir is not
+			// recursive: a tool sharing sandboxd's UID may have created
+			// child cgroups, which must go first.
+			removeNestedCgroups(group.fd)
 		}
 		time.Sleep(processCgroupPollInterval)
 	}
+}
+
+// removeNestedCgroups removes the cgroups below the directory dirFD, deepest
+// first. A child that is still populated stays for the next attempt.
+func removeNestedCgroups(dirFD int) {
+	var found []string // pre-order: every cgroup after its parent
+	pending := []string{"."}
+	for len(pending) > 0 && len(found) < maximumNestedProcessCgroups {
+		directory := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for _, name := range childCgroupNames(dirFD, directory) {
+			child := name
+			if directory != "." {
+				child = directory + "/" + name
+			}
+			found = append(found, child)
+			pending = append(pending, child)
+		}
+	}
+	for index := len(found) - 1; index >= 0; index-- {
+		_ = unix.Unlinkat(dirFD, found[index], unix.AT_REMOVEDIR)
+	}
+}
+
+func childCgroupNames(dirFD int, directory string) []string {
+	fd, err := unix.Openat(dirFD, directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil
+	}
+	listing := os.NewFile(uintptr(fd), directory)
+	defer listing.Close()
+	entries, err := listing.ReadDir(-1)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			names = append(names, entry.Name())
+		}
+	}
+	return names
 }
 
 func (group *processCgroup) populatedLocked() (bool, error) {

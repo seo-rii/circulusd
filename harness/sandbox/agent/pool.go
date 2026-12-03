@@ -43,13 +43,12 @@ type sessionInfo struct {
 }
 
 // pool owns the per-session sandboxes: it creates them on first use, relaunches
-// them when sandboxd exits or its idempotency ledger nears the cap, evicts the
-// least recently used idle one when the session cap is reached, and reaps idle
-// ones in the background.
+// them when sandboxd exits or stops serving, evicts the least recently used
+// idle one when the session cap is reached, and reaps idle ones in the
+// background.
 type pool struct {
-	plan   *launcherPlan
-	budget int
-	limit  int
+	plan  *launcherPlan
+	limit int
 
 	mu       sync.Mutex
 	sessions map[string]*sessionSandbox
@@ -59,7 +58,6 @@ type pool struct {
 func newPool(plan *launcherPlan) *pool {
 	return &pool{
 		plan:     plan,
-		budget:   plan.options.ledgerBudget,
 		limit:    plan.options.maxSessions,
 		sessions: map[string]*sessionSandbox{},
 	}
@@ -70,7 +68,7 @@ func (p *pool) run(ctx context.Context, request runRequest) (*runResult, error) 
 	if err := validateRunRequest(request); err != nil {
 		return nil, err // before a sandbox is launched for it
 	}
-	sb, err := p.acquire(safeDirectory(request.SessionID), request.SessionID)
+	sb, err := p.acquire(request.SessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +83,7 @@ func (p *pool) run(ctx context.Context, request runRequest) (*runResult, error) 
 	}
 	result, err := exec.run(ctx, request)
 	if shouldRelaunch(err) && ctx.Err() == nil {
-		// The ledger filled up ahead of our count, or sandboxd stopped
+		// sandboxd's idempotency ledger is full, or sandboxd stopped
 		// answering: relaunch (a sandbox that stays broken would otherwise
 		// fail every call of this session for good). The run itself is only
 		// repeated when sandboxd never accepted the spawn; once the process
@@ -114,12 +112,15 @@ func (p *pool) run(ctx context.Context, request runRequest) (*runResult, error) 
 	return result, nil
 }
 
-func (p *pool) acquire(key, sessionID string) (*sessionSandbox, error) {
+// acquire returns the session's sandbox, creating it on first use. Sessions
+// are keyed by their exact id: distinct ids never share a sandbox.
+func (p *pool) acquire(sessionID string) (*sessionSandbox, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return nil, errors.New("sandbox agent is shutting down")
 	}
+	key := sessionID
 	sb := p.sessions[key]
 	if sb == nil {
 		if len(p.sessions) >= p.limit {
@@ -168,9 +169,9 @@ func (p *pool) ensure(sb *sessionSandbox, note *string) (*executor, error) {
 			*note = fmt.Sprintf("the sandbox for this session had exited and was relaunched (generation %d); /workspace was reset", sb.generation+1)
 			return p.launch(sb)
 		}
-		if sb.exec.keyed >= p.budget {
-			return p.relaunch(sb, fmt.Sprintf("idempotency budget of %d keyed RPCs used", p.budget), note)
-		}
+		// A generation is not rotated for the number of RPCs it has served:
+		// sandboxd expires its idempotency receipts, and a relaunch costs
+		// the session its /workspace.
 		return sb.exec, nil
 	}
 	if sb.generation > 0 {
@@ -212,7 +213,11 @@ func (p *pool) launch(sb *sessionSandbox) (*executor, error) {
 	}
 	sb.exec = newExecutor(client, inst, p.plan.Backend, p.plan.EnvironmentDigest)
 	sb.launched = time.Now()
-	logf("session %s: sandboxd %s gen %d ready (%s)", sb.sessionID, sb.sandboxID, sb.generation, p.plan.Launcher)
+	containment := client.rpc.ProcessContainment()
+	if containment == "" {
+		containment = "unreported"
+	}
+	logf("session %s: sandboxd %s gen %d ready (%s, process containment %s)", sb.sessionID, sb.sandboxID, sb.generation, p.plan.Launcher, containment)
 	return sb.exec, nil
 }
 

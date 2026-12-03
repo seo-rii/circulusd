@@ -77,10 +77,10 @@ func validNativeWireInvocation(row nativeWireInvocation) bool {
 		return false
 	}
 	if row.TerminalStatus != "" {
-		if !row.StartClaimed || row.ProviderRequestID == "" || (row.TerminalStatus != LedgerCommitted && row.TerminalStatus != LedgerUnknown) || validMCPResponse(row.TerminalJSON, row.ProviderRequestID) != nil {
+		rpc, err := decodeMCPMessage(row.TerminalJSON)
+		if !row.StartClaimed || row.ProviderRequestID == "" || (row.TerminalStatus != LedgerCommitted && row.TerminalStatus != LedgerUnknown) || err != nil || validMCPResponseMessage(rpc, row.ProviderRequestID) != nil {
 			return false
 		}
-		rpc, _ := decodeMCPMessage(row.TerminalJSON)
 		if (row.TerminalStatus == LedgerCommitted && len(rpc.Error) != 0) || (row.TerminalStatus == LedgerUnknown && !validMCPError(rpc.Error)) {
 			return false
 		}
@@ -262,23 +262,34 @@ func nativeNegotiation(command ProviderCommand) NegotiationCommand {
 	return NegotiationCommand{Scope: command.Scope, Server: command.Server, ToolName: command.ToolName, InvocationID: command.InvocationID, RequestDigest: command.RequestDigest, Attempt: command.Attempt, Authorization: command.Authorization, Credential: command.Credential, Dispatch: command.Dispatch, Session: command.Session}
 }
 
-func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderCommand) (ProviderStartResult, error) {
-	input, err := canonical.Decode(command.InputCanonical, canonical.DefaultOptions())
+// nativeJSONArguments restores the JSON arguments object of an admitted call.
+// Canonical arguments retain Pi number wrappers for hashing and storage;
+// numbers are restored only at the external JSON boundary. Admission is
+// provider neutral, so it also accepts canonical values that JSON cannot
+// carry, such as a byte string.
+func nativeJSONArguments(inputCanonical []byte) (canonical.Value, error) {
+	input, err := canonical.Decode(inputCanonical, canonical.DefaultOptions())
 	if err != nil {
-		return ProviderStartResult{}, ErrInvalidRequest
+		return nil, ErrInvalidRequest
 	}
 	if _, ok := input.(canonical.Map); !ok {
-		return ProviderStartResult{}, ErrInvalidRequest
+		return nil, ErrInvalidRequest
 	}
-	// Canonical arguments retain Pi number wrappers for hashing and storage.
-	// Restore numbers only at the external JSON boundary.
 	input, err = pijson.DecodeValue(input, canonical.DefaultOptions())
 	if err != nil {
-		return ProviderStartResult{}, ErrInvalidRequest
+		return nil, ErrInvalidRequest
 	}
 	if _, ok := input.(canonical.Map); !ok {
-		return ProviderStartResult{}, ErrInvalidRequest
+		return nil, ErrInvalidRequest
 	}
+	return input, nil
+}
+
+func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderCommand) (ProviderStartResult, error) {
+	// Arguments that cannot be sent as JSON are a fact about the admitted
+	// command, not an unknown outcome. Like the wire bound below, the claim
+	// transaction reports them only after it has read that no start is claimed.
+	input, serializationErr := nativeJSONArguments(command.InputCanonical)
 	digest, err := digestCanonicalCall(command.Server.ServerID, command.ToolName, command.InputCanonical)
 	if err != nil || digest != command.RequestDigest || command.IdempotencyKey != "" || command.ReplayPolicy == ReplayIdempotencyKey {
 		return ProviderStartResult{}, ErrInvalidRequest
@@ -291,7 +302,10 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 	}
 	key := nativeWireKey(provider.id, command.InvocationID, command.Attempt)
 	id := nativeWireRequestID("tools/call", provider.factory.policyDigest, key)
-	message, serializationErr := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": command.ToolName, "arguments": input}})
+	var message []byte
+	if serializationErr == nil {
+		message, serializationErr = json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": command.ToolName, "arguments": input}})
+	}
 	type claim struct {
 		Row     nativeWireInvocation
 		Fresh   bool
@@ -328,9 +342,10 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 			return claim{}, ErrDispatchNotDurable
 		}
 		// Check the actual JSON envelope before claiming external dispatch.
-		// CBOR admission bounds do not include JSON escaping or RPC overhead.
-		// Returning a fact instead of an error preserves the native read
-		// barrier before this invocation can be proven definitely not sent.
+		// CBOR admission bounds do not include JSON escaping or RPC overhead,
+		// and admit values JSON cannot carry. Returning a fact instead of an
+		// error preserves the native read barrier before this invocation can
+		// be proven definitely not sent.
 		if serializationErr != nil || len(message) > provider.transport.config.MaximumRequestBytes {
 			return claim{Row: row, NotSent: true}, nil
 		}
@@ -343,7 +358,7 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 		return ProviderStartResult{}, err
 	}
 	if claimed.NotSent {
-		failure, _ := NewProviderDispatchError(DispatchDefinitelyNotSent, "MCP request exceeds HTTP wire bounds before dispatch", ErrInvalidRequest)
+		failure, _ := NewProviderDispatchError(DispatchDefinitelyNotSent, "MCP request cannot be encoded within HTTP wire bounds before dispatch", ErrInvalidRequest)
 		return ProviderStartResult{}, failure
 	}
 	if !claimed.Fresh {

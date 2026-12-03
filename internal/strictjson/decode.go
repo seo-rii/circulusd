@@ -9,6 +9,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"unicode/utf8"
 )
 
 // Decode reads exactly one JSON value into destination. Struct fields must use
@@ -16,10 +17,22 @@ import (
 // Schemas use ordinary fields, structs, maps, slices and pointers. Untagged
 // embedded fields are unsupported. Callers must bound input size and perform
 // any domain-specific string and value validation separately.
+//
+// The document is decoded without loss: input that is not valid UTF-8 or that
+// escapes an unpaired surrogate is rejected instead of being decoded with
+// U+FFFD in its place, and a number decoded into an interface value is a
+// json.Number, not a float64 rounded to 53 bits. Arrays and objects nest at
+// most 64 deep.
 func Decode(encoded []byte, destination any) error {
 	target := reflect.ValueOf(destination)
 	if target.Kind() != reflect.Pointer || target.IsNil() {
 		return fmt.Errorf("JSON destination must be a non-nil pointer")
+	}
+	if !utf8.Valid(encoded) {
+		return fmt.Errorf("JSON is not valid UTF-8")
+	}
+	if escapesUnpairedSurrogate(encoded) {
+		return fmt.Errorf("JSON string escapes an unpaired surrogate")
 	}
 	scanner := validator{
 		decoder: json.NewDecoder(bytes.NewReader(encoded)),
@@ -34,8 +47,65 @@ func Decode(encoded []byte, destination any) error {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(encoded))
 	decoder.DisallowUnknownFields()
+	decoder.UseNumber()
 	return decoder.Decode(destination)
 }
+
+// escapesUnpairedSurrogate reports whether a JSON string in encoded holds a
+// \uD800-\uDFFF escape that is not half of a surrogate pair. encoding/json
+// decodes such an escape as U+FFFD. encoded need not be valid JSON; the
+// decoder reports syntax errors.
+func escapesUnpairedSurrogate(encoded []byte) bool {
+	escaped := func(index int) (rune, bool) {
+		if index+6 > len(encoded) || encoded[index] != '\\' || encoded[index+1] != 'u' {
+			return 0, false
+		}
+		var value rune
+		for _, digit := range encoded[index+2 : index+6] {
+			switch {
+			case digit >= '0' && digit <= '9':
+				value = value<<4 | rune(digit-'0')
+			case digit >= 'a' && digit <= 'f':
+				value = value<<4 | rune(digit-'a'+10)
+			case digit >= 'A' && digit <= 'F':
+				value = value<<4 | rune(digit-'A'+10)
+			default:
+				return 0, false
+			}
+		}
+		return value, true
+	}
+	inString := false
+	for index := 0; index < len(encoded); index++ {
+		switch character := encoded[index]; {
+		case !inString:
+			inString = character == '"'
+		case character == '"':
+			inString = false
+		case character == '\\':
+			value, ok := escaped(index)
+			if !ok {
+				index++ // a two-character escape such as \" or \\
+				continue
+			}
+			index += 5
+			if value >= 0xdc00 && value <= 0xdfff {
+				return true
+			}
+			if value >= 0xd800 && value <= 0xdbff {
+				low, ok := escaped(index + 1)
+				if !ok || low < 0xdc00 || low > 0xdfff {
+					return true
+				}
+				index += 6
+			}
+		}
+	}
+	return false
+}
+
+// maximumDepth is the number of arrays and objects that may be nested.
+const maximumDepth = 64
 
 type validator struct {
 	decoder *json.Decoder
@@ -43,9 +113,6 @@ type validator struct {
 }
 
 func (v *validator) value(schema reflect.Type, depth int) error {
-	if depth > 64 {
-		return fmt.Errorf("JSON maximum depth 64 exceeded")
-	}
 	for schema != nil && schema.Kind() == reflect.Pointer {
 		schema = schema.Elem()
 	}
@@ -56,6 +123,9 @@ func (v *validator) value(schema reflect.Type, depth int) error {
 	delimiter, structured := token.(json.Delim)
 	if !structured {
 		return nil // The final Decode checks scalar types and ranges.
+	}
+	if depth >= maximumDepth {
+		return fmt.Errorf("JSON maximum depth %d exceeded", maximumDepth)
 	}
 	switch delimiter {
 	case '{':
