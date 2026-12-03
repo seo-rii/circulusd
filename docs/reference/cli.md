@@ -48,6 +48,16 @@ exists only in `_linux.go` files. The other three use
   `platformctl` subcommand. The other five commands discard flag help and
   print a one-line error. `platformd` and `platformd-dev` name a stray
   positional argument on stderr and exit `2`.
+- **Observation and issuance exit codes.** `objectstore-qualify`,
+  `native-storage-cas-observe`, `celld-storage-observe`, `native-owner-observe`
+  and `celld-storage-issue` share one convention:
+  - `0`: the command did what it was asked and found nothing wrong;
+  - `1`: `FAIL`, a definite result: verification failed, a contract violation
+    was observed, or the output could not be reserved or written;
+  - `2`: nothing could be concluded: invalid arguments or configuration, or an
+    `UNAVAILABLE` observation such as an unreachable or unverifiable endpoint.
+
+  Each command's section lists its cases.
 
 ### Control sockets
 
@@ -79,10 +89,14 @@ before it dials and again on every connection:
   others, is refused.
 - When the client is given the server UID (`--server-uid`, or
   `--platformd-uid`, `--agentd-uid` and `--executord-uid` for `doctor`), the
-  socket must be owned by that UID. Otherwise the client accepts the observed
-  owner.
+  socket must be owned by that UID. Otherwise the socket must be owned by the
+  client's own UID or by root. A daemon that runs under another UID must be
+  named with its UID flag, or the client refuses its socket.
 - The parent directory must be owned by the socket owner and must not be
   writable by group or others.
+- Every directory above the parent directory, up to `/`, must be owned by
+  root, the socket owner or the client's UID. It must not be writable by group
+  or others unless it has the sticky bit (like `/tmp`).
 - The peer UID from `SO_PEERCRED` must be the socket owner.
 
 UIDs and GIDs are numeric. Each must be a canonical decimal below
@@ -100,7 +114,10 @@ runs as the socket owner or as root. To run `platformd`, `agentd` and
 2. Give each daemon its own socket directory, owned by that daemon's UID, with
    group `990` and mode `0750`. For example `/run/pi-platform/agentd/`. The
    shared `/run/pi-platform/` directory of the default layout cannot be used,
-   because each daemon must own its socket's parent directory.
+   because each daemon must own its socket's parent directory. Keep the
+   directory that holds these per-daemon directories owned by root and not
+   writable by group or others: a client refuses a socket below a directory
+   that a third UID owns.
 3. Start each daemon with `--socket` in its directory, `--socket-group 990`,
    and the peer UIDs it accepts (`--allow-uid`, `--allow-platformd-uid`,
    `--allow-platformctl-uid`).
@@ -248,8 +265,11 @@ expected `AGENTD` role.
 **Exit codes:**
 
 - `0`: stopped by the first signal.
-- `1`: the socket could not be opened or served.
-- `2`: invalid flags or socket path, or no UID authority.
+- `1`: the socket could not be opened or served. When it could not be opened,
+  stderr names the cause: the socket path already exists, the socket directory
+  is unusable, or the socket group cannot be applied.
+- `2`: invalid flags or socket path, an unexpected argument, or no UID
+  authority.
 
 ## executord
 
@@ -289,7 +309,8 @@ launch-time authority. It serves `SandboxProcessService` (package
 sandboxd --sandbox-id ID --generation N --backend nsjail|docker|firecracker \
          --execution-environment-digest sha256:HEX --protocol-version 1 \
          --command-manifest-owner-uid UID --allow-client-uid UID... \
-         [--control-socket PATH] [--command-manifest PATH]  3<NONCE_PIPE
+         [--control-socket PATH] [--command-manifest PATH] \
+         [--process-cgroup-root PATH]  3<NONCE_PIPE
 ```
 
 | Flag | Default | Meaning |
@@ -303,6 +324,7 @@ sandboxd --sandbox-id ID --generation N --backend nsjail|docker|firecracker \
 | `--execution-environment-digest` | required | `sha256:` followed by 64 lowercase hex digits. |
 | `--protocol-version` | required | Must be `1`. |
 | `--allow-client-uid` | required | Peer UID allowed to use the socket. Repeatable. |
+| `--process-cgroup-root` | none | Delegated cgroup v2 directory. Each tool process gets its own child cgroup as its kill domain. Canonical and absolute. |
 
 Every flag except `--allow-client-uid` may be given only once.
 
@@ -325,7 +347,12 @@ effective UID. The socket file must not already exist.
 
 **Process runner.** The bundled runner uses `os/exec` with workspace root
 `/workspace`. The surrounding NsJail, Docker or Firecracker sandbox provides
-isolation.
+isolation. Without `--process-cgroup-root`, cancel, deadline and cleanup reach
+a tool's process group only, so a descendant that calls `setsid` escapes them.
+With it, each tool process gets its own cgroup and sandboxd fails to start if
+the directory cannot provide that. The handshake and `GetCapabilities` report
+the mode in the `sandbox.process` capability's `process_containment`
+attribute: `cgroup` or `process-group`.
 
 **Exit codes:**
 
@@ -357,9 +384,9 @@ platformctl capabilities [--server-role ROLE] [--socket PATH] [--timeout DURATIO
 | Flag | Default | Meaning |
 |---|---|---|
 | `--server-role` | `platformd` | Role the server must authenticate as: `platformd`, `agentd` or `executord`. |
-| `--socket` | the role's socket | Control socket path. Canonical and absolute. Defaults to `/run/pi-platform/platformd.sock`, `/run/pi-platform/agentd.sock` or `/run/pi-platform/executord.sock` for the selected role. |
+| `--socket` | the role's socket | Control socket path. Canonical and absolute, at most 107 bytes, and free of control characters. Defaults to `/run/pi-platform/platformd.sock`, `/run/pi-platform/agentd.sock` or `/run/pi-platform/executord.sock` for the selected role. |
 | `--timeout` | `30s` | Request timeout. Must be greater than 0 and at most `5m`. |
-| `--server-uid` | none | UID that must own the socket and serve it. Without it, the observed socket owner is accepted. |
+| `--server-uid` | none | UID that must own the socket and serve it. Without it, the socket must be owned by the caller's UID or by root. |
 | `--socket-group` | none | GID the socket may be shared with. Without it, only a `0600` socket is accepted. |
 
 **Server role.** The server must authenticate as the role given by
@@ -370,8 +397,11 @@ Any other role value exits `2`.
 
 - `0`: success.
 - `1`: the query failed (stderr shows the Connect code) or the response was
-  invalid.
-- `2`: invalid flags.
+  invalid. When the client refused the socket before dialing, the code is
+  `unknown` and stderr adds the cause: the socket does not exist, its mode or
+  group is not accepted, it is not owned by `--server-uid`, or it failed the
+  path and ownership checks.
+- `2`: invalid flags or an unexpected argument.
 
 ### platformctl doctor
 
@@ -381,7 +411,8 @@ doctor report as JSON on stdout. The probes are:
 - **`host.*`:** host checks, including at least 5 GiB of free space and
   100,000 free inodes in the configured `server.dataDirectory`;
 - **`release.signature`;**
-- **`uds.protocol`:** this probe checks the three daemon sockets.
+- **`uds.protocol`:** this probe checks the three daemon sockets. It checks
+  all three even when one fails, and its reason names every failing daemon.
 
 ```text
 platformctl doctor [--config PATH] [--profile NAME] [--release-manifest PATH]
@@ -402,7 +433,7 @@ platformctl doctor [--config PATH] [--profile NAME] [--release-manifest PATH]
 | `--agentd-socket` | `/run/pi-platform/agentd.sock` | Socket expected to answer as `AGENTD`. |
 | `--executord-socket` | `/run/pi-platform/executord.sock` | Socket expected to answer as `EXECUTORD`. |
 | `--uds-timeout` | `30s` | Total budget for the socket probe. Must be greater than 0 and at most `30s`. |
-| `--platformd-uid`, `--agentd-uid`, `--executord-uid` | none | UID that must own and serve that daemon's socket. Without it, the observed socket owner is accepted. |
+| `--platformd-uid`, `--agentd-uid`, `--executord-uid` | none | UID that must own and serve that daemon's socket. Without it, the socket must be owned by the caller's UID or by root. |
 | `--control-socket-group` | none | GID the three sockets may be shared with. Without it, only `0600` sockets are accepted. |
 
 The three socket paths must be distinct, canonical and absolute, at most 107
@@ -491,9 +522,11 @@ credential source on stdout.
 **Exit codes:**
 
 - `0`: `PASS`.
-- `2`: `UNAVAILABLE`, such as a missing configuration file or missing
-  credentials.
-- `1`: any other result, including usage errors.
+- `1`: any other qualification result, including an invalid configuration
+  file (recorded in the report as `FAIL`), or the report could not be created
+  or written.
+- `2`: invalid arguments, or `UNAVAILABLE`, such as a missing configuration
+  file or missing credentials.
 
 ## native-storage-cas-observe
 
@@ -523,8 +556,11 @@ native-storage-cas-observe --config PATH --output PATH
 
 - `0`: observations retained.
 - `2`: usage error, invalid configuration or credentials, or unverifiable
-  provider responses (`UNAVAILABLE`).
-- `1`: the report could not be reserved or written (`FAIL`).
+  provider responses (`UNAVAILABLE`). No report is left behind.
+- `1`: the report could not be reserved or written, or the store answered but
+  did not enforce conditional writes (a stale write accepted, a refusal other
+  than 412, or not exactly one winner among 32 contenders); the facts of such a
+  violation are retained as evidence (`FAIL`).
 
 ## celld-storage-observe
 
@@ -560,8 +596,9 @@ celld. The relay drops one response.
 **Exit codes:**
 
 - `0`: facts recorded.
-- `2`: the recorded errors include an `UNAVAILABLE` or `TIMEOUT` code.
-- `1`: usage or configuration errors, or other recorded errors.
+- `1`: other recorded errors, or the report could not be reserved or written.
+- `2`: invalid arguments, configuration or seed report, or the recorded errors
+  include an `UNAVAILABLE` or `TIMEOUT` code.
 
 ## native-owner-observe
 
@@ -601,13 +638,18 @@ native-owner-observe --config PATH --mode commit --output PATH
 
 - `relay` runs until `SIGINT` or `SIGTERM`.
 - `control` prints the relay's JSON reply on stdout.
-- `commit` writes its facts to `--output`.
+- `commit` writes its facts to `--output`, whatever the outcome.
 
 **Exit codes:**
 
-- `0`: success.
-- `2`: `commit` recorded its facts but the write failed.
-- `1`: anything else, including invalid arguments.
+- `0`: success. For `commit`, the prior owner's pending write was rejected.
+- `1`: `FAIL`. For `commit`, the prior owner's pending write was acknowledged
+  (the facts are recorded), or the report could not be reserved or written.
+  For `control`, the relay refused the operation. For `relay`, the relay
+  stopped serving.
+- `2`: invalid arguments or configuration, an unreachable control socket, or
+  (`UNAVAILABLE`) a `commit` whose pending write could not be observed; the
+  partial facts are recorded.
 
 ## celld-storage-issue
 
@@ -631,7 +673,8 @@ celld-storage-issue --config PATH --output PATH
 - the paths of the input files:
   - `selectionFile`
   - `releaseRootsFile`, `observerRootsFile` and `runtimeRootsFile`
-  - `conformanceSeedFile`
+  - `conformanceSeedFile`: the Ed25519 signing seed as 64 lower-case hex
+    digits, optionally followed by one newline
   - `measurementFile`, `rawReportFile` and `ownerObservationFile`
   - `executableFile`, `applicationFile`, `hostBootIdFile` and `driverFile`
 - the signing key IDs `conformanceKeyId` and `runtimeKeyId`

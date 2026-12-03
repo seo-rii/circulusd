@@ -19,6 +19,12 @@ const (
 	maximumStateHTTPTimeout          = 30 * time.Second
 	maximumStateDispatchStartTimeout = 5 * time.Minute
 	maximumStateEvidenceAge          = 24 * time.Hour
+	// The reference state app takes the turn lease TTL and the turn
+	// wall-clock limit as whole milliseconds and accepts a TTL of 1 ms to
+	// 5 minutes and a wall-clock limit of at most 24 hours (SPEC 34).
+	minimumTurnAuthorityTTL = time.Millisecond
+	maximumTurnAuthorityTTL = 5 * time.Minute
+	maximumTurnWallClock    = 24 * time.Hour
 )
 
 var (
@@ -129,6 +135,12 @@ func (configuration Configuration) Validate() error {
 		if !validAbsolutePath(path) || path == "/" {
 			return fmt.Errorf("%w: state production file", ErrInvalidConfiguration)
 		}
+		// The data directory is written by the daemon and holds trees that
+		// are projected into sandboxes, so it cannot hold credentials or the
+		// trust anchors that admit the state dependency.
+		if pathWithin(path, configuration.Server.DataDirectory) {
+			return fmt.Errorf("%w: state production file is inside the data directory", ErrInvalidConfiguration)
+		}
 		if _, duplicate := seenStateFiles[path]; duplicate {
 			return fmt.Errorf("%w: state production files must be distinct", ErrInvalidConfiguration)
 		}
@@ -218,10 +230,24 @@ func (configuration Configuration) Validate() error {
 	if _, allowed := seenBackends[configuration.Execution.DefaultBackend]; !allowed {
 		return fmt.Errorf("%w: default execution backend", ErrInvalidConfiguration)
 	}
+	// An outer isolation boundary for workerd is provided by the executor of
+	// the same name, so that executor must be configured and enabled.
+	outerIsolationEnabled := true
+	switch isolation.OuterIsolation {
+	case "nsjail":
+		outerIsolationEnabled = configuration.Executors.NsJail.Enabled
+	case "docker":
+		outerIsolationEnabled = configuration.Executors.Docker.Enabled
+	case "firecracker":
+		outerIsolationEnabled = configuration.Executors.Firecracker.Enabled
+	}
+	if !outerIsolationEnabled {
+		return fmt.Errorf("%w: agent outer isolation executor is disabled", ErrInvalidConfiguration)
+	}
 	if configuration.Executors.NsJail.Enabled &&
-		(!validAbsolutePath(configuration.Executors.NsJail.Binary) ||
-			!validAbsolutePath(configuration.Executors.NsJail.EnvironmentRoot) ||
-			!validAbsolutePath(configuration.Executors.NsJail.CgroupRoot) ||
+		(!validNonRootPath(configuration.Executors.NsJail.Binary) ||
+			!validNonRootPath(configuration.Executors.NsJail.EnvironmentRoot) ||
+			!validNonRootPath(configuration.Executors.NsJail.CgroupRoot) ||
 			!configuration.Executors.NsJail.UniqueUIDPerSandbox) {
 		return fmt.Errorf("%w: nsjail executor", ErrInvalidConfiguration)
 	}
@@ -231,10 +257,10 @@ func (configuration Configuration) Validate() error {
 		return fmt.Errorf("%w: docker executor", ErrInvalidConfiguration)
 	}
 	if configuration.Executors.Firecracker.Enabled &&
-		(!validAbsolutePath(configuration.Executors.Firecracker.FirecrackerBinary) ||
-			!validAbsolutePath(configuration.Executors.Firecracker.JailerBinary) ||
-			!validAbsolutePath(configuration.Executors.Firecracker.KernelDirectory) ||
-			!validAbsolutePath(configuration.Executors.Firecracker.RootfsDirectory)) {
+		(!validNonRootPath(configuration.Executors.Firecracker.FirecrackerBinary) ||
+			!validNonRootPath(configuration.Executors.Firecracker.JailerBinary) ||
+			!validNonRootPath(configuration.Executors.Firecracker.KernelDirectory) ||
+			!validNonRootPath(configuration.Executors.Firecracker.RootfsDirectory)) {
 		return fmt.Errorf("%w: firecracker executor", ErrInvalidConfiguration)
 	}
 	workspace := configuration.Workspace
@@ -316,11 +342,22 @@ func (configuration Configuration) Validate() error {
 		return fmt.Errorf("%w: default model", ErrInvalidConfiguration)
 	}
 	security := configuration.Security
-	if security.TurnAuthorityTTL.Duration() <= 0 || security.MaxTurnWallClock.Duration() <= 0 ||
-		security.TurnAuthorityTTL.Duration() >= security.MaxTurnWallClock.Duration() ||
+	turnAuthorityTTL := security.TurnAuthorityTTL.Duration()
+	maxTurnWallClock := security.MaxTurnWallClock.Duration()
+	if turnAuthorityTTL < minimumTurnAuthorityTTL || turnAuthorityTTL > maximumTurnAuthorityTTL ||
+		turnAuthorityTTL%time.Millisecond != 0 ||
+		maxTurnWallClock > maximumTurnWallClock || maxTurnWallClock%time.Millisecond != 0 ||
+		turnAuthorityTTL >= maxTurnWallClock ||
 		security.TurnAuthorityRenewal != "lease-bound" || !security.RotatePlacementGenerationOnShardFailure ||
 		security.ExposeRawSecretsToExtensions || security.UnreviewedExtensionMinimumOuterIsolation != "firecracker" {
 		return fmt.Errorf("%w: security", ErrInvalidConfiguration)
+	}
+	// A command runs inside a turn, so no profile may allow a command to
+	// outlive the turn's wall-clock limit.
+	for _, profile := range configuration.ResourceProfiles {
+		if profile.CommandTimeout.Duration() > maxTurnWallClock {
+			return fmt.Errorf("%w: resource profile command timeout exceeds the turn wall clock", ErrInvalidConfiguration)
+		}
 	}
 	if !configuration.API.RequireIdempotencyKeyForMutations ||
 		configuration.API.DurableEventRetention.Duration() <= 0 ||
@@ -367,6 +404,16 @@ func (configuration Configuration) ValidateForProfile(profile InstallProfile) er
 
 func validAbsolutePath(value string) bool {
 	return value != "" && !containsControl(value) && filepath.IsAbs(value) && filepath.Clean(value) == value
+}
+
+func validNonRootPath(value string) bool {
+	return validAbsolutePath(value) && value != "/"
+}
+
+// pathWithin reports whether a clean absolute path is the directory itself or
+// lies below it.
+func pathWithin(path string, directory string) bool {
+	return path == directory || strings.HasPrefix(path, strings.TrimSuffix(directory, "/")+"/")
 }
 
 func validNetworkHost(host string) bool {

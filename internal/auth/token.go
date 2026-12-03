@@ -134,6 +134,24 @@ func verifyPATSnapshot(plaintext string, record PATRecord, requiredScope string,
 	return nil
 }
 
+// patUseTime returns now raised to the record's own high-water mark: its issue
+// time and its last recorded use. A wall clock that stepped back must not
+// reject a valid token; revocation and login clamp the same way. A zero clock
+// is returned unchanged so it is still rejected.
+func patUseTime(record PATRecord, now time.Time) time.Time {
+	if now.IsZero() {
+		return now
+	}
+	now = now.UTC()
+	if now.Before(record.IssuedAt) {
+		now = record.IssuedAt.UTC()
+	}
+	if now.Before(record.LastUsedAt) {
+		now = record.LastUsedAt.UTC()
+	}
+	return now
+}
+
 // ApplyPATRevocation returns record revoked at revokedAt, clamped to its
 // LastUsedAt high-water mark. A revoked record is returned unchanged.
 func ApplyPATRevocation(record PATRecord, revokedAt time.Time) (PATRecord, error) {

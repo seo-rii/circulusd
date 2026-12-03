@@ -7,6 +7,7 @@ import {
   PI_EXECUTION_CONFIGURATION_DOMAIN, snapshotPiExecutionEnvironment, type PiExecutionEnvironment,
 } from "./execution-environment.ts";
 import {
+  PI_EXECUTION_STEP_BUDGET_MS,
   invalidExecution, sameExecutionBinding, snapshotExecutionBinding, snapshotExecutionRequest,
   type PiExecutionBinding, type PiExecutionRequest,
 } from "./execution-rpc.ts";
@@ -53,7 +54,8 @@ export function createPiExecutionEntrypointClass(base: unknown) {
       const coreFactory = createPiAgentCoreFactory(configuration);
       return new PiExecutionEndpoint({ binding: this.#binding, createEngine: () => new LowLevelPiSessionHostAdapter(
         new LowLevelPiAgentEngine({ sessionId: environment.scope.sessionId,
-          runtimeRevisionDigest: environment.runtimeRevisionDigest, adapterAbiVersion: 2, checkpointSchemaVersion: 2 }, coreFactory),
+          runtimeRevisionDigest: environment.runtimeRevisionDigest, adapterAbiVersion: 2, checkpointSchemaVersion: 2 }, coreFactory,
+        { budgets: { maxWallClockMs: PI_EXECUTION_STEP_BUDGET_MS } }),
       ) });
     }
   };

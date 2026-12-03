@@ -88,7 +88,9 @@ func TestDefaultProbeHidesWrongRoleAndPeerAuthorityDetails(t *testing.T) {
 				t.Fatalf("BuildProbe() error = %v", err)
 			}
 			result := probe.Run(context.Background())
-			if result.Status != conformance.Fail || result.Reason != "daemon protocol verification failed: platformd" {
+			// The other two sockets do not exist; they are reported too.
+			if result.Status != conformance.Fail ||
+				result.Reason != "daemon protocol verification failed: platformd; daemon protocol endpoint is unavailable: agentd, executord" {
 				t.Fatalf("result = %+v, want generic FAIL", result)
 			}
 			assertNoSensitiveReason(t, result.Reason)

@@ -29,6 +29,16 @@ func IsNormalizedText(text string) bool {
 // assigned in 15.0.0, whose normalization the Unicode Normalization Stability
 // Policy freezes. TypeScript applies the same rule (protocol-types text.ts).
 func normalizeUnicode15Segments(text string) string {
+	return normalizeSegments(text, norm.NFC.String)
+}
+
+// normalizeSegments passes each run of code points assigned in Unicode 15.0.0
+// to nfc on its own and copies the code points between the runs unchanged.
+// A run must not be normalized together with the output so far, as
+// norm.NFC.AppendString does: newer tables would then compose the unassigned
+// code point before the run with a combining mark that starts it (U+105D2
+// U+0307 is U+105C9 from Unicode 16.0.0).
+func normalizeSegments(text string, nfc func(string) string) string {
 	var normalized []byte
 	segmentStart := 0
 	for index := 0; index < len(text); {
@@ -40,16 +50,16 @@ func normalizeUnicode15Segments(text string) string {
 			if normalized == nil {
 				normalized = make([]byte, 0, len(text))
 			}
-			normalized = norm.NFC.AppendString(normalized, text[segmentStart:index])
+			normalized = append(normalized, nfc(text[segmentStart:index])...)
 			normalized = append(normalized, text[index:index+size]...)
 			segmentStart = index + size
 		}
 		index += size
 	}
 	if normalized == nil {
-		return norm.NFC.String(text)
+		return nfc(text)
 	}
-	return string(norm.NFC.AppendString(normalized, text[segmentStart:]))
+	return string(append(normalized, nfc(text[segmentStart:])...))
 }
 
 func unassignedInUnicode15(character rune) bool {

@@ -14,7 +14,10 @@ implementation is `src/index.ts`.
     `EXECUTOR`, `ARTIFACTS` and `EVENTS`.
 
   Optional `limits` bound module counts and sizes, authority, event and
-  checkpoint payload sizes.
+  checkpoint payload sizes, and how long the host waits for the engine's next
+  event (`maximumEngineEventWaitMs`, 60 s; the drive then fails with
+  `ENGINE_TIMEOUT`) and for a best-effort `abortTurn` (`maximumAbortWaitMs`,
+  5 s).
 - **`load(runtime)`** validates a `RuntimeRevision` and has the verifier check
   it. The revision includes the session ID, the runtime revision digest, the
   Pi adapter ABI, the compatibility date and flags, the main module and
@@ -22,7 +25,9 @@ implementation is `src/index.ts`.
   Worker from the loader.
 - **`startTurn` and `resumeTurn`** drive an `AgentEngine`. Durable events go to
   a `DurableEventCommitter`, and ephemeral events go to an
-  `EphemeralEventSink`.
+  `EphemeralEventSink`. A turn is admitted once per session and turn ID (the
+  checkpoint's `sessionId` and `turnId`) across all engines of the host, so a
+  second engine object cannot drive the same turn concurrently.
 
 `workers/pi-runtime` provides the engine implementation,
 `LowLevelPiSessionHostAdapter`. The package has no build step. `exports` points

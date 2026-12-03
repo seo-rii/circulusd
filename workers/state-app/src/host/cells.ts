@@ -271,6 +271,22 @@ function cellRoute(
   };
 }
 
+/**
+ * The trusted time of one query. Authority validity is decided against the
+ * cell clock; the `now` field of a query payload stays part of the wire schema
+ * but no longer selects the time an authority is judged at.
+ */
+function trustedQueryTime(clock: () => number): number {
+  const now = clock();
+  if (!Number.isSafeInteger(now) || now < 0) {
+    throw new HostContractError(
+      "INVALID_AGGREGATE_OUTPUT",
+      "host query time must be a non-negative safe integer",
+    );
+  }
+  return now;
+}
+
 function typedPayload<Payload>(value: unknown): Payload {
   return value as Payload;
 }
@@ -536,6 +552,7 @@ export class SessionCell extends DurableObject<StateHostEnvironment> {
 
 export class WorkspaceCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
+  private readonly clock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     WorkspaceAggregateState,
     CreateWorkspaceStateInput,
@@ -552,6 +569,7 @@ export class WorkspaceCell extends DurableObject<StateHostEnvironment> {
     clock: () => number = Date.now,
   ) {
     super(state, environment);
+    this.clock = clock;
     this.kernel = new TransactionalAggregateKernel(
       state,
       workspaceAdapter,
@@ -598,7 +616,7 @@ export class WorkspaceCell extends DurableObject<StateHostEnvironment> {
           query.invocationId,
           query.requestDigest,
           query.authority,
-          query.now,
+          trustedQueryTime(this.clock),
           await readArchivedWorkspaceInvocation(
             state,
             new WorkspaceArchive(context.transaction, state.archive),
@@ -612,6 +630,7 @@ export class WorkspaceCell extends DurableObject<StateHostEnvironment> {
 
 export class UserCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
+  private readonly clock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     UserAggregateState,
     CreateUserStateInput,
@@ -619,12 +638,18 @@ export class UserCell extends DurableObject<StateHostEnvironment> {
     UserCommandOutcome
   >;
 
-  constructor(state: StateHostContext, environment: StateHostEnvironment) {
+  constructor(
+    state: StateHostContext,
+    environment: StateHostEnvironment,
+    clock: () => number = Date.now,
+  ) {
     super(state, environment);
+    this.clock = clock;
     this.kernel = new TransactionalAggregateKernel(
       state,
       userAdapter,
       cellRoute(state, environment, "USER_CELL"),
+      clock,
     );
   }
 
@@ -660,7 +685,7 @@ export class UserCell extends DurableObject<StateHostEnvironment> {
       ),
       (input) => this.kernel.query(
         input,
-        (state, query) => readUserState(state, query.authority, query.now),
+        (state, query) => readUserState(state, query.authority, trustedQueryTime(this.clock)),
       ),
     );
   }
@@ -668,6 +693,7 @@ export class UserCell extends DurableObject<StateHostEnvironment> {
 
 export class ExtensionStateCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
+  private readonly clock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     ExtensionStateAggregateState,
     CreateExtensionStateInput,
@@ -675,12 +701,18 @@ export class ExtensionStateCell extends DurableObject<StateHostEnvironment> {
     ExtensionStateCommandOutcome
   >;
 
-  constructor(state: StateHostContext, environment: StateHostEnvironment) {
+  constructor(
+    state: StateHostContext,
+    environment: StateHostEnvironment,
+    clock: () => number = Date.now,
+  ) {
     super(state, environment);
+    this.clock = clock;
     this.kernel = new TransactionalAggregateKernel(
       state,
       extensionStateAdapter,
       cellRoute(state, environment, "EXTENSION_STATE_CELL"),
+      clock,
     );
   }
 
@@ -718,7 +750,8 @@ export class ExtensionStateCell extends DurableObject<StateHostEnvironment> {
       ),
       (input) => this.kernel.query(
         input,
-        (state, query) => readExtensionState(state, query.authority, query.now),
+        (state, query) =>
+          readExtensionState(state, query.authority, trustedQueryTime(this.clock)),
       ),
     );
   }
@@ -726,6 +759,7 @@ export class ExtensionStateCell extends DurableObject<StateHostEnvironment> {
 
 export class CapabilityGenerationCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
+  private readonly clock: () => number;
   private readonly kernel: TransactionalAggregateKernel<
     CapabilityGenerationAggregateState,
     CreateCapabilityGenerationStateInput,
@@ -733,12 +767,18 @@ export class CapabilityGenerationCell extends DurableObject<StateHostEnvironment
     CapabilityGenerationCommandOutcome
   >;
 
-  constructor(state: StateHostContext, environment: StateHostEnvironment) {
+  constructor(
+    state: StateHostContext,
+    environment: StateHostEnvironment,
+    clock: () => number = Date.now,
+  ) {
     super(state, environment);
+    this.clock = clock;
     this.kernel = new TransactionalAggregateKernel(
       state,
       capabilityGenerationAdapter,
       cellRoute(state, environment, "CAPABILITY_GENERATION_CELL"),
+      clock,
     );
   }
 
@@ -781,7 +821,7 @@ export class CapabilityGenerationCell extends DurableObject<StateHostEnvironment
             state,
             query.candidateGeneration,
             query.authority,
-            query.now,
+            trustedQueryTime(this.clock),
           );
           return { current: true as const, version: state.revision };
         },
