@@ -83,6 +83,7 @@ jobs:
             scripts/tests/prepare-native-pi.test.mjs \
             scripts/tests/prepare-native-state-app.test.mjs \
             scripts/tests/prepare-native-storage.test.mjs \
+            scripts/tests/private-io.test.mjs \
             scripts/tests/update-rpc-digests.test.mjs
       - name: Working tree is clean
         run: |

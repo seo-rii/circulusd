@@ -33,7 +33,7 @@ pnpm install --frozen-lockfile
 | Lint | `pnpm lint` | `oxlint --deny-warnings` over `packages`, `workers` and `harness`. |
 | API contract checker | `python3 api/proto/check_contract.py` | Needs `protoc` and the Python `protobuf` package. |
 | Contract checker tests | `python3 -m unittest api.proto.check_contract_test` | Run from the repository root. |
-| Script tests (Node) | `node --test scripts/tests/prepare-native-*.test.mjs scripts/tests/update-rpc-digests.test.mjs` | Needs `pnpm install` (esbuild). |
+| Script tests (Node) | `node --test scripts/tests/prepare-native-*.test.mjs scripts/tests/private-io.test.mjs scripts/tests/update-rpc-digests.test.mjs` | Needs `pnpm install` (esbuild). |
 | Script tests (Python) | `python3 scripts/tests/test_isolated_codex_test.py` | Tests `scripts/test-isolated-codex.py`. |
 | SPEC lint | `python3 scripts/spec-lint.py` | Section references, heading numbering, replaced terms and `spec:` markers. Tests: `python3 scripts/tests/spec_lint_test.py`. |
 | Native celld fork | see [`deploy/native-celld/README.md`](../deploy/native-celld/README.md) | Python, Node and Rust checks. |
@@ -57,7 +57,7 @@ parallel jobs. `go` runs `go build`, `go vet`, a `gofmt -l` check and
 `go test -race ./...` with the toolchain from the `go.mod` `toolchain`
 directive. `node` uses the Node.js version in `.tool-versions` and the pnpm
 version in `packageManager`, and runs `pnpm install --frozen-lockfile`,
-`pnpm check`, `pnpm lint`, `pnpm test`, `check:rpc-digests` and the four
+`pnpm check`, `pnpm lint`, `pnpm test`, `check:rpc-digests` and the five
 Node script tests. `contracts` installs Python 3.12, pinned `protobuf` and
 `jsonschema`, and protoc 3.21.12 from the protobuf release archive (checked
 against a pinned SHA-256), and runs the contract checker, its tests, the two
@@ -174,12 +174,15 @@ schema test classes in `check_contract_test.py` are skipped.
 node --test scripts/tests/prepare-native-pi.test.mjs \
   scripts/tests/prepare-native-state-app.test.mjs \
   scripts/tests/prepare-native-storage.test.mjs \
+  scripts/tests/private-io.test.mjs \
   scripts/tests/update-rpc-digests.test.mjs
 ```
 
 The first three test the `scripts/prepare-native-*.mjs` preparation tools and
-import `esbuild` from the root dependencies. `update-rpc-digests.test.mjs`
-tests `workers/state-app/scripts/update-rpc-digests.mjs`.
+import `esbuild` from the root dependencies. `private-io.test.mjs` tests
+`scripts/lib/private-io.mjs`, the argument, private-file and output-directory
+handling those three tools share. `update-rpc-digests.test.mjs` tests
+`workers/state-app/scripts/update-rpc-digests.mjs`.
 
 `scripts/tests/native-rpc-output-gate.test.mjs` runs the celld JavaScript
 harness from a patched native celld checkout. Set
