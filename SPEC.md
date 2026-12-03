@@ -5411,7 +5411,10 @@ result/evidence class/artifact digest를 포함한다. result는 component 순�
 `artifactReferences`는 artifact name 순서로 canonical sort하며 duplicate나 noncanonical
 순서를 의미 검증에서 거부한다. 생성 시 reason/evidence 형식, required result 누락,
 production evidence class, `profileQualified`, `productionEligible`, `failureReason`의 의미를
-결과에서 다시 계산하여 검증한다.
+결과에서 다시 계산하여 검증한다. `productionEligible`은 qualified production profile에서
+required/optional을 가리지 않고 모든 `PASS`가 external 또는 (`host.*`의) host-observation
+evidence일 때만 true다. optional component의 reference-only `PASS`는 report를 버리지 않고
+`productionEligible`만 false로 만든다.
 
 `api/json-schema/v1alpha/doctor-report.schema.json`은 wire document의 구조와 bounded field
 형식만 검증한다. schema validation만으로 current identity, canonical ordering, freshness,
