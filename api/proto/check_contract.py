@@ -1044,6 +1044,9 @@ def validate_json_schemas() -> None:
             "sandboxd",
             "workerd",
             "celld",
+            "session-host",
+            "pi-runtime",
+            "state-app",
         ):
             if component_name not in existing_components:
                 component = json.loads(json.dumps(component_template))
@@ -1058,12 +1061,15 @@ def validate_json_schemas() -> None:
                         "architecture": "any",
                         "name": f"{component['name']}.tar.zst",
                         "sha256": "0" * 64,
+                        "sizeBytes": 1,
                         "signature": valid_signature,
                     }
                 ]
             else:
                 for artifact in component["artifacts"]:
                     artifact["signature"] = valid_signature
+                    if not artifact.get("sizeBytes"):
+                        artifact["sizeBytes"] = 1
         signed_release["protocolCompatibility"] = [
             {
                 "pair": pair,
@@ -1133,6 +1139,46 @@ def validate_json_schemas() -> None:
             raise ContractError(
                 "release-manifest.schema.json accepted an unsigned candidate artifact"
             )
+
+        # internal/release requires these components and a positive signed size
+        # for every promoted release; the schema must not accept less.
+        for component_name in (
+            "platformd",
+            "agentd",
+            "executord",
+            "sandboxd",
+            "workerd",
+            "celld",
+            "session-host",
+            "pi-runtime",
+            "state-app",
+        ):
+            incomplete_release = json.loads(json.dumps(signed_release))
+            incomplete_release["release"]["status"] = "candidate"
+            incomplete_release["components"] = [
+                component
+                for component in incomplete_release["components"]
+                if component["name"] != component_name
+            ]
+            if validator.is_valid(incomplete_release):
+                raise ContractError(
+                    "release-manifest.schema.json accepted a candidate without "
+                    f"the {component_name} component"
+                )
+
+        for size_bytes in (None, 0):
+            unsized_artifact_release = json.loads(json.dumps(signed_release))
+            unsized_artifact_release["release"]["status"] = "production"
+            unsized_artifact = unsized_artifact_release["components"][0]["artifacts"][0]
+            if size_bytes is None:
+                del unsized_artifact["sizeBytes"]
+            else:
+                unsized_artifact["sizeBytes"] = size_bytes
+            if validator.is_valid(unsized_artifact_release):
+                raise ContractError(
+                    "release-manifest.schema.json accepted a production artifact "
+                    "without a positive size"
+                )
 
         short_signature_release = json.loads(json.dumps(signed_release))
         short_signature_release["release"]["status"] = "production"
