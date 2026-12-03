@@ -362,6 +362,10 @@ async function finish(previous: SessionAggregateState, state: SessionAggregateSt
   const next = compacted?.state ?? state;
   await validateSessionState(next);
   assertSessionCapacity(previous, next);
+  // Receipts are content-addressed, so an operation that changes nothing (a
+  // renewal that cannot extend the lease) repeats the bytes of an earlier
+  // receipt. The host accepts only newly referenced payloads, as from the core.
+  for (const digest of sessionReferencedBlobDigests(previous)) blobs.delete(digest);
   return { state: next, outcome: { kind: "broker_result", receipt, replayedClaim: false }, commandDigest, replayed: false,
     blobs, referencedBlobs: sessionReferencedBlobDigests(next), ...(compacted === null ? {} : { archiveDelta: compacted.archive }) };
 }
@@ -657,6 +661,18 @@ async function applyTurnControl(state: SessionAggregateState, command: SessionBr
   const base = { commandId: command.commandId, expectedEventSequence: state.eventSequence, turnId, transactionTime: now };
   let core: CoreCommand;
   if (request.operation === "request-abort") {
+    // The first request is the audited abort cause. A later request under
+    // another key changes nothing and answers with the turn's current abort
+    // status, so any caller can carry on to stop and finalize the turn.
+    const queued = state.queuedTurns.find((turn) => turn.turnId === turnId);
+    if ((isActive && state.activeTurn!.abortRequested) || (!isActive && queued?.cancelReason !== undefined)) {
+      const next = structuredClone(state);
+      const blobs: BlobMap = new Map();
+      const value: SessionBrokerAbortReceipt = { tenantId: next.tenantId, workspaceId: next.workspaceId, userId: next.userId,
+        sessionId: next.sessionId, turnId, status: isActive ? next.activeTurn!.status : "queued", eventSequence: next.eventSequence, durable: true };
+      const receipt = await appendReceipt(next, identity, operationDigest, requestDigest, value, blobs);
+      return finish(state, next, command, requestDigest, receipt, blobs, context);
+    }
     if (isActive) core = { ...base, kind: "request_abort", fence: fence(state), reason: request.body.abortReason };
     else if (state.queuedTurns.some((turn) => turn.turnId === turnId)) core = { ...base, kind: "cancel_queued_turn", reason: request.body.abortReason };
     else sessionError("NOT_FOUND", "broker turn is neither active nor queued");

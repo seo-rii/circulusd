@@ -465,8 +465,9 @@ A turn's lease is granted when it becomes active, so a queued turn does not
 expire while the turn before it runs. The lease holder extends it with the
 broker `renew-lease` operation (its exact fence; the new expiry is
 min(now + TTL, activation + maxTurnWallClockMs)). The broker `request-abort`
-operation aborts the active turn or cancels a queued one, and
-`finalize-abort` ends an aborted turn once its effect is settled.
+operation aborts the active turn or cancels a queued one; a repeated request
+under another operation key keeps the first reason and returns the current
+abort status. `finalize-abort` ends an aborted turn once its effect is settled.
 
 The authoritative Session transaction checks scope/current authorization and
 digests before archived receipt lookup. A replay returns the original accepted

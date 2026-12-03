@@ -249,7 +249,9 @@ describe("queued turn lease and cancellation", () => {
     const cancelled = await f.abort("second", "cancel-second", "user-cancel");
     expect(cancelled).toMatchObject({ turnId: "second", status: "queued", durable: true });
     expect(await f.abort("second", "cancel-second", "user-cancel")).toEqual(cancelled);
-    await expect(f.abort("second", "cancel-second-again", "other")).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    // Another key answers with the existing status and keeps the first reason.
+    expect(await f.abort("second", "cancel-second-again", "other")).toEqual({ ...cancelled, eventSequence: (await f.read()).eventSequence });
+    expect(await f.abort("second", "cancel-second-third", "other")).toMatchObject({ turnId: "second", status: "queued" });
     await expect(f.abort("missing", "cancel-missing")).rejects.toMatchObject({ code: "NOT_FOUND" });
     // A cancelled queued turn keeps its FIFO slot until the head finishes.
     expect((await f.state()).queuedTurns.map((turn) => [turn.turnId, turn.cancelReason ?? null])).toEqual([["second", "user-cancel"], ["third", null]]);
@@ -285,7 +287,14 @@ describe("broker abort entrypoints", () => {
     expect(await f.abort("turn", "abort", "first-reason")).toEqual(requested);
     expect(f.storage.durableRevision).toBe(durable);
     await expect(f.abort("turn", "abort", "changed")).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
-    await expect(f.abort("turn", "abort-again", "second-reason")).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    // Another key answers with the existing status and changes nothing.
+    const sequence = (await f.read()).eventSequence;
+    for (const operationKey of ["abort-again", "abort-third"]) {
+      expect(await f.abort("turn", operationKey, "second-reason")).toEqual({ ...requested, eventSequence: sequence });
+    }
+    expect(await f.abort("turn", "abort-again", "second-reason")).toEqual({ ...requested, eventSequence: sequence });
+    await expect(f.abort("turn", "abort-again", "third-reason")).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+    expect((await f.read()).eventSequence).toBe(sequence);
     expect((await f.state()).activeTurn!.abortReason).toBe("first-reason");
     // The prepared effect is still outstanding.
     await expect(f.finalize("turn", "finalize-early")).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
