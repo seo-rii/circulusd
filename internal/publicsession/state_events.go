@@ -352,7 +352,8 @@ func validateSessionPublicEventPage(
 			case EventToolExternallyCommit:
 				if activeEffectID != "" && activeEffectID != event.EffectID ||
 					effect.external || effect.settled || !validSessionProtocolIdentifier(event.ExternalCommitID) ||
-					!validSessionProtocolIdentifier(event.ResultRef) || event.SettlementKind != "" {
+					event.ResultRef != "" && !validSessionProtocolIdentifier(event.ResultRef) ||
+					event.SettlementKind != "" {
 					return ErrRepositoryFailure
 				}
 				effect.external = true

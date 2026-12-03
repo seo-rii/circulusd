@@ -256,7 +256,7 @@ func (client *Client) call(ctx context.Context, operation string, body canonical
 		}
 	case "CORRUPT_STATE":
 		if status == 503 && notCommitted {
-			return nil, ErrUnavailable
+			return nil, ErrCorruptState
 		}
 	case "UNAVAILABLE":
 		if status == 503 && !notCommitted {

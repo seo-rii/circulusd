@@ -4719,6 +4719,48 @@ function boundedIdentifier(value, path, code) {
   }
   return value;
 }
+function boundedErrorText(value, fallback, maximumBytes) {
+  const collapsed = value.replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim();
+  let text;
+  try {
+    text = normalizeCanonicalText(collapsed.slice(0, maximumBytes * 2).toWellFormed());
+  } catch {
+    return fallback;
+  }
+  const codePoints = Array.from(text);
+  let bytes = 0;
+  let end = 0;
+  while (end < codePoints.length) {
+    const size = textEncoder3.encode(codePoints[end]).byteLength;
+    if (bytes + size > maximumBytes) break;
+    bytes += size;
+    end += 1;
+  }
+  let message = codePoints.slice(0, end).join("").trimEnd();
+  while (message.length > 0 && !isCanonicalText(message)) {
+    message = Array.from(message).slice(0, -1).join("").trimEnd();
+  }
+  return message.length === 0 ? fallback : message;
+}
+var MAX_SETTLEMENT_TEXT_BYTES = 4096;
+function boundedSettlementText(value, path, code) {
+  if (typeof value !== "string" || value.length > MAX_SETTLEMENT_TEXT_BYTES) {
+    validationFailure(code, `${path} must be text of at most ${MAX_SETTLEMENT_TEXT_BYTES} UTF-8 bytes`);
+  }
+  let text;
+  try {
+    text = normalizeCanonicalText(assertUnicodeScalarString(value, path), path);
+  } catch (error) {
+    if (error instanceof ProtocolValidationError) {
+      validationFailure(code, `${path} is not canonical text: ${error.message}`, error);
+    }
+    throw error;
+  }
+  if (textEncoder3.encode(text).byteLength > MAX_SETTLEMENT_TEXT_BYTES) {
+    validationFailure(code, `${path} must be text of at most ${MAX_SETTLEMENT_TEXT_BYTES} UTF-8 bytes`);
+  }
+  return text;
+}
 function boundedSafeInteger(value, minimum, path, code) {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
     validationFailure(code, `${path} must be a safe integer >= ${minimum}`);
@@ -4822,7 +4864,7 @@ function parseSettlementOutcome(value, maxBytes, path, code) {
       return {
         kind: "error",
         code: boundedIdentifier(record.code, `${path}.code`, code),
-        message: boundedIdentifier(record.message, `${path}.message`, code),
+        message: boundedSettlementText(record.message, `${path}.message`, code),
         retryable: record.retryable
       };
     }
@@ -4831,7 +4873,7 @@ function parseSettlementOutcome(value, maxBytes, path, code) {
       const record = exactRecord2(value, ["kind", "reason"], [], path, code);
       return {
         kind: preliminary.kind,
-        reason: boundedIdentifier(record.reason, `${path}.reason`, code)
+        reason: boundedSettlementText(record.reason, `${path}.reason`, code)
       };
     }
     default:
@@ -5302,6 +5344,7 @@ var TOOL_BATCH_DIGEST_DOMAIN = "circulusd.session.tool-batch";
 var DIGEST_SCHEMA_VERSION = 1;
 var MAX_PENDING_ABORT_TURNS = 64;
 var TERMINAL_HEADROOM_CODE = "EXTENSION_OUTPUT_INVALID";
+var MAX_FAULT_MESSAGE_BYTES = 1024;
 var DEFAULT_ENGINE_BUDGETS = Object.freeze({
   maxStepInputBytes: 5 * 1048576,
   maxCoreOutputBytes: 1048576,
@@ -6006,10 +6049,22 @@ var LowLevelPiAgentEngine = class {
             this.#terminalState(null, fault.code)
           );
         }
-        return this.#attachCheckpoint(nextCheckpoint, {
-          kind: "turn_error",
-          error: { code: fault.code, message: fault.message, retryable: false }
-        });
+        try {
+          return await this.#attachCheckpoint(nextCheckpoint, {
+            kind: "turn_error",
+            error: {
+              code: fault.code,
+              message: boundedErrorText(fault.message, fault.code, MAX_FAULT_MESSAGE_BYTES),
+              retryable: false
+            }
+          });
+        } catch (attachError) {
+          if (!(attachError instanceof ProtocolValidationError)) throw attachError;
+          return await this.#attachCheckpoint(nextCheckpoint, {
+            kind: "turn_error",
+            error: { code: fault.code, message: fault.code, retryable: false }
+          });
+        }
       } finally {
         this.#clock.clearTimeout(timeoutHandle);
         controller.signal.removeEventListener("abort", onAbort);
@@ -19774,24 +19829,8 @@ var PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2;
 var PI_AGENT_CORE_STATE_VERSION = 2;
 var maximumAdapterValueBytes = 4 << 20;
 var maximumErrorMessageBytes = 256;
-var errorMessageEncoder = new TextEncoder();
 function boundedPiErrorMessage(value, fallback) {
-  const codePoints = Array.from(
-    normalizeCanonicalText(value).replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim()
-  );
-  let bytes = 0;
-  let end = 0;
-  while (end < codePoints.length) {
-    const size = errorMessageEncoder.encode(codePoints[end]).byteLength;
-    if (bytes + size > maximumErrorMessageBytes) break;
-    bytes += size;
-    end += 1;
-  }
-  let message = codePoints.slice(0, end).join("").trimEnd();
-  while (message.length > 0 && !isCanonicalText(message)) {
-    message = Array.from(message).slice(0, -1).join("").trimEnd();
-  }
-  return message.length === 0 ? fallback : message;
+  return boundedErrorText(value, fallback, maximumErrorMessageBytes);
 }
 function createPiAgentCoreInitialState() {
   return {
@@ -19828,6 +19867,42 @@ function wrapToolSchemaNumbers(configuration) {
       }
     })
   };
+}
+function lastTranscriptTimestamp(messages) {
+  const last = messages.at(-1);
+  if (last !== null && typeof last === "object" && !Array.isArray(last) && !(last instanceof Uint8Array) && typeof last.timestamp === "number" && Number.isSafeInteger(last.timestamp) && last.timestamp >= 0) {
+    return last.timestamp;
+  }
+  return 0;
+}
+function unsuccessfulToolResultMessage(call, settlement, timestamp2) {
+  if (typeof call.id !== "string" || typeof call.name !== "string") {
+    throw new Error("Pi pending tool call identity is invalid");
+  }
+  let text;
+  let details;
+  if (settlement === null) {
+    text = "The tool call was not executed because an earlier tool call in the same batch did not succeed.";
+    details = { kind: "not_executed" };
+  } else if (settlement.kind === "error") {
+    text = `The tool call failed (${settlement.code}): ${settlement.message}`;
+    details = { kind: "error", code: settlement.code, retryable: settlement.retryable };
+  } else if (settlement.kind === "interrupted_unknown") {
+    text = `The outcome of the tool call is unknown (${settlement.reason}). It may or may not have taken effect.`;
+    details = { kind: "interrupted_unknown", reason: settlement.reason };
+  } else {
+    text = `The tool call was abandoned and did not complete (${settlement.reason}).`;
+    details = { kind: "abandoned", reason: settlement.reason };
+  }
+  return normalizeProtocolValue({
+    role: "toolResult",
+    toolCallId: call.id,
+    toolName: call.name,
+    content: [{ type: "text", text }],
+    details: { toolSettlement: details },
+    isError: true,
+    timestamp: timestamp2
+  });
 }
 function createPiAgentCoreFactory(configuration) {
   const normalizedConfiguration = boundedProtocolValue(
@@ -20150,7 +20225,11 @@ function createPiAgentCoreFactory(configuration) {
               state: { ...state2, phase: "failed" },
               error: {
                 code: "PI_MODEL_SETTLEMENT_FAILED",
-                message: settlement.kind === "error" ? settlement.message : settlement.reason,
+                // Settlement text is free-form; a turn error message is not.
+                message: boundedPiErrorMessage(
+                  settlement.kind === "error" ? settlement.message : settlement.reason,
+                  `Pi model settlement ${settlement.kind}`
+                ),
                 retryable: false
               }
             };
@@ -20529,15 +20608,16 @@ function createPiAgentCoreFactory(configuration) {
             };
           }
           const toolResultMessages = [];
+          let lastTimestamp = lastTranscriptTimestamp(state2.messages);
           for (const [index3, entry] of context.input.results.entries()) {
             const expectedCall = state2.pendingToolCalls[index3];
-            if (entry.request.service !== "external-tool" || entry.settlement.kind !== "success") {
+            if (entry.request.service !== "external-tool") {
               return {
                 kind: "turn_error",
                 state: { ...state2, phase: "failed" },
                 error: {
                   code: "PI_TOOL_SETTLEMENT_MISMATCH",
-                  message: "Pi tool settlement identity, input, or outcome is invalid",
+                  message: "Pi tool settlement identity or input is invalid",
                   retryable: false
                 }
               };
@@ -20549,6 +20629,15 @@ function createPiAgentCoreFactory(configuration) {
               `piAgentCore.state.pendingToolCalls[${index3}]`,
               "CORE_OUTPUT_INVALID"
             );
+            if (entry.settlement.kind !== "success") {
+              const failure = unsuccessfulToolResultMessage(
+                expectedCallRecord,
+                entry.settlement,
+                lastTimestamp
+              );
+              toolResultMessages.push(failure);
+              continue;
+            }
             const resultRecord = exactRecord2(
               entry.settlement.result,
               ["version", "toolCallId", "toolName", "content", "isError", "timestamp"],
@@ -20573,6 +20662,7 @@ function createPiAgentCoreFactory(configuration) {
               `piAgentCore.toolSettlements[${index3}].result.timestamp`,
               "CORE_OUTPUT_INVALID"
             );
+            lastTimestamp = timestamp3;
             const content = [];
             let invalidContent = false;
             for (const [contentIndex, block] of resultRecord.content.entries()) {
@@ -20637,6 +20727,19 @@ function createPiAgentCoreFactory(configuration) {
               isError: resultRecord.isError,
               timestamp: timestamp3
             }));
+          }
+          for (let index3 = results.length; index3 < state2.pendingToolCalls.length; index3 += 1) {
+            toolResultMessages.push(unsuccessfulToolResultMessage(
+              exactRecord2(
+                state2.pendingToolCalls[index3],
+                ["type", "id", "name", "arguments"],
+                ["thoughtSignature", "namespace"],
+                `piAgentCore.state.pendingToolCalls[${index3}]`,
+                "CORE_OUTPUT_INVALID"
+              ),
+              null,
+              lastTimestamp
+            ));
           }
           const continuationMessages = [...state2.messages, ...toolResultMessages];
           let capturedContext;
