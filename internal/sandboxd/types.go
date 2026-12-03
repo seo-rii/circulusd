@@ -282,8 +282,10 @@ type RunSpec struct {
 }
 
 // ProcessStdin is the runner-owned input pipe. WriteContext must return promptly
-// when its context is canceled. Close must also interrupt an ongoing write
-// without waiting for that write to release a lock.
+// when its context is canceled; it returns 0 and the context error only when
+// no byte of the chunk was delivered, which leaves the input usable. Close must
+// also interrupt an ongoing write without waiting for that write to release a
+// lock.
 type ProcessStdin interface {
 	WriteContext(context.Context, []byte) (int, error)
 	Close() error

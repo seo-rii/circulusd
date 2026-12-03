@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // toolBaseEnvironment is the fixed environment every tool process starts
@@ -107,20 +108,25 @@ func (runner developmentExecRunner) Start(ctx context.Context, spec RunSpec) (Ru
 			container.release()
 		}
 	}()
-	stdin, err := command.StdinPipe()
+	// Own the stdin pipe too: its write end stays non-blocking, so a write
+	// can be abandoned at its deadline without closing the pipe.
+	stdinReader, stdin, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
+	command.Stdin = stdinReader
 	// StdoutPipe and StderrPipe read ends are closed by Wait as soon as the
 	// leader exits, discarding unread output. Own the pipes instead so the
 	// supervisor can wait for the leader while it drains them.
 	stdout, stdoutWriter, err := os.Pipe()
 	if err != nil {
+		_ = stdinReader.Close()
 		_ = stdin.Close()
 		return nil, err
 	}
 	stderr, stderrWriter, err := os.Pipe()
 	if err != nil {
+		_ = stdinReader.Close()
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stdoutWriter.Close()
@@ -135,6 +141,7 @@ func (runner developmentExecRunner) Start(ctx context.Context, spec RunSpec) (Ru
 		return command.Process.Pid, nil
 	})
 	// The child holds its own copies; the parent's must not delay EOF.
+	_ = stdinReader.Close()
 	_ = stdoutWriter.Close()
 	_ = stderrWriter.Close()
 	if err != nil {
@@ -148,7 +155,7 @@ func (runner developmentExecRunner) Start(ctx context.Context, spec RunSpec) (Ru
 		command:   command,
 		pid:       pid,
 		container: container,
-		stdin:     &developmentExecStdin{pipe: stdin},
+		stdin:     newDevelopmentExecStdin(stdin),
 		stdout:    stdout,
 		stderr:    stderr,
 	}, nil
@@ -169,34 +176,124 @@ func (process *developmentExecProcess) Stdin() ProcessStdin {
 	return process.stdin
 }
 
+// developmentExecStdin writes to the non-blocking write end of the tool's
+// stdin pipe. A write whose context ends is abandoned at a chunk boundary
+// instead of closing the pipe, so one slow reader does not end the tool's
+// input for good:
+//   - if no byte of the chunk reached the pipe, WriteContext returns 0 and the
+//     context error, and the caller may send the chunk again;
+//   - if a prefix reached the pipe, the chunk is committed: the remainder is
+//     written in the background and WriteContext reports the whole chunk.
+//
+// The next write waits for that remainder first, and Close takes effect once
+// it is delivered.
 type developmentExecStdin struct {
-	pipe io.WriteCloser
+	pipe *os.File
+
+	mu             sync.Mutex
+	flushing       chan struct{} // closed when the committed remainder is written
+	flushErr       error
+	closeRequested bool
+	closeOnce      sync.Once
+	closeErr       error
+}
+
+func newDevelopmentExecStdin(pipe *os.File) *developmentExecStdin {
+	return &developmentExecStdin{pipe: pipe}
 }
 
 func (stdin *developmentExecStdin) WriteContext(ctx context.Context, data []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	// StdinPipe owns an os.File pipe: closing it interrupts a blocked Write.
-	// Join the cancellation callback before returning so it cannot close the
-	// pipe after a later caller has begun using it.
-	canceled := make(chan struct{})
+	stdin.mu.Lock()
+	flushing := stdin.flushing
+	stdin.mu.Unlock()
+	if flushing != nil {
+		select {
+		case <-flushing:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	stdin.mu.Lock()
+	flushErr, closeRequested := stdin.flushErr, stdin.closeRequested
+	stdin.mu.Unlock()
+	if flushErr != nil {
+		return 0, flushErr
+	}
+	if closeRequested {
+		return 0, os.ErrClosed
+	}
+	// The deadline interrupts a blocked write without closing the pipe. Join
+	// the callback before clearing the deadline so it cannot fire afterwards.
+	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
-		_ = stdin.pipe.Close()
-		close(canceled)
+		_ = stdin.pipe.SetWriteDeadline(time.Now())
+		close(interrupted)
 	})
 	written, err := stdin.pipe.Write(data)
 	if !stop() {
-		<-canceled
+		<-interrupted
 	}
-	if err != nil && ctx.Err() != nil {
-		return written, ctx.Err()
+	_ = stdin.pipe.SetWriteDeadline(time.Time{})
+	if err == nil {
+		return written, nil
 	}
-	return written, err
+	if !errors.Is(err, os.ErrDeadlineExceeded) || ctx.Err() == nil {
+		return written, err
+	}
+	if written == 0 {
+		return 0, ctx.Err()
+	}
+	stdin.flushRemainder(append([]byte(nil), data[written:]...))
+	return len(data), nil
 }
 
+// flushRemainder delivers the rest of a committed chunk in the background.
+func (stdin *developmentExecStdin) flushRemainder(remainder []byte) {
+	done := make(chan struct{})
+	stdin.mu.Lock()
+	stdin.flushing = done
+	stdin.mu.Unlock()
+	go func() {
+		_, err := stdin.pipe.Write(remainder)
+		stdin.mu.Lock()
+		stdin.flushErr = err
+		closeRequested := stdin.closeRequested
+		stdin.flushing = nil
+		stdin.mu.Unlock()
+		close(done)
+		if closeRequested {
+			_ = stdin.closePipe()
+		}
+	}()
+}
+
+// Close ends the input after any committed remainder has been delivered. It
+// never blocks; abort closes the pipe at once.
 func (stdin *developmentExecStdin) Close() error {
-	return stdin.pipe.Close()
+	stdin.mu.Lock()
+	stdin.closeRequested = true
+	flushing := stdin.flushing != nil
+	stdin.mu.Unlock()
+	if flushing {
+		return nil
+	}
+	return stdin.closePipe()
+}
+
+// abort closes the pipe now, interrupting a background remainder write.
+func (stdin *developmentExecStdin) abort() {
+	stdin.mu.Lock()
+	stdin.closeRequested = true
+	stdin.mu.Unlock()
+	_ = stdin.closePipe()
+}
+
+func (stdin *developmentExecStdin) closePipe() error {
+	stdin.closeOnce.Do(func() { stdin.closeErr = stdin.pipe.Close() })
+	return stdin.closeErr
 }
 
 func (process *developmentExecProcess) Stdout() io.ReadCloser {
@@ -234,6 +331,9 @@ func (process *developmentExecProcess) SignalGroup(signal ProcessSignal) error {
 
 func (process *developmentExecProcess) Release() {
 	process.releaseOnce.Do(func() {
+		// The leader has exited: a remainder still waiting for a reader
+		// (a surviving descendant) is not delivered.
+		process.stdin.abort()
 		if process.container != nil {
 			process.container.release()
 		}

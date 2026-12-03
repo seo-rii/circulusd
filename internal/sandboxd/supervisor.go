@@ -648,8 +648,10 @@ func (supervisor *Supervisor) closeAttachment(record *processRecord, subscriber 
 	<-supervisor.attachmentSlots
 }
 
-// WriteStdin serializes writes so each call remains contiguous. A failed or
-// partial write closes stdin: its delivered prefix cannot safely be retried.
+// WriteStdin serializes writes so each call remains contiguous. A write that
+// ends with its context before any byte reached the process leaves stdin open,
+// so the chunk can be sent again. Any other failed or partial write closes
+// stdin: its delivered prefix cannot safely be retried.
 func (supervisor *Supervisor) WriteStdin(
 	ctx context.Context,
 	handle ProcessHandle,
@@ -681,6 +683,9 @@ func (supervisor *Supervisor) WriteStdin(
 		return ErrProcessExited
 	}
 	written, err := record.stdin.WriteContext(ctx, data)
+	if err != nil && written == 0 && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return err
+	}
 	if err != nil || written != len(data) {
 		record.stdinClosed = true
 		_ = record.stdin.Close()
