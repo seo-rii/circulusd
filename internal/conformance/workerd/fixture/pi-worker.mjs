@@ -3851,6 +3851,7 @@ function isCanonicalText(value) {
 
 // packages/protocol-types/src/cbor.ts
 var DEFAULT_MAX_DEPTH = 64;
+var DEFAULT_MAX_DECODED_ITEMS = 1e6;
 var textEncoder = new TextEncoder();
 var textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function checkedLimit(value, fallback, name) {
@@ -4164,6 +4165,233 @@ function encodeCanonicalCbor(value, options = {}) {
   const writer = new ByteWriter(maxBytes);
   writeValue(writer, normalized);
   return writer.finish();
+}
+var CanonicalCborDecoder = class {
+  #bytes;
+  #maxDepth;
+  #maxItems;
+  #items = 0;
+  #offset = 0;
+  constructor(bytes, maxDepth, maxItems) {
+    this.#bytes = bytes;
+    this.#maxDepth = maxDepth;
+    this.#maxItems = maxItems;
+  }
+  decode() {
+    const result = this.#readValue("$", 0);
+    if (this.#offset !== this.#bytes.byteLength) {
+      validationError("$", "trailing bytes after the canonical CBOR value");
+    }
+    return result;
+  }
+  #readValue(path, depth) {
+    if (depth > this.#maxDepth) {
+      validationError(path, `maximum depth ${this.#maxDepth} exceeded`);
+    }
+    if (this.#items >= this.#maxItems) {
+      validationError(path, `decoded item limit ${this.#maxItems} exceeded`);
+    }
+    this.#items += 1;
+    const initial = this.#readByte(path);
+    const major = initial >> 5;
+    const additional = initial & 31;
+    if (major === 7) {
+      if (initial === 244) {
+        return false;
+      }
+      if (initial === 245) {
+        return true;
+      }
+      if (initial === 246) {
+        return null;
+      }
+      if (additional >= 28 && additional <= 30) {
+        validationError(path, "reserved CBOR additional information is unsupported");
+      }
+      validationError(path, "unsupported CBOR simple, floating-point, or break value");
+    }
+    if (major === 6) {
+      validationError(path, "CBOR tags are unsupported");
+    }
+    const argument = this.#readArgument(additional, path);
+    if (major === 0) {
+      if (argument > BigInt(Number.MAX_SAFE_INTEGER)) {
+        validationError(path, "integer must be a safe integer");
+      }
+      return Number(argument);
+    }
+    if (major === 1) {
+      const value = -1n - argument;
+      if (value < BigInt(Number.MIN_SAFE_INTEGER)) {
+        validationError(path, "integer must be a safe integer");
+      }
+      return Number(value);
+    }
+    if (major === 2 || major === 3) {
+      const remaining = this.#bytes.byteLength - this.#offset;
+      if (argument > BigInt(remaining)) {
+        validationError(
+          path,
+          `declared ${major === 2 ? "byte string" : "text string"} length exceeds remaining input`
+        );
+      }
+      const length = Number(argument);
+      const start = this.#offset;
+      this.#offset += length;
+      const encoded = this.#bytes.subarray(start, this.#offset);
+      if (major === 2) {
+        return encoded.slice();
+      }
+      let value;
+      try {
+        value = textDecoder.decode(encoded);
+      } catch {
+        validationError(path, "text string must contain valid UTF-8");
+      }
+      assertUnicodeScalarString(value, path);
+      if (!isCanonicalText(value)) {
+        validationError(path, "text string must already be NFC-normalized");
+      }
+      return value;
+    }
+    if (major === 4) {
+      const remaining = this.#bytes.byteLength - this.#offset;
+      const availableItems = this.#maxItems - this.#items;
+      if (argument > BigInt(remaining)) {
+        validationError(path, "declared array length exceeds remaining input");
+      }
+      if (argument > BigInt(availableItems)) {
+        validationError(path, `decoded item limit ${this.#maxItems} exceeded`);
+      }
+      const length = Number(argument);
+      const result = [];
+      for (let index3 = 0; index3 < length; index3 += 1) {
+        result.push(this.#readValue(`${path}[${index3}]`, depth + 1));
+      }
+      return result;
+    }
+    if (major === 5) {
+      const remaining = this.#bytes.byteLength - this.#offset;
+      const availableItems = this.#maxItems - this.#items;
+      if (argument * 2n > BigInt(remaining)) {
+        validationError(path, "declared map length exceeds remaining input");
+      }
+      if (argument * 2n > BigInt(availableItems)) {
+        validationError(path, `decoded item limit ${this.#maxItems} exceeded`);
+      }
+      const length = Number(argument);
+      const result = {};
+      const keys = /* @__PURE__ */ new Set();
+      let previousKeyStart = -1;
+      let previousKeyEnd = -1;
+      for (let index3 = 0; index3 < length; index3 += 1) {
+        const keyStart = this.#offset;
+        const keyInitial = this.#bytes[this.#offset];
+        if (keyInitial === void 0) {
+          validationError(`${path}{key:${index3}}`, "truncated CBOR input");
+        }
+        if (keyInitial >> 5 !== 3) {
+          validationError(`${path}{key:${index3}}`, "map keys must be text strings");
+        }
+        const key = this.#readValue(`${path}{key:${index3}}`, depth + 1);
+        if (typeof key !== "string") {
+          validationError(`${path}{key:${index3}}`, "map keys must be text strings");
+        }
+        const keyEnd = this.#offset;
+        if (keys.has(key)) {
+          validationError(path, `duplicate map key ${JSON.stringify(key)}`);
+        }
+        keys.add(key);
+        if (previousKeyStart >= 0) {
+          const previousLength = previousKeyEnd - previousKeyStart;
+          const currentLength = keyEnd - keyStart;
+          let ordering = previousLength - currentLength;
+          if (ordering === 0) {
+            for (let offset = 0; offset < currentLength; offset += 1) {
+              const previousByte = this.#bytes[previousKeyStart + offset];
+              const currentByte = this.#bytes[keyStart + offset];
+              if (previousByte === void 0 || currentByte === void 0) {
+                validationError(path, "map key comparison exceeded the input");
+              }
+              ordering = previousByte - currentByte;
+              if (ordering !== 0) {
+                break;
+              }
+            }
+          }
+          if (ordering >= 0) {
+            validationError(path, "map key order is not RFC 8949 deterministic order");
+          }
+        }
+        previousKeyStart = keyStart;
+        previousKeyEnd = keyEnd;
+        const item = this.#readValue(`${path}.${key}`, depth + 1);
+        Object.defineProperty(result, key, {
+          configurable: true,
+          enumerable: true,
+          value: item,
+          writable: true
+        });
+      }
+      return result;
+    }
+    validationError(path, `unsupported CBOR major type ${major}`);
+  }
+  #readArgument(additional, path) {
+    if (additional < 24) {
+      return BigInt(additional);
+    }
+    if (additional > 27) {
+      if (additional === 31) {
+        validationError(path, "indefinite-length CBOR is unsupported");
+      }
+      validationError(path, "reserved CBOR additional information is unsupported");
+    }
+    const width = 1 << additional - 24;
+    if (this.#bytes.byteLength - this.#offset < width) {
+      validationError(path, "truncated CBOR argument");
+    }
+    let value = 0n;
+    for (let index3 = 0; index3 < width; index3 += 1) {
+      value = value << 8n | BigInt(this.#readByte(path));
+    }
+    const minimum = width === 1 ? 24n : width === 2 ? 0x100n : width === 4 ? 0x10000n : 0x100000000n;
+    if (value < minimum) {
+      validationError(path, "non-minimal CBOR argument encoding");
+    }
+    return value;
+  }
+  #readByte(path) {
+    const value = this.#bytes[this.#offset];
+    if (value === void 0) {
+      validationError(path, "truncated CBOR input");
+    }
+    this.#offset += 1;
+    return value;
+  }
+};
+function decodeCanonicalCbor(bytes, options = {}) {
+  if (!(bytes instanceof Uint8Array) || Object.getPrototypeOf(bytes) !== Uint8Array.prototype) {
+    validationError("$", "encoded input must be an exact Uint8Array");
+  }
+  const backing = bytes.buffer;
+  if (!(backing instanceof ArrayBuffer) || Object.getPrototypeOf(backing) !== ArrayBuffer.prototype) {
+    validationError("$", "encoded input must use an ordinary ArrayBuffer");
+  }
+  if (bytes.byteOffset !== 0 || bytes.byteLength !== backing.byteLength) {
+    validationError("$", "encoded input must cover its full backing buffer");
+  }
+  const maxBytes = checkedLimit(options.maxBytes, Number.MAX_SAFE_INTEGER, "maxBytes");
+  const maxDepth = checkedLimit(options.maxDepth, DEFAULT_MAX_DEPTH, "maxDepth");
+  const maxItems = checkedLimit(
+    options.maxItems,
+    DEFAULT_MAX_DECODED_ITEMS,
+    "maxItems"
+  );
+  if (bytes.byteLength > maxBytes) {
+    validationError("$", `encoded size exceeds ${maxBytes} bytes`);
+  }
+  return new CanonicalCborDecoder(bytes, maxDepth, maxItems).decode();
 }
 function encodeHex(bytes) {
   let result = "";
@@ -4538,129 +4766,24 @@ async function validateEngineStepResult(value) {
 }
 
 // workers/pi-runtime/src/codec.ts
-var textDecoder2 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-var CanonicalCborReader = class {
-  #bytes;
-  #maxDepth;
-  #offset = 0;
-  constructor(bytes, maxDepth) {
-    this.#bytes = bytes;
-    this.#maxDepth = maxDepth;
-  }
-  read(depth = 0) {
-    if (depth > this.#maxDepth || this.#offset >= this.#bytes.byteLength) {
-      throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR is truncated or too deep");
-    }
-    const initial = this.#bytes[this.#offset];
-    if (initial === void 0) {
-      throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR is truncated");
-    }
-    this.#offset += 1;
-    const major = initial >> 5;
-    const additional = initial & 31;
-    let argument;
-    if (additional < 24) {
-      argument = BigInt(additional);
-    } else {
-      const byteCount = additional === 24 ? 1 : additional === 25 ? 2 : additional === 26 ? 4 : additional === 27 ? 8 : 0;
-      if (byteCount === 0 || this.#offset + byteCount > this.#bytes.byteLength) {
-        throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR has an invalid argument");
-      }
-      argument = 0n;
-      for (let index3 = 0; index3 < byteCount; index3 += 1) {
-        const byte = this.#bytes[this.#offset];
-        if (byte === void 0) {
-          throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR is truncated");
-        }
-        this.#offset += 1;
-        argument = argument << 8n | BigInt(byte);
-      }
-      const minimum = byteCount === 1 ? 24n : byteCount === 2 ? 256n : byteCount === 4 ? 65536n : 4294967296n;
-      if (argument < minimum) {
-        throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR is not minimally encoded");
-      }
-    }
-    if (argument > BigInt(Number.MAX_SAFE_INTEGER)) {
-      throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR integer exceeds safe range");
-    }
-    const length = Number(argument);
-    if (major === 0) return length;
-    if (major === 1) return -1 - length;
-    if (major === 2 || major === 3) {
-      if (this.#offset + length > this.#bytes.byteLength) {
-        throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR byte string is truncated");
-      }
-      const value = this.#bytes.slice(this.#offset, this.#offset + length);
-      this.#offset += length;
-      if (major === 2) return value;
-      try {
-        const text = textDecoder2.decode(value);
-        if (!isCanonicalText(text)) {
-          throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR text is not NFC");
-        }
-        return text;
-      } catch (error) {
-        if (error instanceof PiRuntimeError) throw error;
-        throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR text is invalid UTF-8", {
-          cause: error
-        });
-      }
-    }
-    if (major === 4) {
-      const values = [];
-      for (let index3 = 0; index3 < length; index3 += 1) values.push(this.read(depth + 1));
-      return values;
-    }
-    if (major === 5) {
-      const result = {};
-      for (let index3 = 0; index3 < length; index3 += 1) {
-        const key = this.read(depth + 1);
-        if (typeof key !== "string" || Object.prototype.hasOwnProperty.call(result, key)) {
-          throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR map key is invalid");
-        }
-        Object.defineProperty(result, key, {
-          configurable: true,
-          enumerable: true,
-          value: this.read(depth + 1),
-          writable: true
-        });
-      }
-      return result;
-    }
-    if (major === 7 && additional === 20) return false;
-    if (major === 7 && additional === 21) return true;
-    if (major === 7 && additional === 22) return null;
-    throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR contains an unsupported type");
-  }
-  atEnd() {
-    return this.#offset === this.#bytes.byteLength;
-  }
-};
+var checkpointPayloadMaxDepth = 64;
+function checkpointFailure(error) {
+  if (error.message.endsWith("text string must contain valid UTF-8")) return "checkpoint CBOR text is invalid UTF-8";
+  if (error.message.endsWith("text string must already be NFC-normalized")) return "checkpoint CBOR text is not NFC";
+  return "checkpoint payload is not canonical CBOR";
+}
 function decodeCanonicalCheckpointPayload(bytes, maxBytes) {
   if (!(bytes instanceof Uint8Array) || Object.getPrototypeOf(bytes) !== Uint8Array.prototype || bytes.byteLength > maxBytes) {
     throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint payload exceeds its byte budget");
   }
-  const copy = new Uint8Array(bytes);
-  const reader = new CanonicalCborReader(copy, 64);
-  const decoded = reader.read();
-  if (!reader.atEnd()) {
-    throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint payload has trailing CBOR bytes");
-  }
-  let canonical;
   try {
-    canonical = encodeCanonicalCbor(normalizeProtocolValue(decoded), { maxBytes });
+    return decodeCanonicalCbor(new Uint8Array(bytes), { maxBytes, maxDepth: checkpointPayloadMaxDepth });
   } catch (error) {
     if (error instanceof ProtocolValidationError) {
-      throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint payload is invalid", {
-        cause: error
-      });
+      throw new PiRuntimeError("INVALID_CHECKPOINT", checkpointFailure(error), { cause: error });
     }
     throw error;
   }
-  if (canonical.byteLength !== copy.byteLength || canonical.some((byte, index3) => byte !== copy[index3])) {
-    throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint payload CBOR is not canonical");
-  }
-  return decoded;
 }
 
 // workers/pi-runtime/src/types.ts
