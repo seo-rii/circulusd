@@ -871,6 +871,13 @@ func (client *Client) invokeAuthenticatedIngress(
 	contentTypes := response.Header.Values("Content-Type")
 	keyIDs := response.Header.Values(keyIDHeader)
 	signatures := response.Header.Values(signatureHeader)
+	// The state app signs every answer, failures included. A server error
+	// without any signature header comes from something in front of it (a
+	// load balancer, a proxy, the platform) and says nothing about the
+	// request's outcome, like a lost connection; it is not a forged reply.
+	if response.StatusCode >= http.StatusInternalServerError && len(keyIDs) == 0 && len(signatures) == 0 {
+		return nil, fmt.Errorf("%w: unsigned HTTP %d", ErrTransport, response.StatusCode)
+	}
 	_, hasContentEncoding := response.Header[http.CanonicalHeaderKey("Content-Encoding")]
 	if len(contentTypes) != 1 || contentTypes[0] != contract.contentType ||
 		len(keyIDs) != 1 || keyIDs[0] != keyID ||
