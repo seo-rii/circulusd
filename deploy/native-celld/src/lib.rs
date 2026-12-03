@@ -343,7 +343,16 @@ fn reserve_epoch(config: &Config) -> Result<File> {
     // the write would leave an empty file, which reads as epoch 0 and lets any
     // earlier epoch be reused. The new epoch is larger, so its canonical
     // decimal form is at least as long as the old one and covers it entirely.
+    // A longer value must not be written before the larger size is durable: a
+    // crash could keep the new leading digits under the old size ("100" over
+    // "99" reads back as "10"). So the file grows first; a crash after that
+    // leaves trailing zero bytes, which fail to parse and stop the next start
+    // instead of accepting an earlier epoch.
     let next = config.probe_epoch.to_string();
+    if !old.is_empty() && next.len() > old.len() {
+        file.set_len(next.len() as u64)?;
+        file.sync_all()?;
+    }
     file.seek(SeekFrom::Start(0))?;
     file.write_all(next.as_bytes())?;
     file.set_len(next.len() as u64)?;
@@ -960,6 +969,30 @@ mod tests {
             .unwrap();
         file.write_all(bytes).unwrap();
         file.sync_all().unwrap();
+    }
+    #[test]
+    fn epoch_reservation_only_advances_and_refuses_a_torn_value() {
+        let dir = private_test_dir("epoch");
+        let guard = dir.join("epoch");
+        let reserve = |epoch: u64| {
+            let config: Config = serde_json::from_value(serde_json::json!({"schemaVersion":1,"mode":"measure","measurementOutput":dir.join("measurement"),"runtimeKeyFile":dir.join("key"),"runtimeKeyId":"k","instanceId":"i","transactionDomainId":"d","probeEpoch":epoch,"epochGuardFile":guard})).unwrap();
+            reserve_epoch(&config).map(drop)
+        };
+        reserve(9).unwrap();
+        assert_eq!(std::fs::read(&guard).unwrap(), b"9");
+        assert!(reserve(9).is_err());
+        reserve(10).unwrap();
+        assert_eq!(std::fs::read(&guard).unwrap(), b"10");
+        reserve(99).unwrap();
+        reserve(100).unwrap();
+        assert_eq!(std::fs::read(&guard).unwrap(), b"100");
+        assert!(reserve(100).is_err());
+        // A crash after the file grew for a longer epoch, before its digits
+        // were written, must stop the next start.
+        private_write(&guard, b"100\0");
+        assert!(reserve(1001).is_err());
+        assert_eq!(std::fs::read(&guard).unwrap(), b"100\0");
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn held_file_paths_reject_symlinks_permissions_and_hardlinks() {
