@@ -251,8 +251,11 @@ expected `AGENTD` role.
 **Exit codes:**
 
 - `0`: stopped by the first signal.
-- `1`: the socket could not be opened or served.
-- `2`: invalid flags or socket path, or no UID authority.
+- `1`: the socket could not be opened or served. When it could not be opened,
+  stderr names the cause: the socket path already exists, the socket directory
+  is unusable, or the socket group cannot be applied.
+- `2`: invalid flags or socket path, an unexpected argument, or no UID
+  authority.
 
 ## executord
 

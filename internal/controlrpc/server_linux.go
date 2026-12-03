@@ -39,6 +39,31 @@ const (
 	maximumRequestDeadline     = 5 * time.Minute
 )
 
+// ListenServer marks its socket setup failures with one of these causes, so a
+// daemon can tell its operator what to fix without printing arbitrary error
+// text. Test with errors.Is.
+var (
+	// ErrSocketDirectory: the socket path is malformed, or its directory is
+	// missing, reached through a symbolic link, not owned by the server UID,
+	// or writable by group or others.
+	ErrSocketDirectory = errors.New("controlrpc: socket path or directory is not usable")
+	// ErrSocketPathExists: something already exists at the socket path, either
+	// a running instance's socket or a file left behind by a killed one.
+	ErrSocketPathExists = errors.New("controlrpc: socket path already exists")
+	// ErrSocketGroup: the configured socket group is invalid or the server
+	// may not assign it (a non-root server must be a member).
+	ErrSocketGroup = errors.New("controlrpc: socket group cannot be applied")
+)
+
+// causeError keeps err's message and adds cause to its errors.Is chain.
+type causeError struct {
+	cause error
+	err   error
+}
+
+func (failure causeError) Error() string   { return failure.err.Error() }
+func (failure causeError) Unwrap() []error { return []error{failure.cause, failure.err} }
+
 type CapabilityProvider func(context.Context) ([]*v1.CapabilityStatus, error)
 
 // PeerUIDAuthority grants one logical protocol role to one kernel-authenticated
@@ -113,7 +138,7 @@ type credentialListener struct {
 
 func ListenServer(config ServerConfig) (*Server, error) {
 	if err := validateServerSocketPath(config.SocketPath); err != nil {
-		return nil, err
+		return nil, causeError{cause: ErrSocketDirectory, err: err}
 	}
 	serverPeer := config.ServerPeer
 	if serverPeer == v1.ProtocolPeer_PROTOCOL_PEER_UNSPECIFIED {
@@ -188,10 +213,10 @@ func ListenServer(config ServerConfig) (*Server, error) {
 
 	access := newSocketAccessPolicy(config.SocketGroupGID)
 	if access.groupConfigured && access.group == math.MaxUint32 {
-		return nil, fmt.Errorf("controlrpc: socket group is invalid")
+		return nil, causeError{cause: ErrSocketGroup, err: fmt.Errorf("controlrpc: socket group is invalid")}
 	}
 	if _, err := os.Lstat(config.SocketPath); err == nil {
-		return nil, fmt.Errorf("controlrpc: socket path already exists")
+		return nil, ErrSocketPathExists
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("controlrpc: inspect socket path: %w", err)
 	}
@@ -223,7 +248,7 @@ func ListenServer(config ServerConfig) (*Server, error) {
 		// to that group. A non-root server must be a member of the group.
 		if err := os.Lchown(config.SocketPath, -1, int(access.group)); err != nil {
 			cleanup()
-			return nil, fmt.Errorf("controlrpc: set socket group: %w", err)
+			return nil, causeError{cause: ErrSocketGroup, err: fmt.Errorf("controlrpc: set socket group: %w", err)}
 		}
 		if err := os.Chmod(config.SocketPath, access.serverMode()); err != nil {
 			cleanup()
