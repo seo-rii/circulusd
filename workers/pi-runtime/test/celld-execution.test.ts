@@ -8,7 +8,9 @@ import {
   CELLD_EXECUTION_COMMIT, CelldPiExecutionEngine, PI_EXECUTION_CORE_MODULE, PI_EXECUTION_ENTRY_MODULE, PI_EXECUTION_ENTRY_SOURCE,
   piExecutionRuntimeArtifactDigest, type CelldExecutionLoader, type CelldExecutionWorker,
   type CelldExecutionWorkerDefinition, type PiExecutionRuntimeDefinition, type PiExecutionRuntimeVerifier,
+  PI_EXECUTION_WORKER_CPU_MS,
 } from "../src/celld-execution.ts";
+import { DEFAULT_ENGINE_BUDGETS } from "../src/engine.ts";
 import type { PiExecutionEnvironment } from "../src/execution-environment.ts";
 import type { PiExecutionRequest } from "../src/execution-rpc.ts";
 import { EXECUTION_MAPPING_DOMAIN, SignedPiExecutionRuntimeVerifier } from "../src/execution-runtime-mapping.ts";
@@ -136,8 +138,11 @@ describe("signed execution artifact through pinned celld Loader ABI", () => {
     expect(f.names.every((name) => /^pi-execution\/sha256:[0-9a-f]{64}\/[0-9a-f-]{36}$/.test(name))).toBe(true);
     expect(f.propertyPaths).toEqual([]);
     expect(f.releases.every((release) => release.mock.calls.length === 1)).toBe(true);
+    // The CPU limit asks for the same bound the engine puts on one step.
+    expect(PI_EXECUTION_WORKER_CPU_MS).toBe(DEFAULT_ENGINE_BUDGETS.maxWallClockMs);
     for (const loaded of f.definitions) {
       expect(loaded.globalOutbound).toBe(null); expect(loaded.mainModule).toBe(PI_EXECUTION_ENTRY_MODULE);
+      expect(loaded.limits).toEqual({ cpuMs: PI_EXECUTION_WORKER_CPU_MS });
       expect(JSON.parse(JSON.stringify(loaded.env))).toEqual(loaded.env);
       expect(Object.hasOwn(loaded.env, "authority") || Object.hasOwn(loaded.env, "MODEL")).toBe(false);
     }

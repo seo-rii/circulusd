@@ -37,6 +37,7 @@ import {
   normalizePiAgentCoreSettlement,
   type DecodedPiAssistantRecord,
 } from "./pi-cost-codec.ts";
+import { findUnsafeSchemaPattern } from "./tool-schema-pattern.ts";
 import {
   boundedProtocolValue,
   boundedSafeInteger,
@@ -294,6 +295,17 @@ export function createPiAgentCoreFactory(
       throw new PiRuntimeError(
         "INVALID_CONFIGURATION",
         `piAgentCore.configuration.tools[${index}].parameters is not JSON`,
+      );
+    }
+    // Model output is checked against these patterns inside the isolate with a
+    // backtracking regular expression engine that the step timer cannot
+    // interrupt, so a pattern that can backtrack exponentially is refused here.
+    const unsafePattern = findUnsafeSchemaPattern(parameters);
+    if (unsafePattern !== undefined) {
+      throw new PiRuntimeError(
+        "INVALID_CONFIGURATION",
+        `piAgentCore.configuration.tools[${index}].parameters has a pattern that can backtrack excessively`,
+        { cause: new Error(`schema location ${unsafePattern}`) },
       );
     }
     toolNames.add(toolRecord.name);
