@@ -182,7 +182,7 @@ func (store *FileStore) CompareAndSwap(ctx context.Context, bucket Bucket, key s
 	}
 	var result ETag
 	err = store.withKeyLock(ctx, bucket, key, func() error {
-		_, current, err := store.readExisting(objectPath)
+		current, err := store.existingETag(objectPath)
 		if err != nil {
 			return err
 		}
@@ -207,7 +207,7 @@ func (store *FileStore) DeleteIfMatch(ctx context.Context, bucket Bucket, key st
 		return err
 	}
 	return store.withKeyLock(ctx, bucket, key, func() error {
-		_, current, err := store.readExisting(objectPath)
+		current, err := store.existingETag(objectPath)
 		if err != nil {
 			return err
 		}
@@ -428,6 +428,41 @@ func (store *FileStore) readExisting(objectPath string) ([]byte, ETag, error) {
 		return nil, "", ErrObjectTooLarge
 	}
 	return data, ETagFor(data), nil
+}
+
+// existingETag hashes the stored object without the maximum object size. A
+// conditional replace or delete only compares the ETag, so an object stored
+// before the maximum was lowered must still be replaceable and deletable.
+func (store *FileStore) existingETag(objectPath string) (ETag, error) {
+	if err := store.validateExistingParents(path.Dir(objectPath)); err != nil {
+		return "", err
+	}
+	information, err := store.root.Lstat(objectPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("inspect object: %w", err)
+	}
+	if information.IsDir() {
+		return "", ErrNotFound
+	}
+	if !information.Mode().IsRegular() || information.Mode()&os.ModeSymlink != 0 {
+		return "", ErrUnsafePath
+	}
+	file, err := store.root.Open(objectPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("open object: %w", err)
+	}
+	defer file.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, file); err != nil {
+		return "", fmt.Errorf("read object: %w", err)
+	}
+	return ETag("sha256:" + hex.EncodeToString(hasher.Sum(nil))), nil
 }
 
 // validateExistingParents walks the object's parent chain for a read, requiring
