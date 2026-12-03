@@ -19788,6 +19788,42 @@ function wrapToolSchemaNumbers(configuration) {
     })
   };
 }
+function lastTranscriptTimestamp(messages) {
+  const last = messages.at(-1);
+  if (last !== null && typeof last === "object" && !Array.isArray(last) && !(last instanceof Uint8Array) && typeof last.timestamp === "number" && Number.isSafeInteger(last.timestamp) && last.timestamp >= 0) {
+    return last.timestamp;
+  }
+  return 0;
+}
+function unsuccessfulToolResultMessage(call, settlement, timestamp2) {
+  if (typeof call.id !== "string" || typeof call.name !== "string") {
+    throw new Error("Pi pending tool call identity is invalid");
+  }
+  let text;
+  let details;
+  if (settlement === null) {
+    text = "The tool call was not executed because an earlier tool call in the same batch did not succeed.";
+    details = { kind: "not_executed" };
+  } else if (settlement.kind === "error") {
+    text = `The tool call failed (${settlement.code}): ${settlement.message}`;
+    details = { kind: "error", code: settlement.code, retryable: settlement.retryable };
+  } else if (settlement.kind === "interrupted_unknown") {
+    text = `The outcome of the tool call is unknown (${settlement.reason}). It may or may not have taken effect.`;
+    details = { kind: "interrupted_unknown", reason: settlement.reason };
+  } else {
+    text = `The tool call was abandoned and did not complete (${settlement.reason}).`;
+    details = { kind: "abandoned", reason: settlement.reason };
+  }
+  return normalizeProtocolValue({
+    role: "toolResult",
+    toolCallId: call.id,
+    toolName: call.name,
+    content: [{ type: "text", text }],
+    details: { toolSettlement: details },
+    isError: true,
+    timestamp: timestamp2
+  });
+}
 function createPiAgentCoreFactory(configuration) {
   const normalizedConfiguration = boundedProtocolValue(
     wrapToolSchemaNumbers(configuration),
@@ -20488,15 +20524,16 @@ function createPiAgentCoreFactory(configuration) {
             };
           }
           const toolResultMessages = [];
+          let lastTimestamp = lastTranscriptTimestamp(state2.messages);
           for (const [index3, entry] of context.input.results.entries()) {
             const expectedCall = state2.pendingToolCalls[index3];
-            if (entry.request.service !== "external-tool" || entry.settlement.kind !== "success") {
+            if (entry.request.service !== "external-tool") {
               return {
                 kind: "turn_error",
                 state: { ...state2, phase: "failed" },
                 error: {
                   code: "PI_TOOL_SETTLEMENT_MISMATCH",
-                  message: "Pi tool settlement identity, input, or outcome is invalid",
+                  message: "Pi tool settlement identity or input is invalid",
                   retryable: false
                 }
               };
@@ -20508,6 +20545,15 @@ function createPiAgentCoreFactory(configuration) {
               `piAgentCore.state.pendingToolCalls[${index3}]`,
               "CORE_OUTPUT_INVALID"
             );
+            if (entry.settlement.kind !== "success") {
+              const failure = unsuccessfulToolResultMessage(
+                expectedCallRecord,
+                entry.settlement,
+                lastTimestamp
+              );
+              toolResultMessages.push(failure);
+              continue;
+            }
             const resultRecord = exactRecord2(
               entry.settlement.result,
               ["version", "toolCallId", "toolName", "content", "isError", "timestamp"],
@@ -20532,6 +20578,7 @@ function createPiAgentCoreFactory(configuration) {
               `piAgentCore.toolSettlements[${index3}].result.timestamp`,
               "CORE_OUTPUT_INVALID"
             );
+            lastTimestamp = timestamp3;
             const content = [];
             let invalidContent = false;
             for (const [contentIndex, block] of resultRecord.content.entries()) {
@@ -20596,6 +20643,19 @@ function createPiAgentCoreFactory(configuration) {
               isError: resultRecord.isError,
               timestamp: timestamp3
             }));
+          }
+          for (let index3 = results.length; index3 < state2.pendingToolCalls.length; index3 += 1) {
+            toolResultMessages.push(unsuccessfulToolResultMessage(
+              exactRecord2(
+                state2.pendingToolCalls[index3],
+                ["type", "id", "name", "arguments"],
+                ["thoughtSignature", "namespace"],
+                `piAgentCore.state.pendingToolCalls[${index3}]`,
+                "CORE_OUTPUT_INVALID"
+              ),
+              null,
+              lastTimestamp
+            ));
           }
           const continuationMessages = [...state2.messages, ...toolResultMessages];
           let capturedContext;

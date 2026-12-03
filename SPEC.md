@@ -1550,6 +1550,8 @@ interface EffectRecord {
 
 `unknown`과 `needs_confirmation`은 effect state가 아니다. `dispatched` 자체가 "외부 I/O가 일어났을 수도 있다"를 뜻하며, 결과를 확정할 수 없는 경우는 replay policy에 따라 재시도, `blocked`, 또는 `interrupted_unknown` settlement로 처리한다(§35.7). settlement 종류는 `success`, `error`, `interrupted_unknown`, `abandoned`다.
 
+tool effect의 settlement가 `success`가 아니면 Pi adapter는 turn을 끝내지 않는다. 해당 tool call의 결과를 `isError: true`인 tool result로 모델에 전달하고, 같은 batch에서 아직 dispatch하지 않은 tool call은 dispatch하지 않은 채 "실행되지 않음" tool result(`isError: true`)로 채운 뒤 다음 model request로 진행한다. model effect의 settlement가 `success`가 아니면 turn은 terminal error로 끝난다.
+
 Effect state 전이:
 
 | 현재 | 다음 | 조건 |
