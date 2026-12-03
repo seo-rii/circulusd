@@ -36,6 +36,7 @@ import {
   SESSION_STATE_MAX_ENCODED_ITEMS,
   SESSION_CAPACITY_RESERVE_UNIT_BYTES,
   SESSION_CAPACITY_RESERVE_UNIT_ITEMS,
+  SESSION_ACTIVE_TURN_PROGRESS_RESERVE_UNITS,
   SESSION_DISPATCH_START_GRACE_MS,
   SESSION_TURN_INPUT_DIGEST_DOMAIN,
   SESSION_TURN_INPUT_DIGEST_SCHEMA_VERSION,
@@ -239,9 +240,13 @@ function sessionCapacity(state: SessionAggregateState) {
   };
 }
 
-export function assertSessionCapacity(previous: SessionAggregateState, next: SessionAggregateState): void {
+export function assertSessionCapacity(previous: SessionAggregateState, next: SessionAggregateState, extraUnits = 0): void {
   const candidate = sessionCapacity(next);
-  if (candidate.bytes <= SESSION_STATE_MAX_ENCODED_BYTES && candidate.items <= SESSION_STATE_MAX_ENCODED_ITEMS) return;
+  if (candidate.bytes + extraUnits * SESSION_CAPACITY_RESERVE_UNIT_BYTES <= SESSION_STATE_MAX_ENCODED_BYTES &&
+    candidate.items + extraUnits * SESSION_CAPACITY_RESERVE_UNIT_ITEMS <= SESSION_STATE_MAX_ENCODED_ITEMS) return;
+  if (extraUnits > 0) {
+    sessionError("FAILED_PRECONDITION", "a queued turn would take the capacity the active turn needs to progress");
+  }
   const before = sessionCapacity(previous);
   // Old deployments did not reserve every pending completion. Permit draining an
   // already overcommitted legacy state, but never add new work to that deficit.
@@ -4720,7 +4725,10 @@ async function applySessionCoreCommand(
     }
   }
   await validateSessionState(next);
-  assertSessionCapacity(state, next);
+  // A turn queued behind a live turn must not take the capacity that turn
+  // needs for its next steps: the queue drains only when it finishes.
+  assertSessionCapacity(state, next, outcome.kind === "turn_enqueued" && !outcome.activated &&
+    next.activeTurn !== null && !next.activeTurn.abortRequested ? SESSION_ACTIVE_TURN_PROGRESS_RESERVE_UNITS : 0);
   // Archive ownership is persisted by the host before hot references are pruned.
   // Include new payloads even if this same transition moves them into history.
   const referencedBlobs = sessionReferencedBlobDigests(next);
