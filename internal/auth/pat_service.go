@@ -51,6 +51,10 @@ type PATStore interface {
 	// already revoked record is returned unchanged. A store must not refuse it
 	// for capacity reserved for record creation.
 	RevokePAT(context.Context, string, time.Time) (PATRecord, error)
+	// ListPATsForUser returns every stored record of this user, revoked and
+	// expired ones included, in no particular order. A user without records
+	// is an empty result, not ErrPATNotFound.
+	ListPATsForUser(context.Context, string) ([]PATRecord, error)
 }
 
 // DefaultPATUseAuditInterval is the PATServiceConfig.UseAuditInterval used

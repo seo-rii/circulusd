@@ -357,6 +357,18 @@ func (store *testPATStore) RevokePAT(_ context.Context, id string, at time.Time)
 	return clonePATRecord(next), nil
 }
 
+func (store *testPATStore) ListPATsForUser(_ context.Context, userID string) ([]PATRecord, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	var result []PATRecord
+	for _, record := range store.byID {
+		if record.UserID == userID {
+			result = append(result, clonePATRecord(record))
+		}
+	}
+	return result, nil
+}
+
 func (store *testPATStore) auditKinds() []PATAuditKind {
 	store.mu.Lock()
 	defer store.mu.Unlock()
