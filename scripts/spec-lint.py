@@ -50,6 +50,8 @@ HEADING = re.compile(r"^(#{2,5})\s+(\d+(?:\.\d+)*)\.?\s+\S")
 APPENDIX_HEADING = re.compile(r"^#{2,5}\s+(?:Appendix\s+)?([A-Z](?:\.\d+)*)\.\s+\S|^#{2,5}\s+([A-Z]\.\d+(?:\.\d+)*)\s+\S")
 REFERENCE = re.compile(r"§\s?((?:\d+|[A-Z](?![A-Za-z]))(?:\.\d+)*)(?:\s?[–\-~]\s?(\d+(?:\.\d+)*))?")
 MARKER = re.compile(r"<!--\s*spec:([a-z0-9-]+):(begin|end)\s*-->")
+# A section sign right after an RFC number ("RFC 9110 §11.6.1") cites that RFC.
+OTHER_DOCUMENT = re.compile(r"\bRFC\s?\d+,?\s*$")
 
 
 def spec_headings(lines: list[str]) -> tuple[dict[str, int], list[str]]:
@@ -96,9 +98,14 @@ def follows(previous: list[int], current: list[int]) -> bool:
 
 
 def references(line: str) -> list[str]:
-    """Section numbers a line refers to, with ranges like 15.3–15.4 or 18.1–4 expanded to both ends."""
+    """SPEC section numbers a line refers to, with ranges like 15.3–15.4 or 18.1–4 expanded to both ends.
+
+    A section of an RFC ("RFC 9110 §11.6.1") is not a SPEC reference.
+    """
     found: list[str] = []
     for match in REFERENCE.finditer(line):
+        if OTHER_DOCUMENT.search(line, 0, match.start()):
+            continue
         first, last = match.group(1), match.group(2)
         found.append(first)
         if last:

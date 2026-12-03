@@ -153,10 +153,12 @@ numbered `SPEC.md` heading repeats or skips a number, when a `§x.y` reference
 in `SPEC.md` or in a source or document file names no `SPEC.md` heading, when
 a term an earlier revision replaced (for example `policyGeneration`) reappears
 in the `SPEC.md` body, or when a `<!-- spec:<name>:begin -->` marker has no
-single matching end. It does not judge whether a reference names the right
-section. Past reviews (`docs/review-*.md`) are not checked, because they cite
-the section numbers of the revision they reviewed. When a `SPEC.md` section is
-renumbered, update the references the lint reports in the same change.
+single matching end. A section sign right after an RFC number
+(`RFC 9110 §11.6.1`) cites that RFC and is not checked. It does not judge
+whether a reference names the right section. Past reviews (`docs/review-*.md`)
+are not checked, because they cite the section numbers of the revision they
+reviewed. When a `SPEC.md` section is renumbered, update the references the
+lint reports in the same change.
 
 `check_contract.py` compiles `api/proto/circulus/v1alpha/*.proto` with
 `protoc` and validates the wire-contract rules and the JSON Schemas in

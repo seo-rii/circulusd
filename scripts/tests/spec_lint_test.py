@@ -106,6 +106,13 @@ class SpecLintTest(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertTrue(problems[0].startswith("internal/x/probe.go:1: §8.1"), problems)
 
+    def test_rfc_section_is_not_a_spec_reference(self):
+        problems = self.lint(CLEAN, {
+            "internal/x/http.go": "// RFC 9110 §11.6.1 and RFC9110 §15.5.2 are not SPEC sections; SPEC §8.1 is.\n",
+        })
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("internal/x/http.go:1: §8.1"), problems)
+
     def test_repository_is_clean(self):
         self.assertEqual(spec_lint.lint(SCRIPT.parents[1]), [])
 
