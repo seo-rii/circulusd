@@ -18,8 +18,6 @@ import {
   type UserMessage,
 } from "@earendil-works/pi-ai";
 import {
-  isCanonicalText,
-  normalizeCanonicalText,
   normalizeProtocolValue,
   type NormalizedValue,
   type ReplayPolicy,
@@ -38,6 +36,7 @@ import {
   type DecodedPiAssistantRecord,
 } from "./pi-cost-codec.ts";
 import {
+  boundedErrorText,
   boundedProtocolValue,
   boundedSafeInteger,
   exactRecord,
@@ -54,7 +53,6 @@ export const PI_AGENT_CORE_STATE_VERSION = 2 as const;
 
 const maximumAdapterValueBytes = 4 << 20;
 const maximumErrorMessageBytes = 256;
-const errorMessageEncoder = new TextEncoder();
 
 /**
  * Provider error text is free-form, but a turn error message must be a
@@ -62,23 +60,7 @@ const errorMessageEncoder = new TextEncoder();
  * stays on the durable assistant message.
  */
 function boundedPiErrorMessage(value: string, fallback: string): string {
-  const codePoints = Array.from(
-    normalizeCanonicalText(value).replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim(),
-  );
-  let bytes = 0;
-  let end = 0;
-  while (end < codePoints.length) {
-    const size = errorMessageEncoder.encode(codePoints[end]).byteLength;
-    if (bytes + size > maximumErrorMessageBytes) break;
-    bytes += size;
-    end += 1;
-  }
-  let message = codePoints.slice(0, end).join("").trimEnd();
-  // A truncated prefix can, in rare cases, stop being NFC; shorten until stable.
-  while (message.length > 0 && !isCanonicalText(message)) {
-    message = Array.from(message).slice(0, -1).join("").trimEnd();
-  }
-  return message.length === 0 ? fallback : message;
+  return boundedErrorText(value, fallback, maximumErrorMessageBytes);
 }
 
 export interface PiAgentCoreModelConfiguration {
