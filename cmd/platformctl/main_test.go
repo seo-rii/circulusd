@@ -746,6 +746,10 @@ func TestCapabilitiesCommandRejectsInvalidInputBeforeDialing(t *testing.T) {
 		{"capabilities", "--server-role", "sandboxd"},
 		{"capabilities", "--server-role", "platformctl"},
 		{"capabilities", "--server-role", "agentd", "--socket", "relative.sock"},
+		// The doctor subcommand's socket rules apply here too.
+		{"capabilities", "--socket", "/run/" + strings.Repeat("s", maximumControlPathBytes-len("/run/")+1)},
+		{"capabilities", "--socket", "/run/pi-platform/control\n.sock"},
+		{"capabilities", "--socket", "/run/pi-platform/\xff.sock"},
 		{"capabilities", "unexpected"},
 		{"capabilities", "--unknown"},
 		{"capabilities", "--server-uid", "root"},
