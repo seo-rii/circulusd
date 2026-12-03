@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math"
 	"sync"
@@ -96,6 +97,21 @@ type PATService struct {
 	entropyMu         sync.Mutex
 	recordedMu        sync.Mutex
 	recorded          map[patScopeKey]time.Time
+	// recordLocks serializes the decision to record a use and its commit per
+	// (PAT, scope) stripe. Without it a request could load the record another
+	// request had just committed, before that request marked the scope as
+	// recorded, and write a second use for the same window.
+	recordLocks [patRecordLockStripes]sync.Mutex
+}
+
+const patRecordLockStripes = 64
+
+func (service *PATService) recordLock(patID, scope string) *sync.Mutex {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(patID))
+	_, _ = hash.Write([]byte{0})
+	_, _ = hash.Write([]byte(scope))
+	return &service.recordLocks[hash.Sum32()%patRecordLockStripes]
 }
 
 // patScopeKey names one scope of one PAT in the recorded-use memory.
@@ -250,6 +266,14 @@ func (service *PATService) Authenticate(
 		if record.Version == math.MaxUint64 || record.UseCount == math.MaxUint64 {
 			return PATPrincipal{}, ErrInvalidCredential
 		}
+		lock := service.recordLock(record.ID, requiredScope)
+		lock.Lock()
+		if service.scopeRecorded(record.ID, requiredScope, now) {
+			// Another request of this service committed a use of this scope
+			// while this one waited for the lock; that use covers this one.
+			lock.Unlock()
+			return principal, nil
+		}
 		next := clonePATRecord(record)
 		next.LastUsedAt = now
 		next.UseCount++
@@ -262,13 +286,17 @@ func (service *PATService) Authenticate(
 			UserID:   record.UserID,
 			Scope:    requiredScope,
 		}
-		if err := service.store.CommitPAT(ctx, record.ID, record.Version, next, event); err != nil {
+		err = service.store.CommitPAT(ctx, record.ID, record.Version, next, event)
+		if err == nil {
+			service.markScopeRecorded(record.ID, requiredScope, now)
+		}
+		lock.Unlock()
+		if err != nil {
 			if errors.Is(err, ErrPATVersionConflict) {
 				continue
 			}
 			return PATPrincipal{}, fmt.Errorf("commit PAT use: %w", err)
 		}
-		service.markScopeRecorded(record.ID, requiredScope, now)
 		return principal, nil
 	}
 	return PATPrincipal{}, ErrPATStoreContended
