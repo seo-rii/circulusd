@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  AUDIT_EVENT_FUTURE_TOLERANCE_MS,
   AUDIT_GENESIS_HASH,
   applyAuditCommand,
   auditCheckpointSigningMessage,
@@ -324,7 +325,7 @@ describe("Audit aggregate", () => {
     });
   });
 
-  it("enforces tenant ACL, event exact shape, timestamp order, and metadata hygiene", async () => {
+  it("enforces tenant ACL, event exact shape, timestamp bound, and metadata hygiene", async () => {
     const initial = state();
     const base = {
       kind: "append_audit_event" as const,
@@ -359,16 +360,27 @@ describe("Audit aggregate", () => {
       }),
     ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
 
-    const first = await applyAuditCommand(initial, base);
     await expect(
-      applyAuditCommand(first.state, {
+      applyAuditCommand(initial, {
         ...base,
-        commandId: "audit-2",
-        expectedSequence: 1,
-        now: 101,
-        event: event({ timestamp: 99 }),
+        event: event({ timestamp: 100 + AUDIT_EVENT_FUTURE_TOLERANCE_MS + 1 }),
       }),
     ).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+
+    // The chain is ordered by sequence; an event timestamp is the caller's
+    // claim and may be earlier than its predecessor's.
+    const first = await applyAuditCommand(initial, base);
+    const second = await applyAuditCommand(first.state, {
+      ...base,
+      commandId: "audit-2",
+      expectedSequence: 1,
+      now: 101,
+      event: event({ timestamp: 99 }),
+    });
+    expect(second.state.entries.map((entry) => entry.event.timestamp)).toEqual([
+      event().timestamp,
+      99,
+    ]);
   });
 
   it("rejects sequence races, idempotency conflicts, and oversized events", async () => {

@@ -834,7 +834,11 @@ export class AuditCell extends DurableObject<StateHostEnvironment> {
   static readonly hostProfile = CELLD_HOST_PROFILE;
   private readonly kernel: AuditCellKernel;
 
-  constructor(state: StateHostContext, environment: StateHostEnvironment) {
+  constructor(
+    state: StateHostContext,
+    environment: StateHostEnvironment,
+    clock: () => number = Date.now,
+  ) {
     super(state, environment);
     // A malformed key binding fails every Audit request, as a malformed
     // Session host policy does; an absent one only disables retention.
@@ -842,6 +846,7 @@ export class AuditCell extends DurableObject<StateHostEnvironment> {
       state,
       cellRoute(state, environment, "AUDIT_CELL"),
       auditCheckpointTrustPolicy(environment.CIRCULUSD_STATE_AUDIT_CHECKPOINT_KEYS),
+      clock,
     );
   }
 
