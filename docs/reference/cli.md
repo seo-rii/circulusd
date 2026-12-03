@@ -46,6 +46,16 @@ exists only in `_linux.go` files. The other three use
   `platformd-dev`, `agentd`, `executord`, `sandboxd` and each `platformctl`
   subcommand. The other five commands discard flag help and print a one-line
   error.
+- **Observation and issuance exit codes.** `objectstore-qualify`,
+  `native-storage-cas-observe`, `celld-storage-observe`, `native-owner-observe`
+  and `celld-storage-issue` share one convention:
+  - `0`: the command did what it was asked and found nothing wrong;
+  - `1`: `FAIL`, a definite result: verification failed, a contract violation
+    was observed, or the output could not be reserved or written;
+  - `2`: nothing could be concluded: invalid arguments or configuration, or an
+    `UNAVAILABLE` observation such as an unreachable or unverifiable endpoint.
+
+  Each command's section lists its cases.
 
 ### Control sockets
 
@@ -487,9 +497,11 @@ credential source on stdout.
 **Exit codes:**
 
 - `0`: `PASS`.
-- `2`: `UNAVAILABLE`, such as a missing configuration file or missing
-  credentials.
-- `1`: any other result, including usage errors.
+- `1`: any other qualification result, including an invalid configuration
+  file (recorded in the report as `FAIL`), or the report could not be created
+  or written.
+- `2`: invalid arguments, or `UNAVAILABLE`, such as a missing configuration
+  file or missing credentials.
 
 ## native-storage-cas-observe
 
@@ -556,8 +568,9 @@ celld. The relay drops one response.
 **Exit codes:**
 
 - `0`: facts recorded.
-- `2`: the recorded errors include an `UNAVAILABLE` or `TIMEOUT` code.
-- `1`: usage or configuration errors, or other recorded errors.
+- `1`: other recorded errors, or the report could not be reserved or written.
+- `2`: invalid arguments, configuration or seed report, or the recorded errors
+  include an `UNAVAILABLE` or `TIMEOUT` code.
 
 ## native-owner-observe
 

@@ -266,7 +266,7 @@ func TestInvalidConfigOrArgumentsNeverReserveReport(t *testing.T) {
 	path := writeConfig(t, dir, data)
 	output := filepath.Join(dir, "raw.json")
 	var stdout, stderr bytes.Buffer
-	if run(context.Background(), []string{"--config", path, "--phase", "verify", "--output", output}, &stdout, &stderr) != 1 {
+	if run(context.Background(), []string{"--config", path, "--phase", "verify", "--output", output}, &stdout, &stderr) != 2 {
 		t.Fatal("verify without seed accepted")
 	}
 	if _, err := os.Stat(output); !os.IsNotExist(err) {
@@ -276,7 +276,7 @@ func TestInvalidConfigOrArgumentsNeverReserveReport(t *testing.T) {
 	config.ClaimedBinding.DurabilityEpoch = 0
 	data, _ = json.Marshal(config)
 	writeConfig(t, dir, data)
-	if run(context.Background(), []string{"--config", path, "--phase", "seed", "--output", output}, &stdout, &stderr) != 1 {
+	if run(context.Background(), []string{"--config", path, "--phase", "seed", "--output", output}, &stdout, &stderr) != 2 {
 		t.Fatal("unbound epoch accepted")
 	}
 	if _, err := os.Stat(output); !os.IsNotExist(err) {
