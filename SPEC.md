@@ -5290,13 +5290,17 @@ fault injection으로 각 commit boundary 사이를 중단한다.
 turn accepted
 model prepared
 model dispatched
+model start claimed
 model settled
 tool prepared
 tool dispatched
+tool start claimed
 workspace externally committed
 tool settled
 turn completed
 ```
+
+boundary 목록은 §53.5와 같다.
 
 재시작 후 다음을 확인한다.
 
@@ -6679,6 +6683,9 @@ Browser/CUA는 단순 `exec()`의 확장으로 억지로 표현하지 않고 화
 - future AgentHarness adapter를 사용해도 duplicate program counter가 생기지 않는 conformance contract를 가진다.
 - 하나의 turn에서 두 개 이상의 effect가 동시에 `dispatched` 상태가 되지 않는다.
 - 복수 tool call을 포함한 model 응답이 선언 순서대로 직렬 실행되고 각 결과가 순서대로 settle된다.
+- turn queue는 enqueue sequence의 strict FIFO이며 timestamp와 caller priority가 순서를 바꾸지 않는다(§34.1).
+- 취소된 queued turn은 FIFO 위치를 유지하다가 head가 될 때 `aborted`로 건너뛴다(§34.4).
+- abort가 요청된 active turn은 active effect가 없거나 settle된 뒤 `finalize-abort`로 `aborted`에 도달한다(§34.4).
 
 ### 53.3 Worker Loader
 
@@ -6700,6 +6707,9 @@ Browser/CUA는 단순 `exec()`의 확장으로 억지로 표현하지 않고 화
 - long-running session에서 env bearer token 교체 없이 새 turn authority 발급 가능.
 - authority TTL을 초과하는 native command(예: heavy profile 30분) 실행 중 renewal로 settlement가 성공한다.
 - lease invalid 또는 generation 회전 이후의 renewal 요청은 거부된다.
+- trusted turn lease policy 아래에서 lease는 turn이 active가 될 때 발급되며 queue 대기 중에 만료되지 않는다(§34).
+- lease 갱신은 lease를 줄이지 않고 fence와 event sequence를 바꾸지 않으므로 이미 발급된 grant와 permit이 유효하게 남는다(§34).
+- lease 갱신은 activation + `maxTurnWallClock`을 넘지 못하고, 그 deadline에 닿은 lease가 만료된 turn은 새 broker call을 받지 못한다(§34).
 
 ### 53.5 Effect recovery fault matrix
 
@@ -6758,6 +6768,11 @@ turn.completed
 - 동시에 두 mutable writer lease 획득 불가.
 - write 권한 없는 invocation이 lease 없이 실행되고 `/workspace` write가 차단된다.
 - overlayfs diff를 지원하는 구성에서 overlay mutation set과 full-scan diff 결과가 동일하다.
+- write lease 대기열은 strict FIFO이며 queue token을 가진 재시도는 원래 위치를 유지한다(§18.1).
+- write lease 갱신은 다음 `renewalSequence`만 받고 `maximumHoldDeadline`을 넘지 못한다. 만료 뒤의 갱신과 commit은 실패한다(§18.1).
+- hot revision window 밖 revision의 materialization은 `FAILED_PRECONDITION`으로 거부되고, archive된 invocation은 commit replay와 ledger 조회에 hot record와 같이 응답한다(§18.3).
+- `deleting` 또는 `deleted` object의 protection은 `OBJECT_DELETING`으로 실패하고, 그 object를 참조하는 revision은 commit되지 않는다(§16.4.2).
+- 한 GC epoch에서만 mark되지 않은 object는 삭제되지 않으며, protection이 먼저 성공한 object의 deletion CAS는 실패한다(§16.4.3).
 
 ### 53.9 Workspace cross-DO commit
 
@@ -6838,6 +6853,8 @@ turn.completed
 - same key + different body digest는 conflict.
 - SSE disconnect/reconnect 후 durable event 중복 없이 복원.
 - ephemeral delta loss가 durable turn state를 손상시키지 않음.
+- 오류 응답이 §36.13의 `code`, HTTP status, `requestId`를 가진 JSON이며 다른 subject의 결과나 내부 경로를 싣지 않음.
+- canonical text가 아닌 입력(Unicode 15.0.0 NFC가 아니거나 연속 non-starter가 30개를 넘는 text)을 고쳐 쓰지 않고 거부함(§17.4.1).
 
 ### 53.17 ACL/quota
 
@@ -6856,6 +6873,21 @@ turn.completed
 - unsupported internal protocol version fail-closed.
 - upgrade rollback window 동안 previous runtime artifact 유지.
 - 설치 직후 doctor end-to-end turn 완료.
+
+### 53.19 Retention과 audit
+
+- credential·account audit chain의 tail이 segment 크기에 이르면 seal되고, state 크기가 traffic에 비례해 자라지 않는다(§48.4).
+- audit prefix는 그 prefix를 덮는 서명된 checkpoint가 있을 때에만 제거된다. 고정되지 않은 key나 binding에서 제거된 key로 서명한 checkpoint는 prune을 허가하지 않는다(§48.4).
+- 일반 append가 한도에서 멈춘 Audit segment에도 checkpoint와 prune entry가 들어간다(§48.4).
+- Model/MCP Gateway native state에서 settle된 invocation은 settled retention이 지난 뒤에만 정리되고, 결과가 확정되지 않았거나 진행 중인 invocation은 settled retention 경과만으로 정리되지 않는다(§27.8, §28.4).
+- PAT의 첫 사용과 사용 audit 간격이 지난 사용은 durable하게 기록된다(§37.10).
+
+### 53.20 인증과 control socket
+
+- 로그인 성공/실패, lockout, PAT 발급/사용이 audit에 기록된다(§37.10).
+- 만료되었거나 revoke된 PAT는 거부된다(§37.10).
+- 계정이 없는 username의 login 실패는 tenant별 고정 크기 record에만 기록되고 account audit chain을 늘리지 않는다(§37.10).
+- control socket은 기본 `0600`이며 group을 지정한 경우에만 그 group에 `0660`으로 열린다. allowlist에 없는 UID는 그 group의 member여도 거부된다(§37.9).
 
 ## 54. 최종 권장 기본 구성
 

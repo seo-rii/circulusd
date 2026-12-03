@@ -641,6 +641,8 @@ Unit 13 native-driver section of `docs/implementation-plan.md`.
 | §53.16 | API/SSE | idempotency concurrency and durable replay suite | NOT_RUN |
 | §53.17 | ACL/quota | cross-tenant, role and atomic quota rejection suite | NOT_RUN: the `internal/conformance/aclquota` gate enumerates the required §53.17 checks and returns UNAVAILABLE without a provisioned multi-tenant control plane |
 | §53.18 | Install/upgrade | clean network-denied profile installs and rollback suite | NOT_RUN: the `internal/conformance/install` gate enumerates the required §53.18 checks and returns UNAVAILABLE without a provisioned clean network-denied host |
+| §53.19 | Retention and audit | audit segment seal, checkpoint-gated prune, append headroom, gateway settled retention and PAT use-audit interval suite | NOT_RUN: the rules are covered by unit suites in `internal/authstate`, `internal/auditcheckpoint`, `internal/mcpgateway`, `internal/modelgateway` and `workers/state-app` (`control.audit.test.ts`); no conformance gate enumerates them yet |
+| §53.20 | Authentication and control socket | login/lockout/PAT audit, expiry and revoke, unknown-username record, and control socket mode and UID admission suite | NOT_RUN: the rules are covered by unit suites in `internal/auth`, `internal/authstate`, `internal/platformauth` and `internal/controlrpc`; no conformance gate enumerates them yet |
 
 ## Planned qualification work
 
