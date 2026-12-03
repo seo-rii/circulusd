@@ -2026,6 +2026,7 @@ workspace:
 ```
 
 - `full-scan`은 언제나 correctness reference다.
+- full scan은 scan 중 다른 object로 바뀐 파일(예: FIFO)을 열 때 block되지 않고 동시 변경으로 거부한다. root 아래 128단계보다 깊은 directory는 quota 초과로 거부한다.
 - materialization이 read-only lower(고정 snapshot tree) + invocation/sandbox 전용 overlayfs upper로 구성되는 경우(NsJail/Docker의 host-prepared tree, §17.8), `overlayfs` 모드는 **upperdir 내용과 whiteout을 canonical mutation set으로 사용할 수 있다**. rename은 delete+create로 canonicalize된다(full-scan diff와 동일한 semantics).
 - `auto`는 위 조건을 충족하면 overlayfs, 아니면 full-scan을 선택한다.
 - overlayfs 모드에서도 주기적/표본 full-scan 대조 검증을 SHOULD 수행하고 불일치는 sandbox violation event로 기록한다.
