@@ -192,6 +192,28 @@ exit 3`, pidFile))
 	assertNoProcessCgroups(t, root)
 }
 
+func TestExecRunnersReportTheirProcessContainment(t *testing.T) {
+	t.Parallel()
+
+	type reporter interface {
+		ProcessContainment() sandboxd.ProcessContainment
+	}
+	if got := sandboxd.NewDevelopmentExecRunner().(reporter).ProcessContainment(); got != sandboxd.ProcessContainmentProcessGroup {
+		t.Fatalf("development runner containment = %q, want %q", got, sandboxd.ProcessContainmentProcessGroup)
+	}
+	runner, err := sandboxd.NewCgroupExecRunner(delegatedCgroupRoot(t))
+	if err != nil {
+		t.Fatalf("NewCgroupExecRunner() error = %v", err)
+	}
+	if got := runner.(reporter).ProcessContainment(); got != sandboxd.ProcessContainmentCgroup {
+		t.Fatalf("cgroup runner containment = %q, want %q", got, sandboxd.ProcessContainmentCgroup)
+	}
+	supervisor := newShellSupervisor(t, "containment-report", runner)
+	if got := supervisor.ProcessContainment(); got != sandboxd.ProcessContainmentCgroup {
+		t.Fatalf("supervisor containment = %q, want %q", got, sandboxd.ProcessContainmentCgroup)
+	}
+}
+
 func TestNewCgroupExecRunnerFailsClosedWithoutDelegatedCgroup(t *testing.T) {
 	t.Parallel()
 

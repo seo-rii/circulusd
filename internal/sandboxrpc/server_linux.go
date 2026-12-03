@@ -426,14 +426,24 @@ func (handler *rpcHandler) Handshake(ctx context.Context, request *connect.Reque
 		MaximumFrameSize: maximumMessageBytes,
 		DescriptorDigest: descriptorDigest(),
 		ServerPeer:       v1.ProtocolPeer_PROTOCOL_PEER_SANDBOXD,
-		Status: &v1.CapabilityStatus{
-			Name:         "sandbox.process",
-			Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE,
-		},
-		NonceProof: proof,
+		Status:           handler.processCapabilityStatus(),
+		NonceProof:       proof,
 	})
 	response.Header().Set(sessionHeader, session)
 	return response, nil
+}
+
+// processCapabilityStatus reports the process capability and, when the
+// runner states it, the kill domain each process gets.
+func (handler *rpcHandler) processCapabilityStatus() *v1.CapabilityStatus {
+	status := &v1.CapabilityStatus{
+		Name:         processCapability,
+		Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE,
+	}
+	if containment := handler.supervisor.ProcessContainment(); containment != "" {
+		status.Attributes = map[string]string{processContainmentAttribute: string(containment)}
+	}
+	return status
 }
 
 func (handler *rpcHandler) GetCapabilities(ctx context.Context, request *connect.Request[v1.GetCapabilitiesRequest]) (*connect.Response[v1.GetCapabilitiesResponse], error) {
@@ -449,11 +459,8 @@ func (handler *rpcHandler) GetCapabilities(ctx context.Context, request *connect
 		return nil, redactedError(err)
 	}
 	return connect.NewResponse(&v1.GetCapabilitiesResponse{
-		Meta: handler.responseMeta(request.Msg.GetMeta()),
-		Capabilities: []*v1.CapabilityStatus{{
-			Name:         "sandbox.process",
-			Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE,
-		}},
+		Meta:             handler.responseMeta(request.Msg.GetMeta()),
+		Capabilities:     []*v1.CapabilityStatus{handler.processCapabilityStatus()},
 		ProtocolVersion:  protocolVersion(),
 		DescriptorDigest: descriptorDigest(),
 	}), nil

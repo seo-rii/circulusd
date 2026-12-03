@@ -285,7 +285,8 @@ launch-time authority. It serves `SandboxProcessService` (package
 sandboxd --sandbox-id ID --generation N --backend nsjail|docker|firecracker \
          --execution-environment-digest sha256:HEX --protocol-version 1 \
          --command-manifest-owner-uid UID --allow-client-uid UID... \
-         [--control-socket PATH] [--command-manifest PATH]  3<NONCE_PIPE
+         [--control-socket PATH] [--command-manifest PATH] \
+         [--process-cgroup-root PATH]  3<NONCE_PIPE
 ```
 
 | Flag | Default | Meaning |
@@ -299,6 +300,7 @@ sandboxd --sandbox-id ID --generation N --backend nsjail|docker|firecracker \
 | `--execution-environment-digest` | required | `sha256:` followed by 64 lowercase hex digits. |
 | `--protocol-version` | required | Must be `1`. |
 | `--allow-client-uid` | required | Peer UID allowed to use the socket. Repeatable. |
+| `--process-cgroup-root` | none | Delegated cgroup v2 directory. Each tool process gets its own child cgroup as its kill domain. Canonical and absolute. |
 
 Every flag except `--allow-client-uid` may be given only once.
 
@@ -321,7 +323,12 @@ effective UID. The socket file must not already exist.
 
 **Process runner.** The bundled runner uses `os/exec` with workspace root
 `/workspace`. The surrounding NsJail, Docker or Firecracker sandbox provides
-isolation.
+isolation. Without `--process-cgroup-root`, cancel, deadline and cleanup reach
+a tool's process group only, so a descendant that calls `setsid` escapes them.
+With it, each tool process gets its own cgroup and sandboxd fails to start if
+the directory cannot provide that. The handshake and `GetCapabilities` report
+the mode in the `sandbox.process` capability's `process_containment`
+attribute: `cgroup` or `process-group`.
 
 **Exit codes:**
 

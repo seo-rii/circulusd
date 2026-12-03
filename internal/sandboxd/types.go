@@ -155,6 +155,19 @@ const (
 	DefaultMaximumTerminalProcesses = 256
 )
 
+// ProcessContainment names the kill domain a runner gives each tool process.
+// sandboxd reports it in the protocol handshake so a client can tell whether
+// descendants that leave the process group are still contained.
+type ProcessContainment string
+
+const (
+	// ProcessContainmentProcessGroup: cancel, deadline and release reach the
+	// process group only; a descendant that calls setsid escapes them.
+	ProcessContainmentProcessGroup ProcessContainment = "process-group"
+	// ProcessContainmentCgroup: each process has its own cgroup v2 kill domain.
+	ProcessContainmentCgroup ProcessContainment = "cgroup"
+)
+
 // ProcessSignal always targets the runner's process group abstraction.
 type ProcessSignal string
 
