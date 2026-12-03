@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/hancomac/circulusd/internal/canonical"
+	"github.com/hancomac/circulusd/internal/pijson"
 )
 
 func nativeHTTPWireLimitInput(t *testing.T, fixture *nativeFactoryFixture) canonical.Map {
@@ -172,5 +173,61 @@ func TestNativeHTTPGatewayWireLimitTerminatesAfterAllowedRetries(t *testing.T) {
 		if !ok || current.State != want || last.Failure != FailureDefinitelyNotSent || last.ProviderRequestID != "" || calls.Load() != 0 {
 			t.Fatalf("pre-I/O attempt %d: state=%s, failure=%s, provider=%q, calls=%d", attempt, current.State, last.Failure, last.ProviderRequestID, calls.Load())
 		}
+	}
+}
+
+// Admission is provider neutral and accepts canonical values that the JSON
+// boundary cannot carry. Such a call is never sent, so it must end as a
+// definite non-dispatch that releases its turn, not as an unknown outcome.
+func TestNativeHTTPGatewayUnserializableArgumentsAreDefinitelyNotSent(t *testing.T) {
+	for name, input := range map[string]canonical.Map{
+		"byte-string":           {"blob": canonical.Bytes("abc")},
+		"non-canonical-number":  {"n": canonical.Map{pijson.NumberWrapperKey: "1"}},
+		"wrapper-with-siblings": {"n": canonical.Map{pijson.NumberWrapperKey: "1.5", "other": true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := nativeHTTPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				nativeHTTPResult(w, r)
+			})
+			fixture := newNativeHTTPFixture(t, server.URL)
+			call := CallRequest{ServerID: fixture.effect.ServerID, ToolName: fixture.effect.ToolName, Input: input}
+			encoded, digest, err := canonicalizeCall(call, fixture.configuration.Bounds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture.effect.InputCanonical, fixture.effect.RequestDigest, fixture.grant.RequestDigest = encoded, digest, digest
+			provisionNativeFixture(t, fixture)
+			gateway, err := NewProductionGateway(fixture.configuration, qualifyNativeFactory(t, fixture))
+			if err != nil {
+				t.Fatal(err)
+			}
+			current, err := gateway.Admit(context.Background(), AdmissionRequest{Authority: fixture.bearer, EffectID: fixture.effect.Scope.EffectID, InvocationID: fixture.effect.Scope.InvocationID, RequestDigest: digest, Call: call})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for attempt := uint32(0); attempt <= current.MaxAutomaticRetries; attempt++ {
+				current, err = gateway.Execute(context.Background(), fixture.bearer, current, discardSink())
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := StateRetryPending
+				if attempt == current.MaxAutomaticRetries {
+					want = StateFailed
+				}
+				last, ok := current.CurrentAttempt()
+				if !ok || current.State != want || last.Failure != FailureDefinitelyNotSent || last.ProviderRequestID != "" || calls.Load() != 0 {
+					t.Fatalf("unsent attempt %d: state=%s, failure=%s, provider=%q, calls=%d", attempt, current.State, last.Failure, last.ProviderRequestID, calls.Load())
+				}
+			}
+			active, err := nativeRepositoryOperation(context.Background(), fixture.factory.repository, func(working *MemoryRepository) (bool, error) {
+				_, held := working.active[keyForScope(current.Scope)]
+				return held, nil
+			})
+			if err != nil || active {
+				t.Fatalf("a call that was never sent kept its turn slot: held=%v, error=%v", active, err)
+			}
+		})
 	}
 }

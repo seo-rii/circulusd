@@ -192,25 +192,34 @@ async function workspaceHost() {
     return committed;
   };
   let revision = 0;
-  const commitCommand = (lease: WorkspaceWriteLease, ticketId: string, index: number): CommitCommand => ({
-    kind: "commit_workspace",
-    expectedEventSequence: sequence,
-    now,
-    materializationTicketId: ticketId,
-    leaseFence: fence(lease),
-    baseRevision: revision,
-    workspaceCommitId: `commit-${index}`,
-    postExecutionRootDigest: rootDigest(index),
-    referencedObjectDigests: [rootDigest(index)],
-    protectionProofs: [{
-      permitId: `permit-${index}`,
-      tenantId: "tenant-1",
-      objectDigest: rootDigest(index),
-      guardGeneration: 1,
-      status: "protected",
-    }],
-    authority: { ...lease.admissionAuthority, purpose: "settlement" },
-  });
+  // `closure` objects form the root closure: the root and closure - 1 others.
+  const commitCommand = (
+    lease: WorkspaceWriteLease,
+    ticketId: string,
+    index: number,
+    closure = 1,
+  ): CommitCommand => {
+    const objects = Array.from({ length: closure }, (_, object) => rootDigest(index + object * 1_000_000));
+    return {
+      kind: "commit_workspace",
+      expectedEventSequence: sequence,
+      now,
+      materializationTicketId: ticketId,
+      leaseFence: fence(lease),
+      baseRevision: revision,
+      workspaceCommitId: `commit-${index}`,
+      postExecutionRootDigest: rootDigest(index),
+      referencedObjectDigests: objects,
+      protectionProofs: objects.map((objectDigest, object) => ({
+        permitId: closure === 1 ? `permit-${index}` : `permit-${index}-${hex(object, 6)}`,
+        tenantId: "tenant-1",
+        objectDigest,
+        guardGeneration: 1,
+        status: "protected",
+      })),
+      authority: { ...lease.admissionAuthority, purpose: "settlement" },
+    };
+  };
   const acquireCommand = (
     invocationId: string,
     leaseId: string,
@@ -255,16 +264,21 @@ async function workspaceHost() {
     leaseFence: fence(lease),
     ticketTtlMs: 60_000,
   } as WorkspaceCommand);
-  const commitLease = async (lease: WorkspaceWriteLease, ticketId: string, index: number) => {
-    const command = commitCommand(lease, ticketId, index);
+  const commitLease = async (
+    lease: WorkspaceWriteLease,
+    ticketId: string,
+    index: number,
+    closure = 1,
+  ) => {
+    const command = commitCommand(lease, ticketId, index, closure);
     const committed = await execute(command);
     revision += 1;
     return { command, committed };
   };
-  const commitCycle = async (index: number) => {
+  const commitCycle = async (index: number, closure = 1) => {
     const lease = await acquire(`invocation-${index}`, `lease-${index}`);
     await prepareWrite(lease, `ticket-${index}`);
-    return { ...await commitLease(lease, `ticket-${index}`, index), lease };
+    return { ...await commitLease(lease, `ticket-${index}`, index, closure), lease };
   };
   const readOnlyCommand = (index: number, ticketTtlMs = 1, requestedRevision = revision) => ({
     kind: "prepare_materialization",
@@ -377,6 +391,76 @@ describe("Workspace hot-state retention", () => {
     expect(Math.max(...sizes)).toBeLessThan(MAX_RECORD_BYTES / 16);
     expect(sizes.at(-1)!).toBeLessThanOrEqual(sizes[0]! * 1.02);
   }, 600_000);
+
+  it("keeps committing large root closures by shrinking the hot window to fit", async () => {
+    const host = await workspaceHost();
+    // 450 objects cost about 6,750 items per revision: sixteen of them exceed
+    // the host record, so a count-only window stopped every commit at the 15th.
+    const commits: { command: CommitCommand; committed: { outcome: WorkspaceCommandOutcome } }[] = [];
+    for (let index = 1; index <= 16; index += 1) {
+      commits.push(await host.commitCycle(index, 450));
+      assertWithinHostRecordLimits(await host.readState());
+    }
+    const state = await host.readState();
+    expect(state.revision).toBe(16);
+    expect(state.revisions.at(-1)?.revision).toBe(16);
+    expect(state.revisions.length).toBeGreaterThanOrEqual(2);
+    expect(state.revisions.length).toBeLessThan(WORKSPACE_HOT_RETENTION.revisions);
+    expect(state.invocationLedger).toHaveLength(state.revisions.length);
+    // A revision archived for size still answers replay and lookup.
+    const first = commits[0]!;
+    expect(state.revisions[0]!.revision).toBeGreaterThan(1);
+    const replayed = await host.replay(first.command);
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.outcome).toEqual(first.committed.outcome);
+    expect((await host.lookup("invocation-1"))?.result.revision).toBe(1);
+    // Small commits afterwards fill the count window again.
+    for (let index = 17; index <= 32; index += 1) await host.commitCycle(index);
+    expect((await host.readState()).revisions).toHaveLength(WORKSPACE_HOT_RETENTION.revisions);
+  }, 600_000);
+
+  it("refuses a root closure that one revision cannot hold and stays usable", async () => {
+    const host = await workspaceHost();
+    await host.commitCycle(1);
+    const lease = await host.acquire("invocation-2", "lease-2");
+    await host.prepareWrite(lease, "ticket-2");
+    const before = await host.readState();
+    await expectCode(host.commitLease(lease, "ticket-2", 2, 2_000), "RESOURCE_EXHAUSTED");
+    expect(await host.readState()).toEqual(before);
+    // The lease and its ticket are intact: the same invocation commits less.
+    const { committed } = await host.commitLease(lease, "ticket-2", 2, 100);
+    expect(committed.outcome.kind).toBe("workspace_committed");
+    assertWithinHostRecordLimits(await host.readState());
+  }, 120_000);
+
+
+  it("judges a lookup authority at the cell clock, not at the query's now", async () => {
+    const host = await workspaceHost();
+    await host.commitCycle(1);
+    // The cell clock is past 1,000. This settlement authority and its turn
+    // lease ended at 500; a caller-chosen now of 100 used to make it valid.
+    const lookup = (now: number) => host.cell.lookupWorkspaceInvocation(envelope(
+      "workspace.lookup-invocation",
+      {
+        invocationId: "invocation-1",
+        requestDigest: requestDigest("invocation-1"),
+        authority: {
+          ...authority("invocation-1"),
+          purpose: "settlement",
+          turnLeaseExpiresAt: 500,
+          expiresAt: 500,
+        },
+        now,
+      },
+    ));
+    for (const now of [100, 2_000]) {
+      expect((await lookup(now)).payload).toMatchObject({
+        ok: false,
+        error: { code: "FAILED_PRECONDITION" },
+      });
+    }
+    expect((await host.lookup("invocation-1"))?.result.revision).toBe(1);
+  });
 
   it("keeps preparing read-only materializations after thousands of tickets", async () => {
     const host = await workspaceHost();

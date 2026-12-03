@@ -26,6 +26,10 @@ type MemoryStore struct {
 	leaseByRecoveryID   map[string]string
 	completedRecoveries map[string]UseRecoveryBinding
 	acquiredByLease     map[string]bool
+	// revoking holds, per record, the version whose deactivation was refused
+	// while leases fenced it. New uses of that version are refused until the
+	// record is replaced.
+	revoking            map[string]uint64
 	now                 func() time.Time
 	cloneRecordForWrite func(Record) Record
 }
@@ -47,6 +51,7 @@ func NewMemoryStoreWithClock(now func() time.Time) *MemoryStore {
 		leaseByRecoveryID:   make(map[string]string),
 		completedRecoveries: make(map[string]UseRecoveryBinding),
 		acquiredByLease:     make(map[string]bool),
+		revoking:            make(map[string]uint64),
 		now:                 now,
 		cloneRecordForWrite: cloneRecord,
 	}
@@ -114,11 +119,18 @@ func (store *MemoryStore) CompareAndSwap(ctx context.Context, expectedVersion ui
 		return ErrStoreConflict
 	}
 	if fencing := store.rotationFencesLocked(key, store.now().Round(0).UTC()); fencing != 0 {
+		if !nextCopy.Active {
+			// Uses that overlap would otherwise keep a revocation waiting for
+			// ever. From here on only the leases that already exist can delay it.
+			store.revoking[key] = expectedVersion
+			return fmt.Errorf("%w: revocation pending while %d use lease(s) fence the current version", ErrStoreInUse, fencing)
+		}
 		return fmt.Errorf("%w: rotation refused while %d use lease(s) fence the current version", ErrStoreInUse, fencing)
 	}
 	if found {
 		clear(current.Value)
 	}
+	delete(store.revoking, key)
 	store.records[key] = nextCopy
 	storeOwnsCopy = true
 	return nil
@@ -191,6 +203,9 @@ func (store *MemoryStore) beginUse(
 	if request.Recovery.InvocationID != "" && store.invocationActiveLocked(key, request.Recovery.InvocationID) {
 		return Record{}, UseLease{}, ErrStoreInUse
 	}
+	if store.revokingLocked(key, record.Version) {
+		return Record{}, UseLease{}, ErrSecretNotFound
+	}
 	lease := UseLease{
 		LeaseID: leaseID.String(), TenantID: request.TenantID, SecretID: request.SecretID,
 		Version: request.ExpectedVersion,
@@ -251,7 +266,7 @@ func (store *MemoryStore) AcquireReservedUse(
 		return Record{}, ErrStoreInUse
 	}
 	record, found := store.records[key]
-	if !found || !record.Active || record.Version != request.ExpectedVersion {
+	if !found || !record.Active || record.Version != request.ExpectedVersion || store.revokingLocked(key, record.Version) {
 		return Record{}, ErrSecretNotFound
 	}
 	if request.Admission.Authorization.Exposure != record.Exposure ||
@@ -387,6 +402,11 @@ func (store *MemoryStore) rotationFencesLocked(key string, now time.Time) int {
 		fencing++
 	}
 	return fencing
+}
+
+func (store *MemoryStore) revokingLocked(key string, version uint64) bool {
+	revoking, pending := store.revoking[key]
+	return pending && revoking == version
 }
 
 func (store *MemoryStore) invocationActiveLocked(key string, invocationID string) bool {

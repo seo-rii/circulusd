@@ -112,6 +112,12 @@ func (Record) MarshalJSON() ([]byte, error) {
 // recovery, and every recovery hold has reached its HoldUntil. Sandbox leases
 // stay exclusive per (secret, InvocationID). HoldUseForRecovery keeps one
 // uncertain use pending for reconciliation without fencing other uses.
+//
+// Readers must not starve a revocation. A replacement that deactivates the
+// record and is refused with ErrStoreInUse leaves that version revoking:
+// BeginUse, ReserveUse, and AcquireReservedUse answer ErrSecretNotFound for it
+// from then on, so the leases that already exist are the only ones the retried
+// revocation waits for. Replacing the record ends that state.
 // MarkUseForRecovery makes a lease that is knowingly left active pending at
 // once, without changing how long it fences rotation.
 type Store interface {

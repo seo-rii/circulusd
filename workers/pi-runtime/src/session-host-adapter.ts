@@ -46,7 +46,9 @@ interface ValidatedTurnStart {
   readonly executionId: string;
   readonly authority: ReturnType<typeof createOpaqueTurnAuthority>;
   readonly checkpoint: AgentCheckpoint;
-  readonly settlement?: EngineSettlement;
+  // Parsed when the engine accepts it; otherwise the caller's value, which
+  // step() turns into a terminal error or rejects.
+  readonly settlement?: object;
 }
 
 class PullDrivenAgentIterator implements AsyncIterableIterator<AgentEvent> {
@@ -57,7 +59,8 @@ class PullDrivenAgentIterator implements AsyncIterableIterator<AgentEvent> {
   readonly #releaseExecution: () => void;
   readonly #authority: ValidatedTurnStart["authority"];
   #checkpoint: AgentCheckpoint;
-  #settlement: EngineSettlement | null;
+  // Null means no settlement (startTurn). step() validates the value.
+  #settlement: object | null;
   #pull: ReturnType<typeof Promise.withResolvers<IteratorResult<AgentEvent>>> | null = null;
   #resumeProducer: (() => void) | null = null;
   #producer: Promise<void> | null = null;
@@ -71,7 +74,7 @@ class PullDrivenAgentIterator implements AsyncIterableIterator<AgentEvent> {
   constructor(
     engine: BoundedAgentEngine,
     context: ValidatedTurnStart,
-    settlement: EngineSettlement | null,
+    settlement: object | null,
     claimExecution: () => void,
     abortOwnedExecution: () => Promise<void>,
     releaseExecution: () => void,
@@ -157,7 +160,9 @@ class PullDrivenAgentIterator implements AsyncIterableIterator<AgentEvent> {
           rawStep = await this.#engine.step({
             authority: this.#authority,
             checkpoint: structuredClone(predecessor),
-            ...(settlement === null ? {} : { settlement: structuredClone(settlement) }),
+            ...(settlement === null
+              ? {}
+              : { settlement: structuredClone(settlement) as EngineSettlement }),
             emitDelta: async (delta) => {
               await this.#publishAndAwaitPull({ type: "assistant_delta", delta });
             },
@@ -474,17 +479,32 @@ export class LowLevelPiSessionHostAdapter implements SessionHostAgentEngine {
       executionId,
       authority,
       checkpoint,
-      ...(resume
-        ? {
-            settlement: parseEngineSettlement(
-              this.#engine.prepareSettlement === undefined
-                ? record.settlement
-                : this.#engine.prepareSettlement(checkpoint, record.settlement),
-              DEFAULT_ENGINE_BUDGETS.maxStepInputBytes,
-              "resumeTurn.settlement",
-            ),
-          }
-        : {}),
+      ...(resume ? { settlement: this.#preparedSettlement(checkpoint, record.settlement) } : {}),
     };
+  }
+
+  #preparedSettlement(checkpoint: AgentCheckpoint, value: unknown): object {
+    try {
+      return parseEngineSettlement(
+        this.#engine.prepareSettlement === undefined
+          ? value
+          : this.#engine.prepareSettlement(checkpoint, value),
+        DEFAULT_ENGINE_BUDGETS.maxStepInputBytes,
+        "resumeTurn.settlement",
+      );
+    } catch (error) {
+      if (
+        value === null ||
+        typeof value !== "object" ||
+        (!(error instanceof ProtocolValidationError) &&
+          !(error instanceof PiRuntimeError && error.code === "INVALID_CONTEXT"))
+      ) {
+        throw error;
+      }
+      // step() decides: a settlement bound to the pending effect that cannot
+      // be ingested ends the turn with a terminal error; anything else is
+      // rejected there as before.
+      return value;
+    }
   }
 }

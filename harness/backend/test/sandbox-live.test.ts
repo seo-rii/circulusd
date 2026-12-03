@@ -41,8 +41,9 @@ test("circulusd sandbox: python runs inside a per-session sandboxd with kernel i
       launcher: selection.launcher,
       python: "/usr/bin/python3",
       workspaceSize: "64m",
-      // Tiny idempotency budget so the generation rotation is exercised below
-      // (each run costs one keyed RPC, plus two more when it has stdin).
+      // The agent used to relaunch a generation after this many keyed RPCs
+      // (each run costs one, plus two more when it has stdin). It no longer
+      // does; the checks below run past it within one generation.
       ledgerBudget: 9,
       maxSessions: 4,
       log: diagnostics.log,
@@ -136,18 +137,17 @@ test("circulusd sandbox: python runs inside a per-session sandboxd with kernel i
     assert.match(timedOut.text, /tick/);
     assert.ok(Date.now() - started < 30_000, "deadline is enforced by sandboxd");
 
-    // 7: a plain run still works after a timeout, and reaches the budget of 9.
+    // 7: a plain run still works after a timeout. It is the ninth keyed RPC.
     const sanity = await sandbox.run({ code: "print(1)", stdin: "", timeoutMs: 5_000, context: toolContext(session, "call_7") });
     assert.equal(sanity.isError, false, sanity.text);
     assert.equal(sanity.text, "1");
 
-    // Budget spent: the next run relaunches sandboxd as generation 2 with a
-    // fresh /workspace, and says so.
-    const rotated = await executeTool(tools, "python", { code: "import os\nprint(os.path.exists('kept.txt'))" }, toolContext(session, "call_8"));
-    assert.equal(rotated.isError, false, rotated.text);
-    assert.match(rotated.text, /^note: .*relaunched \(generation 2; idempotency budget of 9 keyed RPCs used\)/);
-    assert.match(rotated.text, /\nFalse$/);
-    assert.ok(diagnostics.lines().some((line) => /rotating sandboxd sandbox_[A-Z2-7]{26} gen 1 -> 2/.test(line)), diagnostics.lines().join("\n"));
+    // The number of keyed RPCs does not cost the session its sandbox: the
+    // next run is still generation 1 and still sees its /workspace.
+    const kept = await executeTool(tools, "python", { code: "import os\nprint(os.path.exists('kept.txt'))" }, toolContext(session, "call_8"));
+    assert.equal(kept.isError, false, kept.text);
+    assert.equal(kept.text, "True");
+    assert.ok(!diagnostics.lines().some((line) => /rotating sandboxd/.test(line)), diagnostics.lines().join("\n"));
 
     // Aborting the turn cancels the run instead of waiting for the timeout.
     const controller = new AbortController();

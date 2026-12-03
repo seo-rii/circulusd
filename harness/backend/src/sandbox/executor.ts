@@ -139,7 +139,7 @@ export class CirculusdSandboxExecutor implements PythonExecutor {
       backend: ready.backend,
       launcher: ready.launcher,
       isolation: ISOLATION[ready.launcher] ?? ready.launcher,
-      scope: "one sandboxd instance (own jail and /workspace) per session; relaunched with a new generation when sandboxd exits or its idempotency ledger nears the cap",
+      scope: "one sandboxd instance (own jail and /workspace) per session; relaunched with a new generation when sandboxd exits or stops serving",
       sessions: { max: ready.maxSessions, idleMs: ready.sessionIdleMs, ledgerBudget: ready.ledgerBudget },
       agentRelaunches: this.#relaunches,
       agentAlive: this.#process.exitStatus() === undefined,
