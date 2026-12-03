@@ -56,7 +56,8 @@ platformdDev:
   # with `kubectl port-forward` instead (see NOTES.txt).
   listen: "127.0.0.1:8081"
 
-# Per-daemon toggles and overrides. Every daemon defaults on.
+# Per-daemon toggles and overrides. Every daemon defaults on. Each extraArgs
+# entry is passed as one string argument.
 daemons:
   agentd:
     enabled: true
@@ -96,6 +97,8 @@ privilege:
     devKvm: false
 
 # Pod-level security context. Honest least privilege for diagnostic shells.
+# runAsUser/runAsGroup come from the top-level values above; setting them here
+# fails the render.
 podSecurityContext:
   runAsNonRoot: true
   fsGroup: 65532

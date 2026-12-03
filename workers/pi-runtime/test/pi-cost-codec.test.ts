@@ -224,10 +224,12 @@ describe("Pi decimal cost boundary", () => {
     const checkpoint = await generic.createGenesisCheckpoint({ turnId: "turn_generic_cost_guard", input: {}, initialCoreState: {} });
     const first = await generic.step({ authority: authority(), checkpoint });
     if (first.kind !== "effect_request") throw new Error("expected model boundary");
+    // The fractional settlement is bound to the pending effect, so the turn
+    // ends instead of the step throwing; the value is still not ingested.
     await expect(generic.step({
       authority: authority(), checkpoint: first.checkpoint,
       settlement: successSettlement(first.request.requestDigest, { version: 1, message: providerMessage() } as unknown as NormalizedValue),
-    })).rejects.toMatchObject({ code: "INVALID_CONTEXT" });
+    })).resolves.toMatchObject({ kind: "turn_error", error: { code: "SETTLEMENT_INVALID" } });
     expect(() => encodeCanonicalCbor({ cost: 0.1 })).toThrow(/safe integers/);
   });
 });

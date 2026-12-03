@@ -1468,7 +1468,7 @@ func (store *fakeStore) SettleRecovery(ctx context.Context, command SettleRecove
 	store.eventSequence++
 	store.snapshot.EventSequence = store.eventSequence
 	store.snapshot.ActiveEffect.State = EffectSettled
-	store.snapshot.ActiveEffect.Settlement = &v1.EffectRecord{State: v1.EffectState_EFFECT_STATE_SETTLED, DispatchAttempt: store.snapshot.ActiveEffect.DispatchAttempt}
+	store.snapshot.ActiveEffect.Settlement = settledEffectRecord(store.snapshot.ActiveEffect)
 	store.recoverySettlementTransitions++
 	if command.Error != nil {
 		store.lastSettlementError = proto.Clone(command.Error).(*v1.PublicError)
@@ -1534,7 +1534,7 @@ func (store *fakeStore) SettleEffect(ctx context.Context, command SettleCommand)
 	}
 	store.eventSequence++
 	store.snapshot.ActiveEffect.State = EffectSettled
-	store.snapshot.ActiveEffect.Settlement = &v1.EffectRecord{State: v1.EffectState_EFFECT_STATE_SETTLED, DispatchAttempt: store.snapshot.ActiveEffect.DispatchAttempt}
+	store.snapshot.ActiveEffect.Settlement = settledEffectRecord(store.snapshot.ActiveEffect)
 	store.snapshot.EventSequence = store.eventSequence
 	if command.Error != nil {
 		store.lastSettlementError = proto.Clone(command.Error).(*v1.PublicError)
@@ -1704,4 +1704,12 @@ func TestExpiredPreparedRecoveryValidatesOwnerClippedProof(t *testing.T) {
 			}
 		})
 	}
+}
+
+// settledEffectRecord carries, like the owner's record, the replay policy of
+// the settled effect.
+func settledEffectRecord(effect *EffectSnapshot) *v1.EffectRecord {
+	policies := map[ReplayPolicy]v1.ReplayPolicy{ReplaySafe: v1.ReplayPolicy_REPLAY_POLICY_SAFE, ReplayIdempotencyKey: v1.ReplayPolicy_REPLAY_POLICY_IDEMPOTENCY_KEY,
+		ReplayNever: v1.ReplayPolicy_REPLAY_POLICY_NEVER, ReplayConfirm: v1.ReplayPolicy_REPLAY_POLICY_CONFIRM}
+	return &v1.EffectRecord{State: v1.EffectState_EFFECT_STATE_SETTLED, DispatchAttempt: effect.DispatchAttempt, ReplayPolicy: policies[effect.ReplayPolicy]}
 }

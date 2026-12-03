@@ -21,10 +21,13 @@ export function frontend() {
   const elements = new Map();
   const requests = [];
   const streams = [];
+  const timers = [];
   const location = { hash: "" };
   class EventSource {
     listeners = new Map();
     closed = false;
+    readyState = 0;
+    onerror = null;
     constructor(url) { this.url = url; streams.push(this); }
     addEventListener(type, listener) { this.listeners.set(type, listener); }
     close() { this.closed = true; }
@@ -46,6 +49,8 @@ export function frontend() {
     location, EventSource, console,
     crypto: { randomUUID },
     requestAnimationFrame() {},
+    // Timers are collected, not run: a test runs the ones it expects.
+    setTimeout(run, delay) { timers.push({ run, delay }); return timers.length; },
     fetch(url, init) {
       // Keep startup suspended so each test selects its own initial session.
       if (url === "/v1/capabilities") return new Promise(() => {});
@@ -71,5 +76,5 @@ export function frontend() {
     app.ui.prompt.value = prompt;
     return app.submitPrompt();
   }
-  return { ...app, requests, streams, location, respond, select, create, submit };
+  return { ...app, requests, streams, timers, location, respond, select, create, submit };
 }

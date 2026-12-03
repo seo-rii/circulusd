@@ -342,6 +342,27 @@ describe("Session broker authoritative transaction", () => {
     expect(f.storage.backing.durableRevision).toBe(revision);
   });
 
+  it("classifies a null settlement, recovery error or command as INVALID_ARGUMENT before writes", async () => {
+    const f = await fixture();
+    const prepared = await f.prepare();
+    const dispatched = await f.dispatch(prepared.preparation!);
+    const key = dispatched.body.key;
+    await f.call({ operation: "claim-start", body: { snapshot: f.snapshot(await f.read()), key, dispatchOpaque: dispatched.permit.opaque,
+      commandDigest: d("a"), nowUnixMs: 1_000 } });
+    await f.call({ operation: "confirm", body: { snapshot: f.snapshot(await f.read()), key, operationKey: "confirm", operationDigest: d("b"),
+      dispatchAttempt: 1, providerRequestId: "provider-request", providerRouteDigest: d("8"), externalCommitId: "external-commit", resultRef: "result" } });
+    const revision = f.storage.backing.durableRevision;
+    await expect(f.call({ operation: "settle", body: { snapshot: f.snapshot(await f.read()), key, operationKey: "settle", operationDigest: d("c"),
+      dispatchAttempt: 1, externalCommitId: "external-commit", resultRef: "result", error: null, settlement: null } } as unknown as SessionBrokerRequest))
+      .rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    for (const kind of ["failed", "interrupted_unknown"]) {
+      await expect(f.call({ operation: "settle-recovery", body: { snapshot: f.snapshot(await f.read()), key, operationKey: `recover-${kind}`,
+        operationDigest: d("d"), kind, error: null } } as unknown as SessionBrokerRequest)).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    }
+    await expect(f.executeRaw(null)).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    expect(f.storage.backing.durableRevision).toBe(revision);
+  });
+
   it("allows only one concurrent start or retry and prevents raw command bypass of broker grants", async () => {
     const f = await fixture();
     const prepared = await f.prepare();

@@ -33,6 +33,8 @@ type nativeLedgerFixture struct {
 	commitLoss  bool
 	barrierLoss bool
 	lastObject  string
+	// afterBarrier runs once after a barrier succeeded, before its reply.
+	afterBarrier func()
 }
 
 func (fixture *nativeLedgerFixture) ReadSnapshot(ctx context.Context, request celldbridge.SnapshotRequest) (celldbridge.Snapshot, error) {
@@ -105,6 +107,10 @@ func (fixture *nativeLedgerFixture) ConfirmBarrier(ctx context.Context, request 
 	if fixture.barrierLoss {
 		fixture.barrierLoss = false
 		return celldbridge.BarrierResult{}, errors.New("barrier response lost")
+	}
+	if fixture.afterBarrier != nil {
+		fixture.afterBarrier()
+		fixture.afterBarrier = nil
 	}
 	return celldbridge.BarrierResult{Token: request.Token, Marker: request.Marker, ObservedRevision: current.Revision, BarrierSerial: fixture.barriers}, nil
 }
@@ -358,6 +364,38 @@ func TestNativeLedgerLostClaimResponseNeverRestartsProvider(t *testing.T) {
 				t.Fatalf("uncertain start facts: %v, %v", record, err)
 			}
 		})
+	}
+}
+
+// A context that ends after the durability barrier confirmed a claim must not
+// turn the durable claim into a failure: the caller would hold no observation
+// while the record stays claimed, which recovery reads as in progress.
+func TestNativeLedgerReturnsADurableClaimWhenTheContextEndsAfterTheBarrier(t *testing.T) {
+	fixture, storage := nativeLedgerStorage(t, "")
+	command := referenceCommand(t, 90)
+	ledger := nativeLedger(t, nativeLedgerConfig(storage, command))
+	if err := ledger.Prepare(context.Background(), command); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fixture.mu.Lock()
+	fixture.afterBarrier = cancel
+	fixture.mu.Unlock()
+	claimed, err := ledger.ClaimStart(ctx, mintClaim(t, command))
+	if err != nil {
+		t.Fatalf("durable claim reported as failed: %v", err)
+	}
+	observation, ok := claimed.Observation()
+	if !ok {
+		t.Fatal("durable claim exposed no observation")
+	}
+	if _, err := ledger.RecordTerminal(context.Background(), observation, effectledger.Terminal{Status: effectledger.TerminalFailed, Result: []byte("not sent")}); err != nil {
+		t.Fatalf("RecordTerminal: %v", err)
+	}
+	record, err := ledger.Lookup(context.Background(), lookupFor(command.Dispatch))
+	if err != nil || record.Status != broker.LedgerFailed {
+		t.Fatalf("Lookup() = %v, %v; want failed", record, err)
 	}
 }
 

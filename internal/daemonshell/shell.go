@@ -1,3 +1,5 @@
+//go:build linux
+
 // Package daemonshell runs diagnostic-only host daemon control sockets.
 // It deliberately has no application listener, workerd launcher, or execution
 // provider dependency, so these shells cannot accidentally admit workload.
@@ -240,6 +242,9 @@ func (values *uidValues) Set(raw string) error {
 		return fmt.Errorf("at most %d UIDs may be allowed per role", maximumAllowedUIDsPerRole)
 	}
 	uid := uint32(parsed)
+	if !controlrpc.AllowablePeerUID(uid) {
+		return fmt.Errorf("UID %d cannot be allowed: it is the kernel's no-ID or overflow UID", uid)
+	}
 	for _, existing := range values.values {
 		if existing == uid {
 			return fmt.Errorf("UID %d is repeated", uid)
@@ -273,7 +278,11 @@ func Execute(ctx context.Context, arguments []string, profile Profile, dependenc
 	flags.Var(&socketGroup, "socket-group", "numeric GID to share the control socket with (mode 0660); peers are still admitted only by UID")
 	flags.Var(&platformdUIDs, "allow-platformd-uid", "peer UID allowed to authenticate as platformd; may be repeated")
 	flags.Var(&platformctlUIDs, "allow-platformctl-uid", "peer UID allowed to authenticate as platformctl; may be repeated")
-	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(arguments); err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintf(dependencies.Stderr, "%s: unexpected argument; this command takes only flags\n", profile.name)
 		return 2
 	}
 	if !validSocketPath(socketPath.value) {
@@ -328,7 +337,7 @@ func Execute(ctx context.Context, arguments []string, profile Profile, dependenc
 		if ctx.Err() != nil {
 			return 0
 		}
-		fmt.Fprintf(dependencies.Stderr, "%s: diagnostic control socket is unavailable\n", profile.name)
+		fmt.Fprintf(dependencies.Stderr, "%s: diagnostic control socket is unavailable%s\n", profile.name, listenFailureCause(listenErr))
 		return 1
 	}
 	if ctx.Err() != nil {
@@ -347,6 +356,23 @@ func Execute(ctx context.Context, arguments []string, profile Profile, dependenc
 		return 1
 	}
 	return 0
+}
+
+// listenFailureCause names what the operator has to fix when the control
+// socket could not be opened. It prints only fixed text chosen from the
+// transport's failure classes; the listener's own error text never reaches
+// stderr.
+func listenFailureCause(err error) string {
+	switch {
+	case errors.Is(err, controlrpc.ErrSocketPathExists):
+		return ": the socket path already exists (another instance is running, or a killed instance left its socket file behind)"
+	case errors.Is(err, controlrpc.ErrSocketDirectory):
+		return ": the socket directory is missing, is reached through a symbolic link, is not owned by this daemon's UID, or is writable by group or others"
+	case errors.Is(err, controlrpc.ErrSocketGroup):
+		return ": the socket group cannot be applied (a daemon that is not root must be a member of --socket-group)"
+	default:
+		return ""
+	}
 }
 
 func validProfile(profile Profile) bool {
