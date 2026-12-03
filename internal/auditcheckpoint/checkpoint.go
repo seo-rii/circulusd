@@ -360,9 +360,8 @@ func (publisher *Publisher) transact(ctx context.Context, claims Claims, publish
 		}
 		return Checkpoint{}, false, celld.ErrDurabilityBarrier
 	}
-	if err := ctx.Err(); err != nil {
-		return Checkpoint{}, false, err
-	}
+	// The commit is durable past the barrier; a context that ended meanwhile
+	// must not report it as failed.
 	return result, found, nil
 }
 
@@ -447,9 +446,8 @@ func (publisher *Publisher) Truncate(ctx context.Context, checkpoint Checkpoint)
 		}
 		return authstate.AuditAnchor{}, celld.ErrDurabilityBarrier
 	}
-	if err := ctx.Err(); err != nil {
-		return authstate.AuditAnchor{}, err
-	}
+	// The commit is durable past the barrier; a context that ended meanwhile
+	// must not report it as failed.
 	return floor, nil
 }
 

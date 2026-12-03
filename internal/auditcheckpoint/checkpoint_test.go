@@ -755,7 +755,13 @@ func TestOperationalErrorsAndCancellationNeverExposePartialCheckpoint(t *testing
 			case "commit-cancel":
 				f.signer.before = func(context.Context) { f.source.cancelCommit = cancel }
 			case "barrier-cancel":
-				f.signer.before = func(context.Context) { f.source.cancelBarrier = cancel }
+				// The context ends inside a barrier that then fails: nothing
+				// was confirmed, so the call still fails. A confirmed barrier
+				// returns the result
+				// (TestConfirmedBarrierReturnsTheCommittedResultAfterTheContextEnds).
+				f.signer.before = func(context.Context) {
+					f.source.cancelBarrier, f.source.fault = cancel, celld.FaultAfterBarrier
+				}
 			case "pre-cancel":
 				cancel()
 			case "nil-context":

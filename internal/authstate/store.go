@@ -428,7 +428,10 @@ func (store *PATStore) transactWith(ctx context.Context, growth bool, apply func
 	if err := store.source.DurabilityBarrier(ctx, token); err != nil {
 		return safeError(ctx, err)
 	}
-	return ctx.Err()
+	// The commit is durable past the barrier. A context that ended meanwhile
+	// must not report it as failed: an issued PAT would be stored while its
+	// caller discarded the only copy of the plaintext token.
+	return nil
 }
 
 func safeError(ctx context.Context, err error) error {

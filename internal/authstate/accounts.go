@@ -349,7 +349,9 @@ func (store *AccountStore) objectTransaction(ctx context.Context, objectID strin
 	if err := store.source.DurabilityBarrier(ctx, token); err != nil {
 		return store.safeError(ctx, err)
 	}
-	return ctx.Err()
+	// The commit is durable past the barrier; a context that ended meanwhile
+	// must not report it as failed.
+	return nil
 }
 
 func (store *AccountStore) safeError(ctx context.Context, err error) error {
