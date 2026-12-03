@@ -214,6 +214,19 @@ func TestQualificationRejectsPublicOutputDirectoryBeforeProviderWrites(t *testin
 	}
 }
 
+func TestQualificationUsageErrorExitsTwoWithoutReport(t *testing.T) {
+	output := filepath.Join(privateTestDirectory(t), "result.json")
+	for _, args := range [][]string{{}, {"--output", output}, {"--config", "config.json"}, {"--config", "config.json", "--output", output, "stray"}, {"--unknown"}} {
+		var messages bytes.Buffer
+		if code := run(context.Background(), args, &messages, &messages, fixtureEnvironment); code != 2 {
+			t.Fatalf("%q: exit=%d, want 2", args, code)
+		}
+		if _, err := os.Stat(output); !os.IsNotExist(err) {
+			t.Fatalf("%q: usage error created a report", args)
+		}
+	}
+}
+
 func TestQualificationMissingConfigurationIsUnavailableWithPrivateReport(t *testing.T) {
 	output := filepath.Join(privateTestDirectory(t), "result.json")
 	var messages bytes.Buffer

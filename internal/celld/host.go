@@ -10,10 +10,14 @@ import (
 	"github.com/hancomac/circulusd/internal/canonical"
 )
 
+// The state and response defaults are the largest state and receipt response
+// the native store (internal/celldbridge: MaximumStateBytes and
+// MaximumReceiptResponseBytes) can hold; a larger default would let the
+// aggregate produce a value that only fails later, at the store.
 const (
 	defaultMaxCommandBytes         = 8 << 20
-	defaultMaxStateBytes           = 32 << 20
-	defaultMaxResponseBytes        = 8 << 20
+	defaultMaxStateBytes           = 16 << 20
+	defaultMaxResponseBytes        = 4 << 20
 	defaultMaxCapabilityClaims     = 8
 	defaultMaxCapabilityClaimBytes = 1 << 20
 	maxProtocolIdentifierBytes     = 256

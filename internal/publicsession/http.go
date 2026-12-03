@@ -12,15 +12,29 @@ import (
 	"path"
 	"reflect"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/identity"
 	"github.com/hancomac/circulusd/internal/strictjson"
 )
 
+// RequestAuthenticator resolves the principal of one request. Its error
+// selects the response class:
+//
+//   - an error matching ErrAccessDenied: the credential is valid but may not
+//     perform this route's operation (403);
+//   - an error matching ErrRepositoryFailure: the credential could not be
+//     checked because its source failed (500);
+//   - the request's own cancellation or deadline;
+//   - any other error: the request is not authenticated (401).
 type RequestAuthenticator interface {
 	Authenticate(context.Context, *http.Request) (Principal, error)
 }
+
+// errUnauthenticated is the handler's own marker for a request without a
+// usable credential. It never comes from a dependency.
+var errUnauthenticated = errors.New("public session: authentication required")
 
 // TurnAdmitter is the authenticated turn admission boundary. The production
 // implementation is SessionTurnService; injected implementations must preserve
@@ -151,10 +165,7 @@ func (*HTTPHandler) routeNotFound(response http.ResponseWriter, _ *http.Request)
 func (handler *HTTPHandler) createTurn(response http.ResponseWriter, request *http.Request) {
 	principal, err := handler.authenticate(request)
 	if err != nil {
-		writeHTTPError(
-			response, http.StatusUnauthorized, "unauthenticated", "AUTHENTICATION_REQUIRED",
-			"authentication is required", false,
-		)
+		writeAuthenticationError(response, err)
 		return
 	}
 	contentTypes := request.Header.Values("Content-Type")
@@ -173,8 +184,11 @@ func (handler *HTTPHandler) createTurn(response http.ResponseWriter, request *ht
 		)
 		return
 	}
-	mediaType, _, err := mime.ParseMediaType(contentTypes[0])
-	if err != nil || mediaType != "application/json" {
+	// application/json is UTF-8 (RFC 8259 §8.1). A charset parameter naming
+	// any other encoding is an unsupported media type, not a malformed body.
+	mediaType, parameters, err := mime.ParseMediaType(contentTypes[0])
+	charset, hasCharset := parameters["charset"]
+	if err != nil || mediaType != "application/json" || (hasCharset && !strings.EqualFold(charset, "utf-8")) {
 		writeHTTPError(
 			response, http.StatusUnsupportedMediaType, "invalid_argument", "UNSUPPORTED_MEDIA_TYPE",
 			"the request Content-Type must be application/json", false,
@@ -315,10 +329,7 @@ func (handler *HTTPHandler) createTurn(response http.ResponseWriter, request *ht
 func (handler *HTTPHandler) replayEvents(response http.ResponseWriter, request *http.Request) {
 	principal, err := handler.authenticate(request)
 	if err != nil {
-		writeHTTPError(
-			response, http.StatusUnauthorized, "unauthenticated", "AUTHENTICATION_REQUIRED",
-			"authentication is required", false,
-		)
+		writeAuthenticationError(response, err)
 		return
 	}
 	if handler.sessionEvents == nil {
@@ -328,8 +339,7 @@ func (handler *HTTPHandler) replayEvents(response http.ResponseWriter, request *
 		)
 		return
 	}
-	accepts := request.Header.Values("Accept")
-	if len(accepts) != 1 || accepts[0] != "text/event-stream" {
+	if !acceptsEventStream(request.Header.Values("Accept")) {
 		writeHTTPError(
 			response, http.StatusNotAcceptable, "invalid_argument", "SSE_ACCEPT_REQUIRED",
 			"the request Accept header must be text/event-stream", false,
@@ -399,12 +409,39 @@ func (handler *HTTPHandler) replayEvents(response http.ResponseWriter, request *
 	flusher.Flush()
 }
 
+// authenticate classifies the authenticator's outcome. A valid token without
+// the route's scope, a failing credential source and a cancelled request are
+// not "authentication required": answering them with 401 tells a client its
+// token is invalid.
 func (handler *HTTPHandler) authenticate(request *http.Request) (Principal, error) {
 	principal, err := handler.authenticator.Authenticate(request.Context(), request)
-	if err != nil || ValidatePrincipal(principal) != nil {
-		return Principal{}, ErrAccessDenied
+	if ctxErr := request.Context().Err(); ctxErr != nil {
+		return Principal{}, ctxErr
 	}
-	return principal, nil
+	switch {
+	case err == nil:
+		if ValidatePrincipal(principal) != nil {
+			return Principal{}, errUnauthenticated
+		}
+		return principal, nil
+	case errors.Is(err, ErrAccessDenied):
+		return Principal{}, ErrAccessDenied
+	case errors.Is(err, ErrRepositoryFailure):
+		return Principal{}, ErrRepositoryFailure
+	default:
+		return Principal{}, errUnauthenticated
+	}
+}
+
+func writeAuthenticationError(response http.ResponseWriter, err error) {
+	if errors.Is(err, errUnauthenticated) {
+		writeHTTPError(
+			response, http.StatusUnauthorized, "unauthenticated", "AUTHENTICATION_REQUIRED",
+			"authentication is required", false,
+		)
+		return
+	}
+	WriteServiceError(response, err)
 }
 
 // WriteServiceError maps dependency errors to the stable, sanitized public response.
@@ -468,6 +505,28 @@ func WriteServiceError(response http.ResponseWriter, err error) {
 	}
 }
 
+// acceptsEventStream reports whether the Accept field lists text/event-stream
+// with a non-zero quality. Other ranges may be listed too; a wildcard alone
+// does not select the event stream.
+func acceptsEventStream(fields []string) bool {
+	for _, field := range fields {
+		for _, element := range strings.Split(field, ",") {
+			mediaType, parameters, err := mime.ParseMediaType(strings.TrimSpace(element))
+			if err != nil || mediaType != "text/event-stream" {
+				continue
+			}
+			quality, ok := parameters["q"]
+			if !ok {
+				return true
+			}
+			if value, err := strconv.ParseFloat(quality, 64); err == nil && value > 0 && value <= 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func writeHTTPError(
 	response http.ResponseWriter,
 	status int,
@@ -485,6 +544,10 @@ func writeHTTPError(
 			requestID = "req_FALLBACK"
 		}
 		response.Header().Set("X-Request-ID", requestID)
+	}
+	if status == http.StatusUnauthorized {
+		// RFC 9110 §11.6.1: a 401 names the scheme the client must use.
+		response.Header().Set("WWW-Authenticate", "Bearer")
 	}
 	writeJSON(response, status, struct {
 		APIVersion string `json:"apiVersion"`

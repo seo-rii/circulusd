@@ -74,3 +74,29 @@ func TestArgon2idPasswordHashFailsClosedOnHostileInputs(t *testing.T) {
 		t.Fatal("parseArgon2idHash(too expensive) error = nil")
 	}
 }
+
+// Review 2026-12-02, P-18: the NFC and NFD forms of the same password hashed
+// differently, so a password set on one input method was rejected on another.
+func TestPasswordVerificationIsIndependentOfUnicodeComposition(t *testing.T) {
+	t.Parallel()
+
+	params := Argon2idParams{MemoryKiB: 8 * 1024, Iterations: 1, Parallelism: 1, SaltBytes: 16, KeyBytes: 32}
+	composed := "비밀번호-café"          // NFC
+	decomposed := "비밀번호-café" // NFD
+	if composed == decomposed {
+		t.Fatal("fixture forms are identical")
+	}
+	for _, pair := range [][2]string{{composed, decomposed}, {decomposed, composed}} {
+		hash, err := HashPassword(pair[0], params, bytes.NewReader(bytes.Repeat([]byte{7}, 16)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		verified, err := VerifyPassword(hash, pair[1], params)
+		if err != nil || !verified.Valid {
+			t.Fatalf("VerifyPassword(other composition) = %+v, %v", verified, err)
+		}
+		if verified, err := VerifyPassword(hash, composed+"x", params); err != nil || verified.Valid {
+			t.Fatalf("VerifyPassword(other password) = %+v, %v", verified, err)
+		}
+	}
+}

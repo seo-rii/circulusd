@@ -1,3 +1,5 @@
+//go:build linux
+
 // platformctl is the operator CLI. It has two subcommands. capabilities
 // queries a daemon control socket and prints its capabilities as JSON.
 // doctor runs host, release-signature and daemon-socket probes for an install
@@ -142,7 +144,13 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 		var serverUID, socketGroup controlrpc.OptionalNumericID
 		flags.Var(&serverUID, "server-uid", "numeric UID that must own the control socket and serve it")
 		flags.Var(&socketGroup, "socket-group", "numeric GID the control socket may be shared with (mode 0660)")
-		if err := flags.Parse(arguments[1:]); err != nil || flags.NArg() != 0 {
+		if err := flags.Parse(arguments[1:]); err != nil {
+			return 2
+		}
+		if flags.NArg() != 0 {
+			if dependencies.stderr != nil {
+				fmt.Fprintln(dependencies.stderr, "platformctl capabilities: unexpected argument; this command takes only flags")
+			}
 			return 2
 		}
 		socketSet := false
@@ -168,10 +176,9 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 		if !socketSet {
 			*socketPath = roleSocketPath
 		}
-		if !filepath.IsAbs(*socketPath) || filepath.Clean(*socketPath) != *socketPath ||
-			*socketPath == string(filepath.Separator) || *timeout <= 0 || *timeout > maximumControlTimeout {
+		if !validControlSocketPath(*socketPath) || *timeout <= 0 || *timeout > maximumControlTimeout {
 			if dependencies.stderr != nil {
-				fmt.Fprintln(dependencies.stderr, "platformctl: socket must be canonical and absolute and timeout must be within (0, 5m]")
+				fmt.Fprintln(dependencies.stderr, "platformctl: socket must be canonical, absolute, at most 107 bytes and free of control characters, and timeout must be within (0, 5m]")
 			}
 			return 2
 		}
@@ -188,7 +195,18 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 		})
 		cancel()
 		if err != nil {
-			fmt.Fprintf(dependencies.stderr, "platformctl: query capabilities failed (code=%s)\n", connect.CodeOf(err))
+			cause := ""
+			switch {
+			case errors.Is(err, controlrpc.ErrClientSocketNotFound):
+				cause = ": the control socket does not exist; check --socket and that the daemon is running"
+			case errors.Is(err, controlrpc.ErrClientSocketAccess):
+				cause = ": the control socket's mode or group is not accepted; a socket shared with a group needs --socket-group"
+			case errors.Is(err, controlrpc.ErrClientServerOwner):
+				cause = ": the control socket is not owned by the UID given with --server-uid"
+			case errors.Is(err, controlrpc.ErrClientSocketUntrusted):
+				cause = ": the control socket failed the path and ownership checks; see \"Control sockets\" in docs/reference/cli.md"
+			}
+			fmt.Fprintf(dependencies.stderr, "platformctl: query capabilities failed (code=%s)%s\n", connect.CodeOf(err), cause)
 			return 1
 		}
 		if response == nil || response.GetMeta() == nil || response.GetMeta().GetServerSequence() == 0 ||
@@ -326,16 +344,20 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 	flags.Var(&agentdUID, "agentd-uid", "numeric UID that must own and serve the agentd control socket")
 	flags.Var(&executordUID, "executord-uid", "numeric UID that must own and serve the executord control socket")
 	flags.Var(&controlSocketGroup, "control-socket-group", "numeric GID the daemon control sockets may be shared with (mode 0660)")
-	if err := flags.Parse(arguments[1:]); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(arguments[1:]); err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 {
+		if dependencies.stderr != nil {
+			fmt.Fprintln(dependencies.stderr, "platformctl doctor: unexpected argument; this command takes only flags")
+		}
 		return 2
 	}
 	invalidControlSocket := false
 	controlSockets := []string{*platformdSocket, *agentdSocket, *executordSocket}
 	seenControlSockets := make(map[string]struct{}, len(controlSockets))
 	for _, path := range controlSockets {
-		if !filepath.IsAbs(path) || filepath.Clean(path) != path ||
-			path == string(filepath.Separator) || len(path) > maximumControlPathBytes ||
-			!utf8.ValidString(path) || strings.IndexFunc(path, unicode.IsControl) >= 0 {
+		if !validControlSocketPath(path) {
 			invalidControlSocket = true
 		}
 		if _, duplicate := seenControlSockets[path]; duplicate {
@@ -654,4 +676,13 @@ func defaultDependencies() commandDependencies {
 			return response, nil
 		},
 	}
+}
+
+// validControlSocketPath is the path rule both subcommands apply to a control
+// socket before dialing it: canonical, absolute, not the root, short enough
+// for sockaddr_un, valid UTF-8 and free of control characters.
+func validControlSocketPath(path string) bool {
+	return filepath.IsAbs(path) && filepath.Clean(path) == path &&
+		path != string(filepath.Separator) && len(path) <= maximumControlPathBytes &&
+		utf8.ValidString(path) && strings.IndexFunc(path, unicode.IsControl) < 0
 }

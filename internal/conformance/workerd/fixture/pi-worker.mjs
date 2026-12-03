@@ -3851,6 +3851,7 @@ function isCanonicalText(value) {
 
 // packages/protocol-types/src/cbor.ts
 var DEFAULT_MAX_DEPTH = 64;
+var DEFAULT_MAX_DECODED_ITEMS = 1e6;
 var textEncoder = new TextEncoder();
 var textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function checkedLimit(value, fallback, name) {
@@ -4164,6 +4165,233 @@ function encodeCanonicalCbor(value, options = {}) {
   const writer = new ByteWriter(maxBytes);
   writeValue(writer, normalized);
   return writer.finish();
+}
+var CanonicalCborDecoder = class {
+  #bytes;
+  #maxDepth;
+  #maxItems;
+  #items = 0;
+  #offset = 0;
+  constructor(bytes, maxDepth, maxItems) {
+    this.#bytes = bytes;
+    this.#maxDepth = maxDepth;
+    this.#maxItems = maxItems;
+  }
+  decode() {
+    const result = this.#readValue("$", 0);
+    if (this.#offset !== this.#bytes.byteLength) {
+      validationError("$", "trailing bytes after the canonical CBOR value");
+    }
+    return result;
+  }
+  #readValue(path, depth) {
+    if (depth > this.#maxDepth) {
+      validationError(path, `maximum depth ${this.#maxDepth} exceeded`);
+    }
+    if (this.#items >= this.#maxItems) {
+      validationError(path, `decoded item limit ${this.#maxItems} exceeded`);
+    }
+    this.#items += 1;
+    const initial = this.#readByte(path);
+    const major = initial >> 5;
+    const additional = initial & 31;
+    if (major === 7) {
+      if (initial === 244) {
+        return false;
+      }
+      if (initial === 245) {
+        return true;
+      }
+      if (initial === 246) {
+        return null;
+      }
+      if (additional >= 28 && additional <= 30) {
+        validationError(path, "reserved CBOR additional information is unsupported");
+      }
+      validationError(path, "unsupported CBOR simple, floating-point, or break value");
+    }
+    if (major === 6) {
+      validationError(path, "CBOR tags are unsupported");
+    }
+    const argument = this.#readArgument(additional, path);
+    if (major === 0) {
+      if (argument > BigInt(Number.MAX_SAFE_INTEGER)) {
+        validationError(path, "integer must be a safe integer");
+      }
+      return Number(argument);
+    }
+    if (major === 1) {
+      const value = -1n - argument;
+      if (value < BigInt(Number.MIN_SAFE_INTEGER)) {
+        validationError(path, "integer must be a safe integer");
+      }
+      return Number(value);
+    }
+    if (major === 2 || major === 3) {
+      const remaining = this.#bytes.byteLength - this.#offset;
+      if (argument > BigInt(remaining)) {
+        validationError(
+          path,
+          `declared ${major === 2 ? "byte string" : "text string"} length exceeds remaining input`
+        );
+      }
+      const length = Number(argument);
+      const start = this.#offset;
+      this.#offset += length;
+      const encoded = this.#bytes.subarray(start, this.#offset);
+      if (major === 2) {
+        return encoded.slice();
+      }
+      let value;
+      try {
+        value = textDecoder.decode(encoded);
+      } catch {
+        validationError(path, "text string must contain valid UTF-8");
+      }
+      assertUnicodeScalarString(value, path);
+      if (!isCanonicalText(value)) {
+        validationError(path, "text string must already be NFC-normalized");
+      }
+      return value;
+    }
+    if (major === 4) {
+      const remaining = this.#bytes.byteLength - this.#offset;
+      const availableItems = this.#maxItems - this.#items;
+      if (argument > BigInt(remaining)) {
+        validationError(path, "declared array length exceeds remaining input");
+      }
+      if (argument > BigInt(availableItems)) {
+        validationError(path, `decoded item limit ${this.#maxItems} exceeded`);
+      }
+      const length = Number(argument);
+      const result = [];
+      for (let index3 = 0; index3 < length; index3 += 1) {
+        result.push(this.#readValue(`${path}[${index3}]`, depth + 1));
+      }
+      return result;
+    }
+    if (major === 5) {
+      const remaining = this.#bytes.byteLength - this.#offset;
+      const availableItems = this.#maxItems - this.#items;
+      if (argument * 2n > BigInt(remaining)) {
+        validationError(path, "declared map length exceeds remaining input");
+      }
+      if (argument * 2n > BigInt(availableItems)) {
+        validationError(path, `decoded item limit ${this.#maxItems} exceeded`);
+      }
+      const length = Number(argument);
+      const result = {};
+      const keys = /* @__PURE__ */ new Set();
+      let previousKeyStart = -1;
+      let previousKeyEnd = -1;
+      for (let index3 = 0; index3 < length; index3 += 1) {
+        const keyStart = this.#offset;
+        const keyInitial = this.#bytes[this.#offset];
+        if (keyInitial === void 0) {
+          validationError(`${path}{key:${index3}}`, "truncated CBOR input");
+        }
+        if (keyInitial >> 5 !== 3) {
+          validationError(`${path}{key:${index3}}`, "map keys must be text strings");
+        }
+        const key = this.#readValue(`${path}{key:${index3}}`, depth + 1);
+        if (typeof key !== "string") {
+          validationError(`${path}{key:${index3}}`, "map keys must be text strings");
+        }
+        const keyEnd = this.#offset;
+        if (keys.has(key)) {
+          validationError(path, `duplicate map key ${JSON.stringify(key)}`);
+        }
+        keys.add(key);
+        if (previousKeyStart >= 0) {
+          const previousLength = previousKeyEnd - previousKeyStart;
+          const currentLength = keyEnd - keyStart;
+          let ordering = previousLength - currentLength;
+          if (ordering === 0) {
+            for (let offset = 0; offset < currentLength; offset += 1) {
+              const previousByte = this.#bytes[previousKeyStart + offset];
+              const currentByte = this.#bytes[keyStart + offset];
+              if (previousByte === void 0 || currentByte === void 0) {
+                validationError(path, "map key comparison exceeded the input");
+              }
+              ordering = previousByte - currentByte;
+              if (ordering !== 0) {
+                break;
+              }
+            }
+          }
+          if (ordering >= 0) {
+            validationError(path, "map key order is not RFC 8949 deterministic order");
+          }
+        }
+        previousKeyStart = keyStart;
+        previousKeyEnd = keyEnd;
+        const item = this.#readValue(`${path}.${key}`, depth + 1);
+        Object.defineProperty(result, key, {
+          configurable: true,
+          enumerable: true,
+          value: item,
+          writable: true
+        });
+      }
+      return result;
+    }
+    validationError(path, `unsupported CBOR major type ${major}`);
+  }
+  #readArgument(additional, path) {
+    if (additional < 24) {
+      return BigInt(additional);
+    }
+    if (additional > 27) {
+      if (additional === 31) {
+        validationError(path, "indefinite-length CBOR is unsupported");
+      }
+      validationError(path, "reserved CBOR additional information is unsupported");
+    }
+    const width = 1 << additional - 24;
+    if (this.#bytes.byteLength - this.#offset < width) {
+      validationError(path, "truncated CBOR argument");
+    }
+    let value = 0n;
+    for (let index3 = 0; index3 < width; index3 += 1) {
+      value = value << 8n | BigInt(this.#readByte(path));
+    }
+    const minimum = width === 1 ? 24n : width === 2 ? 0x100n : width === 4 ? 0x10000n : 0x100000000n;
+    if (value < minimum) {
+      validationError(path, "non-minimal CBOR argument encoding");
+    }
+    return value;
+  }
+  #readByte(path) {
+    const value = this.#bytes[this.#offset];
+    if (value === void 0) {
+      validationError(path, "truncated CBOR input");
+    }
+    this.#offset += 1;
+    return value;
+  }
+};
+function decodeCanonicalCbor(bytes, options = {}) {
+  if (!(bytes instanceof Uint8Array) || Object.getPrototypeOf(bytes) !== Uint8Array.prototype) {
+    validationError("$", "encoded input must be an exact Uint8Array");
+  }
+  const backing = bytes.buffer;
+  if (!(backing instanceof ArrayBuffer) || Object.getPrototypeOf(backing) !== ArrayBuffer.prototype) {
+    validationError("$", "encoded input must use an ordinary ArrayBuffer");
+  }
+  if (bytes.byteOffset !== 0 || bytes.byteLength !== backing.byteLength) {
+    validationError("$", "encoded input must cover its full backing buffer");
+  }
+  const maxBytes = checkedLimit(options.maxBytes, Number.MAX_SAFE_INTEGER, "maxBytes");
+  const maxDepth = checkedLimit(options.maxDepth, DEFAULT_MAX_DEPTH, "maxDepth");
+  const maxItems = checkedLimit(
+    options.maxItems,
+    DEFAULT_MAX_DECODED_ITEMS,
+    "maxItems"
+  );
+  if (bytes.byteLength > maxBytes) {
+    validationError("$", `encoded size exceeds ${maxBytes} bytes`);
+  }
+  return new CanonicalCborDecoder(bytes, maxDepth, maxItems).decode();
 }
 function encodeHex(bytes) {
   let result = "";
@@ -4538,129 +4766,24 @@ async function validateEngineStepResult(value) {
 }
 
 // workers/pi-runtime/src/codec.ts
-var textDecoder2 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-var CanonicalCborReader = class {
-  #bytes;
-  #maxDepth;
-  #offset = 0;
-  constructor(bytes, maxDepth) {
-    this.#bytes = bytes;
-    this.#maxDepth = maxDepth;
-  }
-  read(depth = 0) {
-    if (depth > this.#maxDepth || this.#offset >= this.#bytes.byteLength) {
-      throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR is truncated or too deep");
-    }
-    const initial = this.#bytes[this.#offset];
-    if (initial === void 0) {
-      throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR is truncated");
-    }
-    this.#offset += 1;
-    const major = initial >> 5;
-    const additional = initial & 31;
-    let argument;
-    if (additional < 24) {
-      argument = BigInt(additional);
-    } else {
-      const byteCount = additional === 24 ? 1 : additional === 25 ? 2 : additional === 26 ? 4 : additional === 27 ? 8 : 0;
-      if (byteCount === 0 || this.#offset + byteCount > this.#bytes.byteLength) {
-        throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR has an invalid argument");
-      }
-      argument = 0n;
-      for (let index3 = 0; index3 < byteCount; index3 += 1) {
-        const byte = this.#bytes[this.#offset];
-        if (byte === void 0) {
-          throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR is truncated");
-        }
-        this.#offset += 1;
-        argument = argument << 8n | BigInt(byte);
-      }
-      const minimum = byteCount === 1 ? 24n : byteCount === 2 ? 256n : byteCount === 4 ? 65536n : 4294967296n;
-      if (argument < minimum) {
-        throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR is not minimally encoded");
-      }
-    }
-    if (argument > BigInt(Number.MAX_SAFE_INTEGER)) {
-      throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR integer exceeds safe range");
-    }
-    const length = Number(argument);
-    if (major === 0) return length;
-    if (major === 1) return -1 - length;
-    if (major === 2 || major === 3) {
-      if (this.#offset + length > this.#bytes.byteLength) {
-        throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR byte string is truncated");
-      }
-      const value = this.#bytes.slice(this.#offset, this.#offset + length);
-      this.#offset += length;
-      if (major === 2) return value;
-      try {
-        const text = textDecoder2.decode(value);
-        if (!isCanonicalText(text)) {
-          throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR text is not NFC");
-        }
-        return text;
-      } catch (error) {
-        if (error instanceof PiRuntimeError) throw error;
-        throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR text is invalid UTF-8", {
-          cause: error
-        });
-      }
-    }
-    if (major === 4) {
-      const values = [];
-      for (let index3 = 0; index3 < length; index3 += 1) values.push(this.read(depth + 1));
-      return values;
-    }
-    if (major === 5) {
-      const result = {};
-      for (let index3 = 0; index3 < length; index3 += 1) {
-        const key = this.read(depth + 1);
-        if (typeof key !== "string" || Object.prototype.hasOwnProperty.call(result, key)) {
-          throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR map key is invalid");
-        }
-        Object.defineProperty(result, key, {
-          configurable: true,
-          enumerable: true,
-          value: this.read(depth + 1),
-          writable: true
-        });
-      }
-      return result;
-    }
-    if (major === 7 && additional === 20) return false;
-    if (major === 7 && additional === 21) return true;
-    if (major === 7 && additional === 22) return null;
-    throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint CBOR contains an unsupported type");
-  }
-  atEnd() {
-    return this.#offset === this.#bytes.byteLength;
-  }
-};
+var checkpointPayloadMaxDepth = 64;
+function checkpointFailure(error) {
+  if (error.message.endsWith("text string must contain valid UTF-8")) return "checkpoint CBOR text is invalid UTF-8";
+  if (error.message.endsWith("text string must already be NFC-normalized")) return "checkpoint CBOR text is not NFC";
+  return "checkpoint payload is not canonical CBOR";
+}
 function decodeCanonicalCheckpointPayload(bytes, maxBytes) {
   if (!(bytes instanceof Uint8Array) || Object.getPrototypeOf(bytes) !== Uint8Array.prototype || bytes.byteLength > maxBytes) {
     throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint payload exceeds its byte budget");
   }
-  const copy = new Uint8Array(bytes);
-  const reader = new CanonicalCborReader(copy, 64);
-  const decoded = reader.read();
-  if (!reader.atEnd()) {
-    throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint payload has trailing CBOR bytes");
-  }
-  let canonical;
   try {
-    canonical = encodeCanonicalCbor(normalizeProtocolValue(decoded), { maxBytes });
+    return decodeCanonicalCbor(new Uint8Array(bytes), { maxBytes, maxDepth: checkpointPayloadMaxDepth });
   } catch (error) {
     if (error instanceof ProtocolValidationError) {
-      throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint payload is invalid", {
-        cause: error
-      });
+      throw new PiRuntimeError("INVALID_CHECKPOINT", checkpointFailure(error), { cause: error });
     }
     throw error;
   }
-  if (canonical.byteLength !== copy.byteLength || canonical.some((byte, index3) => byte !== copy[index3])) {
-    throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint payload CBOR is not canonical");
-  }
-  return decoded;
 }
 
 // workers/pi-runtime/src/types.ts
@@ -4682,7 +4805,7 @@ var REPLAY_POLICY_VALUES = [
 // workers/pi-runtime/src/validation.ts
 var textEncoder3 = new TextEncoder();
 function validationFailure(code, message, cause) {
-  if (code === "CORE_OUTPUT_INVALID" || code === "CORE_EXECUTION_FAILED" || code === "EXTENSION_OUTPUT_INVALID" || code === "EXTENSION_HOOK_FAILED" || code === "EVENT_BUDGET_EXCEEDED" || code === "STEP_TIMEOUT" || code === "TURN_ABORTED") {
+  if (code === "CORE_OUTPUT_INVALID" || code === "CORE_EXECUTION_FAILED" || code === "EXTENSION_OUTPUT_INVALID" || code === "EXTENSION_HOOK_FAILED" || code === "EVENT_BUDGET_EXCEEDED" || code === "SETTLEMENT_INVALID" || code === "STEP_TIMEOUT" || code === "TURN_ABORTED") {
     throw new BoundaryFault(code, message, cause === void 0 ? void 0 : { cause });
   }
   throw new PiRuntimeError(code, message, cause === void 0 ? void 0 : { cause });
@@ -4718,6 +4841,48 @@ function boundedIdentifier(value, path, code) {
     validationFailure(code, `${path} must be a non-empty bounded NFC identifier`);
   }
   return value;
+}
+function boundedErrorText(value, fallback, maximumBytes) {
+  const collapsed = value.replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim();
+  let text;
+  try {
+    text = normalizeCanonicalText(collapsed.slice(0, maximumBytes * 2).toWellFormed());
+  } catch {
+    return fallback;
+  }
+  const codePoints = Array.from(text);
+  let bytes = 0;
+  let end = 0;
+  while (end < codePoints.length) {
+    const size = textEncoder3.encode(codePoints[end]).byteLength;
+    if (bytes + size > maximumBytes) break;
+    bytes += size;
+    end += 1;
+  }
+  let message = codePoints.slice(0, end).join("").trimEnd();
+  while (message.length > 0 && !isCanonicalText(message)) {
+    message = Array.from(message).slice(0, -1).join("").trimEnd();
+  }
+  return message.length === 0 ? fallback : message;
+}
+var MAX_SETTLEMENT_TEXT_BYTES = 4096;
+function boundedSettlementText(value, path, code) {
+  if (typeof value !== "string" || value.length > MAX_SETTLEMENT_TEXT_BYTES) {
+    validationFailure(code, `${path} must be text of at most ${MAX_SETTLEMENT_TEXT_BYTES} UTF-8 bytes`);
+  }
+  let text;
+  try {
+    text = normalizeCanonicalText(assertUnicodeScalarString(value, path), path);
+  } catch (error) {
+    if (error instanceof ProtocolValidationError) {
+      validationFailure(code, `${path} is not canonical text: ${error.message}`, error);
+    }
+    throw error;
+  }
+  if (textEncoder3.encode(text).byteLength > MAX_SETTLEMENT_TEXT_BYTES) {
+    validationFailure(code, `${path} must be text of at most ${MAX_SETTLEMENT_TEXT_BYTES} UTF-8 bytes`);
+  }
+  return text;
 }
 function boundedSafeInteger(value, minimum, path, code) {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
@@ -4822,7 +4987,7 @@ function parseSettlementOutcome(value, maxBytes, path, code) {
       return {
         kind: "error",
         code: boundedIdentifier(record.code, `${path}.code`, code),
-        message: boundedIdentifier(record.message, `${path}.message`, code),
+        message: boundedSettlementText(record.message, `${path}.message`, code),
         retryable: record.retryable
       };
     }
@@ -4831,7 +4996,7 @@ function parseSettlementOutcome(value, maxBytes, path, code) {
       const record = exactRecord2(value, ["kind", "reason"], [], path, code);
       return {
         kind: preliminary.kind,
-        reason: boundedIdentifier(record.reason, `${path}.reason`, code)
+        reason: boundedSettlementText(record.reason, `${path}.reason`, code)
       };
     }
     default:
@@ -5302,6 +5467,7 @@ var TOOL_BATCH_DIGEST_DOMAIN = "circulusd.session.tool-batch";
 var DIGEST_SCHEMA_VERSION = 1;
 var MAX_PENDING_ABORT_TURNS = 64;
 var TERMINAL_HEADROOM_CODE = "EXTENSION_OUTPUT_INVALID";
+var MAX_FAULT_MESSAGE_BYTES = 1024;
 var DEFAULT_ENGINE_BUDGETS = Object.freeze({
   maxStepInputBytes: 5 * 1048576,
   maxCoreOutputBytes: 1048576,
@@ -5678,6 +5844,20 @@ function parseCoreTransition(value, budgets) {
       throw new BoundaryFault("CORE_OUTPUT_INVALID", "core.output.kind is unsupported");
   }
 }
+function settlementRequestDigest(value) {
+  const record = exactRecord2(
+    value,
+    ["requestDigest", "outcome"],
+    [],
+    "stepContext.settlement",
+    "INVALID_CONTEXT"
+  );
+  return parseDigestForBoundary(
+    record.requestDigest,
+    "stepContext.settlement.requestDigest",
+    "INVALID_CONTEXT"
+  );
+}
 var LowLevelPiAgentEngine = class {
   #identity;
   #budgets;
@@ -5843,29 +6023,54 @@ var LowLevelPiAgentEngine = class {
         throw new PiRuntimeError("ENGINE_TERMINAL", "checkpoint is already terminal");
       }
       const hasSettlement = Object.prototype.hasOwnProperty.call(contextRecord, "settlement");
-      const settlement = hasSettlement ? this.#prepareSettlement(state2, contextRecord.settlement) : null;
-      boundedProtocolValue(
-        { checkpoint, settlement },
-        this.#budgets.maxStepInputBytes,
-        "stepContext",
-        "INVALID_CONTEXT"
-      );
-      if (state2.status === "waiting_effect" && settlement === null) {
+      if (state2.status === "waiting_effect" && !hasSettlement) {
         throw new PiRuntimeError(
           "SETTLEMENT_REQUIRED",
           "the pending external effect must settle before the next engine step"
+        );
+      }
+      let settlement = null;
+      let settlementFault = null;
+      if (hasSettlement && state2.awaiting !== null) {
+        const requestDigest = settlementRequestDigest(contextRecord.settlement);
+        if (requestDigest !== state2.awaiting.request.requestDigest) {
+          throw new PiRuntimeError(
+            "SETTLEMENT_MISMATCH",
+            "settlement requestDigest does not match the checkpointed external effect"
+          );
+        }
+        try {
+          settlement = this.#prepareSettlement(state2, contextRecord.settlement);
+          boundedProtocolValue(
+            { checkpoint, settlement },
+            this.#budgets.maxStepInputBytes,
+            "stepContext",
+            "INVALID_CONTEXT"
+          );
+        } catch (error) {
+          if (!(error instanceof ProtocolValidationError) && !(error instanceof PiRuntimeError && error.code === "INVALID_CONTEXT")) {
+            throw error;
+          }
+          settlement = null;
+          settlementFault = new BoundaryFault(
+            "SETTLEMENT_INVALID",
+            "the settlement of the pending external effect cannot be ingested",
+            { cause: error }
+          );
+        }
+      } else {
+        settlement = hasSettlement ? this.#prepareSettlement(state2, contextRecord.settlement) : null;
+        boundedProtocolValue(
+          { checkpoint, settlement },
+          this.#budgets.maxStepInputBytes,
+          "stepContext",
+          "INVALID_CONTEXT"
         );
       }
       if (state2.status !== "waiting_effect" && settlement !== null) {
         throw new PiRuntimeError(
           "UNEXPECTED_SETTLEMENT",
           "checkpoint has no external effect settlement to consume"
-        );
-      }
-      if (state2.awaiting !== null && settlement !== null && state2.awaiting.request.requestDigest !== settlement.requestDigest) {
-        throw new PiRuntimeError(
-          "SETTLEMENT_MISMATCH",
-          "settlement requestDigest does not match the checkpointed external effect"
         );
       }
       let core;
@@ -5891,6 +6096,7 @@ var LowLevelPiAgentEngine = class {
       this.#activeStep = activeStep;
       const startedAt = this.#clock.now();
       const abortSignal = Promise.withResolvers();
+      void abortSignal.promise.catch(() => void 0);
       const onAbort = () => {
         const reason = controller.signal.reason;
         abortSignal.reject(
@@ -5908,6 +6114,7 @@ var LowLevelPiAgentEngine = class {
         void this.#interruptActiveStep(activeStep);
       }, this.#budgets.maxWallClockMs);
       try {
+        if (settlementFault !== null) throw settlementFault;
         if (this.#pendingAbortTurnIds.delete(checkpoint.turnId)) {
           controller.abort(
             new BoundaryFault("TURN_ABORTED", `turn ${checkpoint.turnId} was aborted`)
@@ -5965,10 +6172,22 @@ var LowLevelPiAgentEngine = class {
             this.#terminalState(null, fault.code)
           );
         }
-        return this.#attachCheckpoint(nextCheckpoint, {
-          kind: "turn_error",
-          error: { code: fault.code, message: fault.message, retryable: false }
-        });
+        try {
+          return await this.#attachCheckpoint(nextCheckpoint, {
+            kind: "turn_error",
+            error: {
+              code: fault.code,
+              message: boundedErrorText(fault.message, fault.code, MAX_FAULT_MESSAGE_BYTES),
+              retryable: false
+            }
+          });
+        } catch (attachError) {
+          if (!(attachError instanceof ProtocolValidationError)) throw attachError;
+          return await this.#attachCheckpoint(nextCheckpoint, {
+            kind: "turn_error",
+            error: { code: fault.code, message: fault.code, retryable: false }
+          });
+        }
       } finally {
         this.#clock.clearTimeout(timeoutHandle);
         controller.signal.removeEventListener("abort", onAbort);
@@ -19733,24 +19952,8 @@ var PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2;
 var PI_AGENT_CORE_STATE_VERSION = 2;
 var maximumAdapterValueBytes = 4 << 20;
 var maximumErrorMessageBytes = 256;
-var errorMessageEncoder = new TextEncoder();
 function boundedPiErrorMessage(value, fallback) {
-  const codePoints = Array.from(
-    normalizeCanonicalText(value).replace(/\p{Cc}/gu, " ").replace(/\s+/gu, " ").trim()
-  );
-  let bytes = 0;
-  let end = 0;
-  while (end < codePoints.length) {
-    const size = errorMessageEncoder.encode(codePoints[end]).byteLength;
-    if (bytes + size > maximumErrorMessageBytes) break;
-    bytes += size;
-    end += 1;
-  }
-  let message = codePoints.slice(0, end).join("").trimEnd();
-  while (message.length > 0 && !isCanonicalText(message)) {
-    message = Array.from(message).slice(0, -1).join("").trimEnd();
-  }
-  return message.length === 0 ? fallback : message;
+  return boundedErrorText(value, fallback, maximumErrorMessageBytes);
 }
 function createPiAgentCoreInitialState() {
   return {
@@ -19787,6 +19990,42 @@ function wrapToolSchemaNumbers(configuration) {
       }
     })
   };
+}
+function lastTranscriptTimestamp(messages) {
+  const last = messages.at(-1);
+  if (last !== null && typeof last === "object" && !Array.isArray(last) && !(last instanceof Uint8Array) && typeof last.timestamp === "number" && Number.isSafeInteger(last.timestamp) && last.timestamp >= 0) {
+    return last.timestamp;
+  }
+  return 0;
+}
+function unsuccessfulToolResultMessage(call, settlement, timestamp2) {
+  if (typeof call.id !== "string" || typeof call.name !== "string") {
+    throw new Error("Pi pending tool call identity is invalid");
+  }
+  let text;
+  let details;
+  if (settlement === null) {
+    text = "The tool call was not executed because an earlier tool call in the same batch did not succeed.";
+    details = { kind: "not_executed" };
+  } else if (settlement.kind === "error") {
+    text = `The tool call failed (${settlement.code}): ${settlement.message}`;
+    details = { kind: "error", code: settlement.code, retryable: settlement.retryable };
+  } else if (settlement.kind === "interrupted_unknown") {
+    text = `The outcome of the tool call is unknown (${settlement.reason}). It may or may not have taken effect.`;
+    details = { kind: "interrupted_unknown", reason: settlement.reason };
+  } else {
+    text = `The tool call was abandoned and did not complete (${settlement.reason}).`;
+    details = { kind: "abandoned", reason: settlement.reason };
+  }
+  return normalizeProtocolValue({
+    role: "toolResult",
+    toolCallId: call.id,
+    toolName: call.name,
+    content: [{ type: "text", text }],
+    details: { toolSettlement: details },
+    isError: true,
+    timestamp: timestamp2
+  });
 }
 function createPiAgentCoreFactory(configuration) {
   const normalizedConfiguration = boundedProtocolValue(
@@ -20109,7 +20348,11 @@ function createPiAgentCoreFactory(configuration) {
               state: { ...state2, phase: "failed" },
               error: {
                 code: "PI_MODEL_SETTLEMENT_FAILED",
-                message: settlement.kind === "error" ? settlement.message : settlement.reason,
+                // Settlement text is free-form; a turn error message is not.
+                message: boundedPiErrorMessage(
+                  settlement.kind === "error" ? settlement.message : settlement.reason,
+                  `Pi model settlement ${settlement.kind}`
+                ),
                 retryable: false
               }
             };
@@ -20488,15 +20731,16 @@ function createPiAgentCoreFactory(configuration) {
             };
           }
           const toolResultMessages = [];
+          let lastTimestamp = lastTranscriptTimestamp(state2.messages);
           for (const [index3, entry] of context.input.results.entries()) {
             const expectedCall = state2.pendingToolCalls[index3];
-            if (entry.request.service !== "external-tool" || entry.settlement.kind !== "success") {
+            if (entry.request.service !== "external-tool") {
               return {
                 kind: "turn_error",
                 state: { ...state2, phase: "failed" },
                 error: {
                   code: "PI_TOOL_SETTLEMENT_MISMATCH",
-                  message: "Pi tool settlement identity, input, or outcome is invalid",
+                  message: "Pi tool settlement identity or input is invalid",
                   retryable: false
                 }
               };
@@ -20508,6 +20752,15 @@ function createPiAgentCoreFactory(configuration) {
               `piAgentCore.state.pendingToolCalls[${index3}]`,
               "CORE_OUTPUT_INVALID"
             );
+            if (entry.settlement.kind !== "success") {
+              const failure = unsuccessfulToolResultMessage(
+                expectedCallRecord,
+                entry.settlement,
+                lastTimestamp
+              );
+              toolResultMessages.push(failure);
+              continue;
+            }
             const resultRecord = exactRecord2(
               entry.settlement.result,
               ["version", "toolCallId", "toolName", "content", "isError", "timestamp"],
@@ -20532,6 +20785,7 @@ function createPiAgentCoreFactory(configuration) {
               `piAgentCore.toolSettlements[${index3}].result.timestamp`,
               "CORE_OUTPUT_INVALID"
             );
+            lastTimestamp = timestamp3;
             const content = [];
             let invalidContent = false;
             for (const [contentIndex, block] of resultRecord.content.entries()) {
@@ -20596,6 +20850,19 @@ function createPiAgentCoreFactory(configuration) {
               isError: resultRecord.isError,
               timestamp: timestamp3
             }));
+          }
+          for (let index3 = results.length; index3 < state2.pendingToolCalls.length; index3 += 1) {
+            toolResultMessages.push(unsuccessfulToolResultMessage(
+              exactRecord2(
+                state2.pendingToolCalls[index3],
+                ["type", "id", "name", "arguments"],
+                ["thoughtSignature", "namespace"],
+                `piAgentCore.state.pendingToolCalls[${index3}]`,
+                "CORE_OUTPUT_INVALID"
+              ),
+              null,
+              lastTimestamp
+            ));
           }
           const continuationMessages = [...state2.messages, ...toolResultMessages];
           let capturedContext;

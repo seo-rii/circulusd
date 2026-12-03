@@ -262,12 +262,17 @@ func (service *Service) UseGateway(
 		return GatewayResponse{}, err
 	}
 	releaseLease := true
+	held := false
 	defer func() {
 		if releaseLease {
 			if err := service.releaseUse(ctx, lease); err != nil {
 				result.Recovery = recovery
 				resultErr = errors.Join(resultErr, err)
+				service.markUseForRecovery(ctx, lease, recovery)
 			}
+		} else if !held {
+			// A dependency panic or a failed hold write leaves the lease active.
+			service.markUseForRecovery(ctx, lease, recovery)
 		}
 	}()
 	defer clear(record.Value)
@@ -326,11 +331,11 @@ func (service *Service) UseGateway(
 		releaseLease = true
 		return GatewayResponse{}, withContextCause(ctx, fmt.Errorf("%w: %w", ErrGatewayFailed, ErrGatewayNotDispatched))
 	}
-	if dispatchErr != nil || !response.RecoveryDurable || response.Recovery != recovery {
+	if dispatchErr != nil || !response.RecoveryDurable || !sameRecoveryBinding(response.Recovery, recovery) {
 		// Only this recovery ID stays pending. Other uses proceed, and the hold
 		// stops fencing rotation once it expires; a failed hold write leaves the
 		// stricter active fence in place until RecoverGateway.
-		service.holdUseForRecovery(ctx, lease, recovery)
+		held = service.holdUseForRecovery(ctx, lease, recovery)
 		failure := withContextCause(ctx, ErrGatewayFailed)
 		if ctx.Err() == nil && dispatchErr != nil &&
 			(errors.Is(dispatchErr, context.DeadlineExceeded) || errors.Is(dispatchErr, context.Canceled)) {
@@ -366,16 +371,6 @@ func (service *Service) UseSandbox(
 	}
 	if request.Handle.exposure != ExposureSandboxEnv && request.Handle.exposure != ExposureSandboxFile {
 		return SandboxCleanupReceipt{}, ErrExposureDenied
-	}
-	recordIdentity := Record{
-		TenantID: request.Access.TenantID, SecretID: request.Handle.secretID,
-		Version: request.Handle.version, Exposure: request.Handle.exposure,
-		DestroySandboxAfterUse: request.Handle.destroySandboxAfterUse,
-	}
-	if err := service.appendAudit(
-		ctx, recordIdentity, request.Access, OperationSandboxUse, request.InvocationID,
-	); err != nil {
-		return SandboxCleanupReceipt{}, withContextCause(ctx, err)
 	}
 	digest := sha256.Sum256([]byte(fmt.Sprintf(
 		"circulusd.sandbox-secret-cache.v3\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%t",
@@ -439,9 +434,28 @@ func (service *Service) UseSandbox(
 				result.InvocationID = request.InvocationID
 				result.Recovery = recovery
 				resultErr = errors.Join(resultErr, err)
+				service.markUseForRecovery(ctx, lease, recovery)
 			}
+		} else {
+			// Containment is unconfirmed: the lease stays as the fence and must
+			// be reconciled.
+			service.markUseForRecovery(ctx, lease, recovery)
 		}
 	}()
+	// The use is audited once it is admitted and reserved, so a refused use
+	// leaves no audit record, and before the sandbox prepares the exposure,
+	// so the record is durable before any raw secret can reach the sandbox.
+	recordIdentity := Record{
+		TenantID: request.Access.TenantID, SecretID: request.Handle.secretID,
+		Version: request.Handle.version, Exposure: request.Handle.exposure,
+		DestroySandboxAfterUse: request.Handle.destroySandboxAfterUse,
+	}
+	if err := service.appendAudit(
+		ctx, recordIdentity, request.Access, OperationSandboxUse, request.InvocationID,
+	); err != nil {
+		releaseLease = true
+		return SandboxCleanupReceipt{}, withContextCause(ctx, err)
+	}
 	var record Record
 	var material CredentialMaterial
 	defer func() {
@@ -460,7 +474,7 @@ func (service *Service) UseSandbox(
 		panic(panicValue)
 	}()
 	prepared, prepareErr := service.sandbox.Prepare(ctx, dispatch, recovery)
-	if prepareErr != nil || prepared != permit {
+	if prepareErr != nil || !sameExposurePermit(prepared, permit) {
 		contained, containErr := service.containSandboxUse(
 			ctx, dispatch, permit, request.Handle.exposure, request.Handle.destroySandboxAfterUse,
 		)
@@ -539,7 +553,7 @@ func (service *Service) UseSandbox(
 	defer clear(material.Value)
 	releaseLease = false
 	receipt, useErr := service.sandbox.Use(ctx, dispatch, permit, material)
-	if useErr != nil || receipt.InvocationID != request.InvocationID || receipt.Recovery != recovery ||
+	if useErr != nil || receipt.InvocationID != request.InvocationID || !sameRecoveryBinding(receipt.Recovery, recovery) ||
 		!receipt.EnvironmentCleared ||
 		(record.Exposure == ExposureSandboxFile && !receipt.FileRemoved) ||
 		(record.DestroySandboxAfterUse && !receipt.SandboxDestroyed) {
@@ -572,7 +586,7 @@ func (service *Service) containSandboxUse(
 	cleanupContext, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), service.recoveryTimeout)
 	defer cancelCleanup()
 	recovered, cleanupErr := service.sandbox.Cleanup(cleanupContext, dispatch, permit)
-	if cleanupErr == nil && recovered.InvocationID == permit.InvocationID && recovered.Recovery == permit.Recovery &&
+	if cleanupErr == nil && recovered.InvocationID == permit.InvocationID && sameRecoveryBinding(recovered.Recovery, permit.Recovery) &&
 		recovered.EnvironmentCleared && (exposure != ExposureSandboxFile || recovered.FileRemoved) &&
 		(!destroySandboxAfterUse || recovered.SandboxDestroyed) {
 		return recovered, nil
@@ -661,7 +675,7 @@ func (service *Service) RecoverGateway(
 	recoveryContext, cancelRecovery := context.WithTimeout(ctx, service.recoveryTimeout)
 	defer cancelRecovery()
 	receipt, err := service.gateway.Recover(recoveryContext, GatewayRecoveryDispatch{Recovery: recovery})
-	if err != nil || !receipt.Durable || !receipt.SafeToRelease || receipt.Recovery != recovery {
+	if err != nil || !receipt.Durable || !receipt.SafeToRelease || !sameRecoveryBinding(receipt.Recovery, recovery) {
 		return recovery, ErrGatewayRecoveryUnconfirmed
 	}
 	if err := service.completeUseRecovery(ctx, recovery); err != nil {
@@ -800,16 +814,25 @@ func (service *Service) releaseUse(ctx context.Context, lease UseLease) error {
 	return nil
 }
 
-func (service *Service) holdUseForRecovery(ctx context.Context, lease UseLease, recovery UseRecoveryBinding) {
+func (service *Service) holdUseForRecovery(ctx context.Context, lease UseLease, recovery UseRecoveryBinding) bool {
 	holdUntil := service.now().Round(0).UTC().Add(service.recoveryHold)
 	if holdUntil.After(recovery.AuthorityExpiresAt) {
 		holdUntil = recovery.AuthorityExpiresAt
 	}
 	holdContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), service.recoveryTimeout)
 	defer cancel()
-	_ = service.store.HoldUseForRecovery(holdContext, UseRecoveryHold{
+	return service.store.HoldUseForRecovery(holdContext, UseRecoveryHold{
 		Lease: lease, Recovery: recovery, HoldUntil: holdUntil,
-	})
+	}) == nil
+}
+
+// markUseForRecovery makes a lease that stays active after its call returned
+// visible to reconciliation. It is best effort: if the store cannot record it,
+// the lease is enumerated once its authority deadline has passed.
+func (service *Service) markUseForRecovery(ctx context.Context, lease UseLease, recovery UseRecoveryBinding) {
+	markContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), service.recoveryTimeout)
+	defer cancel()
+	_ = service.store.MarkUseForRecovery(markContext, lease, recovery)
 }
 
 // classifyUseStoreError maps a Store use-admission failure to a public
@@ -965,15 +988,42 @@ func validateRecord(record Record, maximumSecretBytes int) error {
 	return nil
 }
 
+// sameRecoveryBinding compares two bindings field by field and their authority
+// deadlines as instants. A dependency that stores and reloads a binding may
+// return the same deadline in another location or with a monotonic reading;
+// struct equality would then reject its answer.
+func sameRecoveryBinding(left UseRecoveryBinding, right UseRecoveryBinding) bool {
+	if !left.AuthorityExpiresAt.Equal(right.AuthorityExpiresAt) {
+		return false
+	}
+	left.AuthorityExpiresAt, right.AuthorityExpiresAt = time.Time{}, time.Time{}
+	return left == right
+}
+
+func sameExposurePermit(left SandboxExposurePermit, right SandboxExposurePermit) bool {
+	if !sameRecoveryBinding(left.Recovery, right.Recovery) {
+		return false
+	}
+	left.Recovery, right.Recovery = UseRecoveryBinding{}, UseRecoveryBinding{}
+	return left == right
+}
+
+// canonicalInstant reports whether a time is in the canonical UTC,
+// monotonic-free form that validateAccess requires of authority deadlines.
+// Time.Equal ignores location and the monotonic reading, so it cannot check
+// this.
+func canonicalInstant(value time.Time) bool {
+	return value == value.Round(0).UTC()
+}
+
 func validateUseAdmission(permit UseAdmissionPermit, now time.Time) error {
 	if validateAccess(permit.Authorization.Access) != nil ||
 		validateSecretID(permit.Authorization.SecretID) != nil ||
 		!validExposure(permit.Authorization.Exposure) || permit.HandleExpiresAt.IsZero() ||
 		permit.IssuedAt.IsZero() || permit.ExpiresAt.IsZero() || len(permit.Proof) == 0 ||
 		len(permit.Proof) > maximumAdmissionProofBytes || !utf8.ValidString(permit.Proof) ||
-		!permit.IssuedAt.Equal(permit.IssuedAt.Round(0).UTC()) ||
-		!permit.ExpiresAt.Equal(permit.ExpiresAt.Round(0).UTC()) ||
-		!permit.HandleExpiresAt.Equal(permit.HandleExpiresAt.Round(0).UTC()) ||
+		!canonicalInstant(permit.IssuedAt) || !canonicalInstant(permit.ExpiresAt) ||
+		!canonicalInstant(permit.HandleExpiresAt) ||
 		now.Before(permit.IssuedAt) || !now.Before(permit.ExpiresAt) ||
 		!now.Before(permit.HandleExpiresAt) || !now.Before(permit.Authorization.Access.AuthorityExpiresAt) ||
 		permit.ExpiresAt.After(permit.HandleExpiresAt) ||

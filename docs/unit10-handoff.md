@@ -2,6 +2,11 @@
 
 Updated: 2026-09-02
 
+> Historical snapshot. This note records the state on 2026-09-02 and is not
+> maintained: the toolchain versions, machine paths and commit ids below are
+> those of that day. The current toolchain is pinned in `.tool-versions` and
+> `go.mod`; current test and build commands are in `docs/testing.md`.
+
 This is the restart point for continuing Unit 10 on another machine. Read
 `SPEC.md`, then `docs/implementation-plan.md`, then this file. The normative
 contract remains `SPEC.md`; this file records implementation state and the safe

@@ -23,6 +23,19 @@ func ValidateAuthorizationPermit(permit AuthorizationPermit, request Authorizati
 	return nil
 }
 
+// AuthorizationError classifies an Authorizer failure. Only an explicit denial
+// is a denial: an authorizer that could not decide (its source is unavailable
+// or answered with something else) is a repository failure, so a dependency
+// outage is not reported to every client as revoked permission. Nothing else
+// from the authorizer crosses the boundary, so it cannot reveal whether a
+// Session exists.
+func AuthorizationError(err error) error {
+	if errors.Is(err, ErrAccessDenied) {
+		return ErrAccessDenied
+	}
+	return ErrRepositoryFailure
+}
+
 // RepositoryError preserves public sentinels and cancellation without leaking
 // arbitrary dependency errors.
 func RepositoryError(ctx context.Context, err error) error {
