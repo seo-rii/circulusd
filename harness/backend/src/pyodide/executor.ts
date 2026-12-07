@@ -154,6 +154,9 @@ class PyodideChild {
         // No eval / new Function: Python could otherwise build arbitrary
         // JavaScript from any function proxy's constructor.
         "--disallow-code-generation-from-strings",
+        // Pyodide needs WebAssembly stack switching (JSPI). It is on by default
+        // only from Node 24.x releases after 24.1.0, so ask for it explicitly.
+        "--experimental-wasm-jspi",
         `--wasm-max-mem-pages=${Math.max(1, Math.floor(options.memoryLimitBytes / WASM_PAGE_BYTES))}`,
         "--no-warnings",
         CHILD_SCRIPT,
