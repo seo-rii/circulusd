@@ -8,6 +8,8 @@ import {
 } from "@earendil-works/pi-agent-core";
 import {
   createAssistantMessageEventStream,
+  createInitialSystemMessage,
+  toToolDeclaration,
   validateToolArguments,
   type Api,
   type AssistantMessage,
@@ -15,6 +17,7 @@ import {
   type Message,
   type Model,
   type ToolCall,
+  type TranscriptContext,
   type UserMessage,
 } from "@earendil-works/pi-ai";
 import {
@@ -47,7 +50,7 @@ import type {
   EffectSettlementOutcome,
 } from "./types.ts";
 
-export const PI_AGENT_CORE_PACKAGE_VERSION = "0.84.3" as const;
+export const PI_AGENT_CORE_PACKAGE_VERSION = "1.8.0" as const;
 export const PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2 as const;
 export const PI_AGENT_CORE_STATE_VERSION = 2 as const;
 
@@ -382,11 +385,38 @@ export function createPiAgentCoreFactory(
     convertToLlm(messages) {
       return messages as Message[];
     },
-    shouldStopAfterTurn() {
-      return true;
+    finishTurn() {
+      return { action: "end" };
     },
     toolExecution: "sequential",
   };
+  // Pi Agent Core 1.x carries the system prompt and tool declarations as
+  // system messages in the transcript. The adapter seeds exactly one leading
+  // system message that matches the loop's tools, so the loop declares no
+  // tool changes. That message is never persisted: the durable state and the
+  // model request keep the 0.84 shape (systemPrompt, messages, tools).
+  const transcriptPrefix = (tools: readonly AgentTool<any>[]): AgentMessage[] => {
+    const message = createInitialSystemMessage(systemPrompt, tools.map((tool) => toToolDeclaration(tool)));
+    return message === undefined ? [] : [message];
+  };
+  const withoutTranscriptPrefix = (messages: readonly AgentMessage[], prefixLength: number): AgentMessage[] => {
+    for (let index = 0; index < prefixLength; index += 1) {
+      if (messages[index]?.role !== "system") {
+        throw new Error("Pi transcript lost the configured system message");
+      }
+    }
+    const rest = messages.slice(prefixLength);
+    if (rest.some((message) => message.role === "system")) {
+      throw new Error("Pi declared a system message outside the configured prompt and tools");
+    }
+    return rest;
+  };
+  const runtimePrefix = transcriptPrefix(runtimeTools);
+  const capturedModelContext = (piContext: TranscriptContext, prefixLength: number): PiContext => ({
+    systemPrompt,
+    messages: structuredClone(withoutTranscriptPrefix(piContext.messages, prefixLength)) as Message[],
+    tools: structuredClone(advertisedTools) as unknown as NonNullable<PiContext["tools"]>,
+  });
 
   const factory: AgentCoreFactory = (factoryContext) => {
     if (
@@ -477,11 +507,7 @@ export function createPiAgentCoreFactory(
           ) {
             modelMismatch = true;
           }
-          capturedContext = {
-            ...(piContext.systemPrompt === undefined ? {} : { systemPrompt: piContext.systemPrompt }),
-            messages: structuredClone(piContext.messages),
-            tools: structuredClone(advertisedTools) as unknown as NonNullable<PiContext["tools"]>,
-          };
+          capturedContext = capturedModelContext(piContext, runtimePrefix.length);
           const stream = createAssistantMessageEventStream();
           const aborted: AssistantMessage = {
             role: "assistant",
@@ -506,7 +532,7 @@ export function createPiAgentCoreFactory(
         };
         await runAgentLoop(
           prompts,
-          { systemPrompt, messages: [], tools: runtimeTools },
+          { messages: [...runtimePrefix], tools: runtimeTools },
           loopConfiguration,
           async () => undefined,
           context.signal,
@@ -973,11 +999,14 @@ export function createPiAgentCoreFactory(
           });
           return stream;
         };
-        const messages = await runAgentLoopContinue(
+        const settledPrefix = transcriptPrefix([]);
+        const loopMessages = await runAgentLoopContinue(
           {
-            systemPrompt,
             // These are the adapter's previously validated durable messages.
-            messages: decodePiAgentCoreModelContext({ messages: state.messages }).messages as Message[],
+            messages: [
+              ...settledPrefix,
+              ...decodePiAgentCoreModelContext({ messages: state.messages }).messages as Message[],
+            ],
             tools: [],
           },
           loopConfiguration,
@@ -985,10 +1014,17 @@ export function createPiAgentCoreFactory(
           context.signal,
           settledModelStream,
         );
-        if (modelCalls !== 1 || messages.length !== 1 || messages[0]?.role !== "assistant") {
+        if (modelCalls !== 1 || loopMessages.length !== 1 || loopMessages[0]?.role !== "assistant") {
           throw new Error("Pi model settlement did not complete exactly one bounded turn");
         }
-        const completedMessage = encodePiAgentCoreAssistantMessage(messages[0] as AgentMessage);
+        // Pi Agent Core 1.x stamps the requested thinking level on every
+        // assistant message it returns. The adapter never requests reasoning,
+        // and the durable message keeps the settled provider message's shape.
+        const { thinkingLevel, ...settledMessage } = loopMessages[0] as AssistantMessage;
+        if (thinkingLevel !== undefined && thinkingLevel !== "off") {
+          throw new Error("Pi model settlement completed with an unexpected thinking level");
+        }
+        const completedMessage = encodePiAgentCoreAssistantMessage(settledMessage as AgentMessage);
         return {
           kind: "turn_complete",
           state: {
@@ -1198,11 +1234,7 @@ export function createPiAgentCoreFactory(
           ) {
             modelMismatch = true;
           }
-          capturedContext = {
-            ...(piContext.systemPrompt === undefined ? {} : { systemPrompt: piContext.systemPrompt }),
-            messages: structuredClone(piContext.messages),
-            tools: structuredClone(advertisedTools) as unknown as NonNullable<PiContext["tools"]>,
-          };
+          capturedContext = capturedModelContext(piContext, runtimePrefix.length);
           const stream = createAssistantMessageEventStream();
           const aborted: AssistantMessage = {
             role: "assistant",
@@ -1227,9 +1259,11 @@ export function createPiAgentCoreFactory(
         };
         await runAgentLoopContinue(
           {
-            systemPrompt,
             // Restore costs at the existing durable-transcript/Pi boundary.
-            messages: decodePiAgentCoreModelContext({ messages: continuationMessages }).messages as Message[],
+            messages: [
+              ...runtimePrefix,
+              ...decodePiAgentCoreModelContext({ messages: continuationMessages }).messages as Message[],
+            ],
             tools: runtimeTools,
           },
           loopConfiguration,

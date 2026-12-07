@@ -130,13 +130,42 @@ function decodedCost(value: unknown): number {
   return number;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) && !(value instanceof Uint8Array);
+}
+
+/**
+ * Pi AI 1.x adds response metadata that the durable assistant record (shared
+ * with the Go model gateway and protocol-types) does not carry: the response
+ * duration, the requested and provider-native thinking levels, and whether the
+ * cost total was billed by the provider. The producer boundary drops these
+ * fields when they have their documented types, so the durable format stays
+ * the one Pi 0.84 produced. Any other shape still fails the exact-record check.
+ */
+function withoutPiAiResponseMetadata(value: unknown): unknown {
+  if (!isPlainRecord(value)) return value;
+  const { durationMs, thinkingLevel, providerThinkingLevel, ...message } = value;
+  if (
+    (durationMs !== undefined && (typeof durationMs !== "number" || !Number.isSafeInteger(durationMs) || durationMs < 0)) ||
+    (thinkingLevel !== undefined && typeof thinkingLevel !== "string") ||
+    (providerThinkingLevel !== undefined && typeof providerThinkingLevel !== "string")
+  ) {
+    return value;
+  }
+  const usage = message.usage;
+  if (!isPlainRecord(usage) || !isPlainRecord(usage.cost)) return message;
+  const { totalFromProvider, ...cost } = usage.cost;
+  if (totalFromProvider !== undefined && typeof totalFromProvider !== "boolean") return message;
+  return { ...message, usage: { ...usage, cost } };
+}
+
 /**
  * Number.toString() and Number() round-trip the exact Pi binary64 value. No
  * currency quantum, rounding, or conversion to a potentially unsafe integer is
  * introduced. The encoding tag also disambiguates legacy integer-only costs.
  */
 export function encodePiAgentCoreAssistantMessage(value: unknown): NormalizedValue {
-  const { message, usage, cost } = assistantRecords(value);
+  const { message, usage, cost } = assistantRecords(withoutPiAiResponseMetadata(value));
   if (cost.encoding !== undefined) {
     throw new PiRuntimeError("INVALID_CONTEXT", "provider Pi costs must be numeric, not already encoded");
   }

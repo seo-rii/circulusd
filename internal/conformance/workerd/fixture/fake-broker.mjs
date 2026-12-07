@@ -57,7 +57,7 @@ export const model = {
         effect.replayPolicy !== "never" ||
         payload.protocol !== "pi-agent-core" ||
         payload.version !== 2 ||
-        payload.packageVersion !== "0.84.3" ||
+        payload.packageVersion !== "1.8.0" ||
         payload.model?.id !== modelIdentity.id ||
         payload.model?.api !== modelIdentity.api ||
         payload.model?.provider !== modelIdentity.provider ||

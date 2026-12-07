@@ -254,7 +254,7 @@ describe("pinned Pi Agent Core bounded adapter", () => {
         payload: {
           protocol: "pi-agent-core",
           version: 2,
-          packageVersion: "0.84.3",
+          packageVersion: "1.8.0",
           model: MODEL,
           context: {
             systemPrompt: "You are a deterministic test agent.",
@@ -298,6 +298,32 @@ describe("pinned Pi Agent Core bounded adapter", () => {
         },
       },
     });
+  });
+
+  it("completes with exactly the settled assistant message, without Pi 1.x loop or stream stamps", async () => {
+    const sessionId = "session_real_pi_settled_shape";
+    const engine = makeEngine(sessionId);
+    const genesis = await makeGenesis(engine, "turn_real_pi_settled_shape");
+    const first = await engine.step({ authority: authority(), checkpoint: genesis });
+    if (first.kind !== "effect_request") throw new Error("expected model request");
+    // A response timestamp at or after the settlement stream's creation would
+    // let Pi AI time the response (durationMs from the wall clock), and the
+    // agent loop stamps thinkingLevel on its final message. Neither may reach
+    // the durable message.
+    const settled = assistantMessage([{ type: "text", text: "shape" }], "stop", MODEL.id, USAGE, {
+      timestamp: 8_000_000_000_000,
+    }) as { readonly message: NormalizedValue };
+    const completed = await makeEngine(sessionId).step({
+      authority: authority(),
+      checkpoint: first.checkpoint,
+      settlement: successSettlement(first.request.requestDigest, settled as unknown as NormalizedValue),
+    });
+    if (completed.kind !== "turn_complete") throw new Error("expected completion");
+    const message = (completed.result as { readonly message: Record<string, NormalizedValue> }).message;
+    expect(Object.keys(message).sort()).toEqual(Object.keys(settled.message as Record<string, NormalizedValue>).sort());
+    expect(message).not.toHaveProperty("durationMs");
+    expect(message).not.toHaveProperty("thinkingLevel");
+    expect(message.timestamp).toBe(8_000_000_000_000);
   });
 
   it("normally drains its internal aborted capture stream and retains no live continuation", async () => {

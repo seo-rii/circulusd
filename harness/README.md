@@ -12,7 +12,7 @@ circulusd의 실제 Pi runtime 엔진(`@circulusd/pi-runtime`)을 그대로 가�
 |---|---|
 | Session durable object (turn/effect program counter) | `backend/src/session.ts` 의 인메모리 durable event log + 단일 active turn |
 | Runtime Revision digest | 시스템 프롬프트·모델·도구 정의의 sha256 (`agent-config.ts`) |
-| Model gateway (`model` effect) | `backend/src/providers/*` — 기본은 네트워크 없는 결정적 mock, 선택적으로 pi-ai 0.84.3 실제 프로바이더 |
+| Model gateway (`model` effect) | `backend/src/providers/*` — 기본은 네트워크 없는 결정적 mock, 선택적으로 pi-ai 1.8.0 실제 프로바이더 |
 | Executor / MCP (`external-tool` effect) | `echo`, `now`, `calculator` 는 `backend/src/tools.ts` 의 인프로세스 도구. `python` 은 circulusd 의 **sandboxd** 를 WSL2 안에서 세션마다 하나씩 띄워 `SandboxProcessService` 로 실행 (`backend/src/sandbox/`, `sandbox/agent`) |
 | Public API §36 / SSE | `backend/src/server.ts` (`POST /v1/sessions`, `POST …/turns`, `GET …/events`, abort, `Last-Event-ID` 재전송) |
 
