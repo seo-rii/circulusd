@@ -11383,7 +11383,7 @@ __export(typebox_exports, {
   With: () => With2
 });
 
-// node_modules/.pnpm/@earendil-works+pi-ai@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js
+// node_modules/.pnpm/@earendil-works+pi-ai@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js
 var EventStream = class {
   queue = [];
   waiting = [];
@@ -15988,7 +15988,7 @@ function Compile(...args) {
   return new Validator(context, type);
 }
 
-// node_modules/.pnpm/@earendil-works+pi-ai@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-ai/dist/utils/validation.js
+// node_modules/.pnpm/@earendil-works+pi-ai@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-ai/dist/utils/validation.js
 var validatorCache = /* @__PURE__ */ new WeakMap();
 var TYPEBOX_KIND = /* @__PURE__ */ Symbol.for("TypeBox.Kind");
 function getSchemaTypes(schema4) {
@@ -16285,7 +16285,7 @@ var noopTelemetrySpan = {
 };
 Object.freeze(noopTelemetrySpan);
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/stream-fn.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/stream-fn.js
 var defaultStreamFn;
 function getDefaultStreamFn() {
   if (!defaultStreamFn) {
@@ -16294,7 +16294,7 @@ function getDefaultStreamFn() {
   return defaultStreamFn;
 }
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js
 async function runAgentLoop(prompts, context, config, emit, signal, streamFn) {
   const newMessages = [...prompts];
   const currentContext = {
@@ -16756,7 +16756,7 @@ async function emitToolResultMessage(toolResultMessage, emit) {
   await emit({ type: "message_end", message: toolResultMessage });
 }
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/harness/result.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/harness/result.js
 function TaggedError(tag) {
   class TaggedErrorClass extends Error {
     _tag = tag;
@@ -16780,7 +16780,7 @@ function TaggedError(tag) {
   return TaggedErrorClass;
 }
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/harness/agent-harness.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/harness/agent-harness.js
 var LaneBusy = class extends TaggedError("LaneBusy") {
 };
 var MissingIdentities = class extends TaggedError("MissingIdentities") {
@@ -19075,10 +19075,10 @@ var tagChars = new Set("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst
 var flowIndicatorChars = new Set(",[]{}");
 var invalidAnchorChars = new Set(" ,[]{}\n\r	");
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/harness/skills.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/harness/skills.js
 var import_ignore = __toESM(require_ignore(), 1);
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/harness/telemetry.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/harness/telemetry.js
 var HOOK_NAMES = [
   "before_run",
   "before_resume",
@@ -19502,18 +19502,18 @@ var HARNESS_TELEMETRY_SCHEMA = {
   }
 };
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/harness/utils/truncate.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/harness/utils/truncate.js
 var DEFAULT_MAX_BYTES = 50 * 1024;
 var runtimeBuffer = globalThis.Buffer;
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/harness/tools/bash.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/harness/tools/bash.js
 var MAX_TIMEOUT_SECONDS = 2147483647 / 1e3;
 var bashSchema = typebox_exports.Object({
   command: typebox_exports.String({ description: "Bash command to execute" }),
   timeout: typebox_exports.Optional(typebox_exports.Number({ description: "Timeout in seconds (optional, no default timeout)" }))
 });
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/harness/tools/edit.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/harness/tools/edit.js
 var replaceEditSchema = typebox_exports.Object({
   oldText: typebox_exports.String({
     description: "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."
@@ -19527,14 +19527,14 @@ var editSchema = typebox_exports.Object({
   })
 }, {});
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/harness/tools/read.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/harness/tools/read.js
 var readSchema = typebox_exports.Object({
   path: typebox_exports.String({ description: "Path to the file to read (relative or absolute)" }),
   offset: typebox_exports.Optional(typebox_exports.Number({ description: "Line number to start reading from (1-indexed)" })),
   limit: typebox_exports.Optional(typebox_exports.Number({ description: "Maximum number of lines to read" }))
 });
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/harness/tools/write.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@0.84.3_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/harness/tools/write.js
 var writeSchema = typebox_exports.Object({
   path: typebox_exports.String({ description: "Path to the file to write (relative or absolute)" }),
   content: typebox_exports.String({ description: "Content to write to the file" })
