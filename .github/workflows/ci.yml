@@ -105,7 +105,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install Python packages
-        run: python -m pip install protobuf==7.36.1 jsonschema==4.26.0
+        run: python -m pip install protobuf==7.36.2 jsonschema==4.26.0
       - name: Install protoc
         env:
           PROTOC_RELEASE: "21.12"
