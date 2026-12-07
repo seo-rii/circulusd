@@ -2313,25 +2313,27 @@ describe("named aggregate cells", () => {
       sessionInitialization(),
       (request) => cell.initializeSession(request),
     );
+    const enqueueA = await enqueueSessionCommand({
+      commandId: "enqueue-conflict-a",
+      turnId: "turn-conflict-a",
+      message: "request-a",
+      requestDigest: digest("b"),
+    });
+    const enqueueB = await enqueueSessionCommand({
+      commandId: "enqueue-conflict-b",
+      turnId: "turn-conflict-b",
+      message: "request-b",
+      requestDigest: digest("b"),
+    });
     const contenders = await Promise.allSettled([
       hostRpcResult(
         "session.execute",
-        await enqueueSessionCommand({
-          commandId: "enqueue-conflict-a",
-          turnId: "turn-conflict-a",
-          message: "request-a",
-          requestDigest: digest("b"),
-        }),
+        enqueueA,
         (request) => cell.executeSessionCommand(request),
       ),
       hostRpcResult(
         "session.execute",
-        await enqueueSessionCommand({
-          commandId: "enqueue-conflict-b",
-          turnId: "turn-conflict-b",
-          message: "request-b",
-          requestDigest: digest("b"),
-        }),
+        enqueueB,
         (request) => cell.executeSessionCommand(request),
       ),
     ]);
