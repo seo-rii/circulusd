@@ -10,7 +10,7 @@ GitHub Actions runs most of the suites below on every pull request (see
 
 ## Toolchain
 
-`.tool-versions` pins Go 1.26.9, Node.js 24.23.0, pnpm 10.34.9 and protoc
+`.tool-versions` pins Go 1.26.11, Node.js 24.23.0, pnpm 10.34.9 and protoc
 3.21.12. The root `package.json` requires Node.js 24.23.0 or later. Python 3 runs
 the API contract checker and some script tests. Use Python 3.11 or later,
 because `scripts/tests/test_isolated_codex_test.py` imports `tomllib`.

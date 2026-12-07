@@ -17,6 +17,15 @@ export const PI_EXECUTION_ENTRY_SOURCE =
   'import { WorkerEntrypoint } from "cloudflare:workers";\n' +
   `import { createPiExecutionEntrypointClass } from "${PI_EXECUTION_CORE_MODULE}";\n` +
   'export default createPiExecutionEntrypointClass(WorkerEntrypoint);\n';
+/**
+ * CPU limit of the execution Worker per invocation. One pull runs one engine
+ * step, which the engine bounds at DEFAULT_ENGINE_BUDGETS.maxWallClockMs of
+ * wall-clock time; its timer cannot interrupt synchronous work, so the Worker
+ * definition also asks the Loader for the same CPU bound. The pinned workerd
+ * parses but does not yet enforce it (SPEC §9.3); the shard cgroup remains
+ * the enforced CPU boundary.
+ */
+export const PI_EXECUTION_WORKER_CPU_MS = 30_000;
 const mappingDomain = "circulusd.pi.execution-runtime-mapping";
 const constructorSeal = Symbol("verified Pi execution Loader composition");
 
@@ -47,6 +56,7 @@ export interface CelldExecutionWorkerDefinition {
   readonly modules: Readonly<Record<string, string>>;
   readonly compatibilityDate: string;
   readonly compatibilityFlags: readonly string[];
+  readonly limits: { readonly cpuMs: number };
   readonly env: PiExecutionEnvironment;
   readonly globalOutbound: null;
 }
@@ -163,7 +173,8 @@ export class CelldPiExecutionEngine implements AgentEngine {
       const epoch = crypto.randomUUID();
       const definition: CelldExecutionWorkerDefinition = { mainModule: PI_EXECUTION_ENTRY_MODULE,
         modules: { ...artifact.modules }, compatibilityDate: artifact.compatibilityDate,
-        compatibilityFlags: [...artifact.compatibilityFlags], env: environment, globalOutbound: null };
+        compatibilityFlags: [...artifact.compatibilityFlags], limits: { cpuMs: PI_EXECUTION_WORKER_CPU_MS },
+        env: environment, globalOutbound: null };
       const loading = Promise.resolve().then(() => {
         if (creation.signal.aborted) throw canceled();
         return Reflect.apply(get, loader, [`pi-execution/${identity}/${epoch}`, async () => structuredClone(definition)]);
