@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import type { PiAgentCoreModelConfiguration } from "@circulusd/pi-runtime";
-import type { AssistantMessage, Context, ToolCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Context, JsonObject, ToolCall } from "@earendil-works/pi-ai";
 
 import {
   ModelProviderError,
@@ -24,7 +24,7 @@ export const MOCK_MODEL: PiAgentCoreModelConfiguration = Object.freeze({
 
 interface PlannedToolCall {
   readonly name: string;
-  readonly arguments: Record<string, unknown>;
+  readonly arguments: JsonObject;
 }
 
 /**

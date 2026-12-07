@@ -1,7 +1,7 @@
 # @circulusd/pi-runtime
 
 This is the Pi agent runtime that runs inside a disposable Pi Worker. It wraps
-`@earendil-works/pi-agent-core` 0.84.3 in an engine that exchanges canonical
+`@earendil-works/pi-agent-core` 1.8.0 in an engine that exchanges canonical
 checkpoints and engine step results. Those formats are defined in
 `@circulusd/protocol-types`.
 

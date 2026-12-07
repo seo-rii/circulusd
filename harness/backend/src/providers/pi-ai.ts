@@ -42,7 +42,7 @@ const DEFAULT_MAX_OUTPUT_TOKENS = 4_096;
 export const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 
 /**
- * Real model provider backed by the same pinned pi-ai 0.84.3 that
+ * Real model provider backed by the same pinned pi-ai 1.8.0 that
  * circulusd's Pi adapter is built against. Streams text (and thinking)
  * deltas to the caller and returns the final sanitized AssistantMessage.
  */

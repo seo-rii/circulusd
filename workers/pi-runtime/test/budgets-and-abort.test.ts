@@ -319,7 +319,7 @@ describe("bounded output, event, and wallclock enforcement", () => {
     expect(getPiWorkerdConformanceStatus()).toEqual({
       status: "UNAVAILABLE",
       reason:
-        "Pi Agent Core 0.84.3 and stock workerd 1.20260825.1 have not passed the real dynamic-worker, outbound-denial, and isolate-separation gate",
+        "Pi Agent Core 1.8.0 and stock workerd 1.20260825.1 have not passed the real dynamic-worker, outbound-denial, and isolate-separation gate",
     });
   });
 });

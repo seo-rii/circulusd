@@ -13,11 +13,11 @@
   "dependencies": {
     "@circulusd/pi-runtime": "workspace:*",
     "@circulusd/protocol-types": "workspace:*",
-    "@earendil-works/pi-ai": "0.84.3",
+    "@earendil-works/pi-ai": "1.8.0",
     "pyodide": "314.0.8"
   },
   "devDependencies": {
-    "@types/node": "26.3.0",
+    "@types/node": "26.6.11",
     "typescript": "7.0.2"
   }
 }
