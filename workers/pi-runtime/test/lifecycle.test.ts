@@ -242,9 +242,11 @@ describe("deterministic extension lifecycle", () => {
     };
     const left = make("session_left");
     const right = make("session_right");
+    const leftCheckpoint = await genesis(left);
+    const rightCheckpoint = await genesis(right);
     const [leftResult, rightResult] = await Promise.all([
-      left.step({ authority: authority(), checkpoint: await genesis(left) }),
-      right.step({ authority: authority(), checkpoint: await genesis(right) }),
+      left.step({ authority: authority(), checkpoint: leftCheckpoint }),
+      right.step({ authority: authority(), checkpoint: rightCheckpoint }),
     ]);
     if (leftResult.kind !== "effect_request" || rightResult.kind !== "effect_request") {
       throw new Error("expected model requests");

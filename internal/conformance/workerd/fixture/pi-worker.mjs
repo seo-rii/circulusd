@@ -6094,7 +6094,7 @@ var LowLevelPiAgentEngine = class {
   }
 };
 
-// node_modules/.pnpm/@earendil-works+pi-ai@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.29.0_ws@8.21.0/node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js
+// node_modules/.pnpm/@earendil-works+pi-ai@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.30.2_ws@8.23.1/node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js
 var FifoQueue = class {
   incoming = [];
   outgoing = [];
@@ -6205,7 +6205,7 @@ function createAssistantMessageEventStream() {
   return new AssistantMessageEventStream();
 }
 
-// node_modules/.pnpm/@earendil-works+pi-ai@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.29.0_ws@8.21.0/node_modules/@earendil-works/pi-ai/dist/utils/identity.js
+// node_modules/.pnpm/@earendil-works+pi-ai@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.30.2_ws@8.23.1/node_modules/@earendil-works/pi-ai/dist/utils/identity.js
 var PI_ATTRIBUTION = { name: "pi", url: "https://pi.dev", categories: ["cli-agent"] };
 function mergeClientIdentity(...sources) {
   let merged;
@@ -6223,7 +6223,7 @@ function mergeClientIdentity(...sources) {
   return merged;
 }
 
-// node_modules/.pnpm/@earendil-works+pi-ai@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.29.0_ws@8.21.0/node_modules/@earendil-works/pi-ai/dist/utils/transcript.js
+// node_modules/.pnpm/@earendil-works+pi-ai@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.30.2_ws@8.23.1/node_modules/@earendil-works/pi-ai/dist/utils/transcript.js
 function createInitialSystemMessage(systemPrompt, tools) {
   const hasSystemPrompt = systemPrompt !== void 0 && systemPrompt.length > 0;
   const hasTools = tools !== void 0 && tools.length > 0;
@@ -9214,7 +9214,7 @@ var formats = Object.freeze({
   uuid: IsUuid
 });
 
-// node_modules/.pnpm/@earendil-works+pi-ai@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.29.0_ws@8.21.0/node_modules/@earendil-works/pi-ai/dist/utils/validation.js
+// node_modules/.pnpm/@earendil-works+pi-ai@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.30.2_ws@8.23.1/node_modules/@earendil-works/pi-ai/dist/utils/validation.js
 var validatorCache = /* @__PURE__ */ new WeakMap();
 function getValidator(schema) {
   const cached = validatorCache.get(schema);
@@ -9247,7 +9247,7 @@ ${JSON.stringify(toolCall.arguments, null, 2)}`;
   throw new Error(errorMessage);
 }
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.29.0_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/stream-fn.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.30.2_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/stream-fn.js
 var defaultStreamFn;
 function getDefaultStreamFn() {
   if (!defaultStreamFn) {
@@ -9256,7 +9256,7 @@ function getDefaultStreamFn() {
   return defaultStreamFn;
 }
 
-// node_modules/.pnpm/@earendil-works+pi-agent-core@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.29.0_ws@8.21.0/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js
+// node_modules/.pnpm/@earendil-works+pi-agent-core@1.8.0_@smithy+signature-v4@5.7.3_google-auth-library@10.9.1_undici@7.30.2_ws@8.23.1/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js
 var DEFAULT_AGENT_IDENTITY = { attribution: PI_ATTRIBUTION };
 async function runAgentLoop(prompts, context, config, emit, signal, streamFn) {
   const initialMessages = declareToolChanges(context, prompts);

@@ -174,9 +174,11 @@ describe("multi-tool serial checkpoint queue", () => {
     };
     const left = makeIndependent("session_left");
     const right = makeIndependent("session_right");
+    const leftCheckpoint = await genesis(left);
+    const rightCheckpoint = await genesis(right);
     const [leftResult, rightResult] = await Promise.all([
-      left.step({ authority: authority(), checkpoint: await genesis(left) }),
-      right.step({ authority: authority(), checkpoint: await genesis(right) }),
+      left.step({ authority: authority(), checkpoint: leftCheckpoint }),
+      right.step({ authority: authority(), checkpoint: rightCheckpoint }),
     ]);
     expect(leftResult.checkpoint.sessionId).toBe("session_left");
     expect(rightResult.checkpoint.sessionId).toBe("session_right");

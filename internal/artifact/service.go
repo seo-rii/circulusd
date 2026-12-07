@@ -309,6 +309,11 @@ func (service *Service) CreateFromWorkspace(ctx context.Context, request CreateR
 		}
 		file, err = service.workspace.ReadFile(workCtx, readRequest)
 		if err != nil {
+			if workCtx.Err() != nil && ctx.Err() == nil {
+				// The recovery heartbeat failed and canceled the read; the
+				// deferred cleanup reports that failure as the cause.
+				return ArtifactRef{}, fmt.Errorf("read exact workspace snapshot: %w", workCtx.Err())
+			}
 			return ArtifactRef{}, fmt.Errorf("%w: read exact workspace snapshot: %v", ErrInvalidWorkspaceSource, err)
 		}
 		if file.TenantID != readRequest.TenantID || file.WorkspaceID != readRequest.WorkspaceID ||

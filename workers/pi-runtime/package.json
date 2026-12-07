@@ -16,6 +16,6 @@
     "@circulusd/protocol-types": "workspace:*",
     "@earendil-works/pi-agent-core": "1.8.0",
     "@earendil-works/pi-ai": "1.8.0",
-    "@noble/ed25519": "3.0.0"
+    "@noble/ed25519": "3.2.0"
   }
 }
