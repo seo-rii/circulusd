@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # setup-go reads the go.mod toolchain directive (go1.26.9) and then
+      # setup-go reads the go.mod toolchain directive (go1.26.11) and then
       # exports GOTOOLCHAIN=local. Do not set GOTOOLCHAIN before this step:
       # with GOTOOLCHAIN=local already set, setup-go uses the go directive.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
