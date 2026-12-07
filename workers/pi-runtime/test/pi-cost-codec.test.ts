@@ -54,6 +54,14 @@ function providerMessage(tool = false): AssistantMessage {
   };
 }
 
+// Pi AI 1.x calculateCost stamps totalFromProvider: false (a catalog
+// estimate). The durable assistant record does not carry that field, so the
+// producer boundary drops it and decoding returns the cost without it.
+function durableRecord(message: AssistantMessage): AssistantMessage {
+  const { totalFromProvider: _totalFromProvider, ...cost } = message.usage.cost;
+  return { ...message, usage: { ...message.usage, cost } };
+}
+
 async function firstModel() {
   const initial = engine();
   const checkpoint = await initial.createGenesisCheckpoint({
@@ -98,7 +106,26 @@ describe("Pi decimal cost boundary", () => {
       encoding: PI_AGENT_CORE_COST_ENCODING, input: message.usage.cost.input.toString(),
     } } } });
     const decoded = decodePiAgentCoreModelSettlement(decodeCanonicalCbor(encodeCanonicalCbor(durable)));
-    expect(decoded).toEqual(message);
+    expect(decoded).toEqual(durableRecord(message));
+  });
+
+  it("drops Pi AI 1.x response metadata that the durable record does not carry", () => {
+    const message = providerMessage();
+    const raw = {
+      ...message,
+      durationMs: 1234, thinkingLevel: "off", providerThinkingLevel: "low",
+      usage: { ...message.usage, cost: { ...message.usage.cost, totalFromProvider: true } },
+    } as AssistantMessage;
+    const durableMessage = encodePiAgentCoreModelSettlement(raw) as { message: Record<string, unknown> };
+    for (const field of ["durationMs", "thinkingLevel", "providerThinkingLevel"]) {
+      expect(durableMessage.message).not.toHaveProperty(field);
+    }
+    expect(decodePiAgentCoreModelSettlement(durableMessage)).toEqual(durableRecord(message));
+    expect(() => encodePiAgentCoreModelSettlement({ ...raw, durationMs: -1 } as AssistantMessage))
+      .toThrow(/unknown field durationMs/);
+    expect(() => encodePiAgentCoreModelSettlement({
+      ...message, usage: { ...message.usage, cost: { ...message.usage.cost, totalFromProvider: "yes" } },
+    } as unknown as AssistantMessage)).toThrow(/unknown field totalFromProvider/);
   });
 
   it.each([Number.MIN_VALUE, Number.MAX_VALUE, 0.1, 1.2345678901234567, 0, 1e21])(
@@ -161,18 +188,18 @@ describe("Pi decimal cost boundary", () => {
     const request = resumed.request.payload as { version: number; context: NormalizedValue };
     expect(request.version).toBe(2);
     const piContext = decodePiAgentCoreModelContext(request.context);
-    expect((piContext.messages[1] as AssistantMessage).usage.cost).toEqual(toolMessage.usage.cost);
+    expect((piContext.messages[1] as AssistantMessage).usage.cost).toEqual(durableRecord(toolMessage).usage.cost);
     const finalMessage = providerMessage();
     const completed = await engine().step({
       authority: authority(), checkpoint: resumed.checkpoint,
       settlement: successSettlement(resumed.request.requestDigest, { version: 1, message: finalMessage } as unknown as NormalizedValue),
     });
     if (completed.kind !== "turn_complete") throw new Error("expected complete boundary");
-    expect(decodePiAgentCoreModelSettlement(completed.result).usage.cost).toEqual(finalMessage.usage.cost);
+    expect(decodePiAgentCoreModelSettlement(completed.result).usage.cost).toEqual(durableRecord(finalMessage).usage.cost);
     const finalPayload = decodeCanonicalCbor(completed.checkpoint.payloadBytes) as { coreState: { messages: NormalizedValue[] } };
     const transcript = decodePiAgentCoreModelContext({ messages: finalPayload.coreState.messages });
-    expect((transcript.messages[1] as AssistantMessage).usage.cost).toEqual(toolMessage.usage.cost);
-    expect((transcript.messages[3] as AssistantMessage).usage.cost).toEqual(finalMessage.usage.cost);
+    expect((transcript.messages[1] as AssistantMessage).usage.cost).toEqual(durableRecord(toolMessage).usage.cost);
+    expect((transcript.messages[3] as AssistantMessage).usage.cost).toEqual(durableRecord(finalMessage).usage.cost);
   });
 
   it("continues an existing ABI/state-v2 checkpoint containing legacy numeric transcript costs", async () => {
@@ -209,7 +236,7 @@ describe("Pi decimal cost boundary", () => {
     const result = await events[Symbol.asyncIterator]().next();
     expect(result.value).toMatchObject({ type: "turn_complete", result: { version: 2 } });
     if (result.value?.type !== "turn_complete") throw new Error("expected complete event");
-    expect(decodePiAgentCoreModelSettlement(result.value.result).usage.cost).toEqual(providerMessage().usage.cost);
+    expect(decodePiAgentCoreModelSettlement(result.value.result).usage.cost).toEqual(durableRecord(providerMessage()).usage.cost);
   });
 
   it("keeps ordinary cores and the shared canonical protocol integer-only", async () => {

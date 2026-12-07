@@ -643,7 +643,7 @@ func TestWorkerFixtureContainsThePinnedPiAgentCoreAdapter(t *testing.T) {
 		}
 	}
 	for _, required := range [][]byte{
-		[]byte("var PI_AGENT_CORE_PACKAGE_VERSION = \"0.84.3\""),
+		[]byte("var PI_AGENT_CORE_PACKAGE_VERSION = \"1.8.0\""),
 		[]byte("var PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2"),
 		[]byte("var PI_AGENT_CORE_STATE_VERSION = 2"),
 		[]byte("Pi tool continuation did not produce one configured model request"),
