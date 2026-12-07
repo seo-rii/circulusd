@@ -87,7 +87,11 @@ function describePython(python) {
   if (python.mode === "circulusd-sandbox") {
     return `python: circulusd sandboxd (${python.launcher}, ${python.distro}, no network)`;
   }
-  return "python: HOST, no isolation";
+  if (python.mode === "pyodide") {
+    return `python: pyodide ${python.pyodide ?? "?"} (Python ${python.python ?? "?"}, Node permission model, network NOT isolated)`;
+  }
+  if (python.mode === "host") return "python: HOST, no isolation";
+  return `python: ${python.mode}`;
 }
 
 function renderCapabilities(caps) {

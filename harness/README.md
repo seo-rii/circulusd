@@ -13,7 +13,7 @@ circulusd의 실제 Pi runtime 엔진(`@circulusd/pi-runtime`)을 그대로 가�
 | Session durable object (turn/effect program counter) | `backend/src/session.ts` 의 인메모리 durable event log + 단일 active turn |
 | Runtime Revision digest | 시스템 프롬프트·모델·도구 정의의 sha256 (`agent-config.ts`) |
 | Model gateway (`model` effect) | `backend/src/providers/*` — 기본은 네트워크 없는 결정적 mock, 선택적으로 pi-ai 1.8.0 실제 프로바이더 |
-| Executor / MCP (`external-tool` effect) | `echo`, `now`, `calculator` 는 `backend/src/tools.ts` 의 인프로세스 도구. `python` 은 circulusd 의 **sandboxd** 를 WSL2 안에서 세션마다 하나씩 띄워 `SandboxProcessService` 로 실행 (`backend/src/sandbox/`, `sandbox/agent`) |
+| Executor / MCP (`external-tool` effect) | `echo`, `now`, `calculator` 는 `backend/src/tools.ts` 의 인프로세스 도구. `python` 은 기본값에서 **Pyodide** 를 세션마다 Node 권한 모델 자식 프로세스 하나에서 실행 (`backend/src/pyodide/`). `CIRCULUSD_TEST_SANDBOX=circulusd` 면 circulusd 의 **sandboxd** 를 WSL2 안에서 세션마다 하나씩 띄워 `SandboxProcessService` 로 실행 (`backend/src/sandbox/`, `sandbox/agent`) |
 | Public API §36 / SSE | `backend/src/server.ts` (`POST /v1/sessions`, `POST …/turns`, `GET …/events`, abort, `Last-Event-ID` 재전송) |
 
 엔진 자체(`LowLevelPiAgentEngine`, `createPiAgentCoreFactory`, 체크포인트 체인, effect request/settlement
@@ -44,9 +44,58 @@ thinking 을 지원하는 모델(qwen3 등)의 사고 텍스트는 `model.thinki
 durable 전사에는 남지 않습니다. 엔진과 무관하게 Ollama 모델의 툴 호출만 따로 확인하려면
 `node harness/backend/scripts/ollama-probe.mjs [model] [base-url]`.
 
-## `python` 도구와 circulusd 샌드박스
+## `python` 도구 실행 방식
 
-모델이 `python` 도구를 호출하면 기본값(`CIRCULUSD_TEST_SANDBOX=circulusd`)에서는 circulusd 의 `sandboxd` 안에서 실행됩니다.
+`CIRCULUSD_TEST_SANDBOX` 로 고릅니다. 어떤 방식인지는 기동 로그, `/v1/capabilities` 의 `execution.python.mode`, UI 헤더에 드러납니다.
+
+| 값 | 실행 | 격리 |
+|---|---|---|
+| `pyodide` (기본) | npm `pyodide` 패키지(Pyodide, WebAssembly 로 컴파일한 CPython)를 세션마다 Node 자식 프로세스 하나에서 실행 | Node 권한 모델로 파일 시스템·프로세스를 막음. **네트워크는 격리하지 않음** (아래) |
+| `circulusd` | circulusd 의 `sandboxd` 를 nsjail/docker/unshare jail 안에서 세션마다 하나씩 실행 | 네트워크까지 막는 격리 샌드박스. Linux 또는 WSL2 필요 |
+| `host` | 호스트의 CPython 을 백엔드 사용자로 그대로 실행 | **없음** (위험) |
+| `off` | `python` 도구를 뺌 | - |
+
+**production 플랫폼은 이것과 무관하게 SPEC 의 실행 backend 를 씁니다**(§7.2, Docker·NsJail·Firecracker `ExecutionProvider`). Pyodide 는
+jail 백엔드를 띄울 수 없는 개발 환경(WSL 없는 macOS/Windows 등)에서도 하네스의 `python` 도구를 쓰기 위한 하네스 전용 런타임이며,
+SPEC 의 backend 가 아닙니다.
+
+### Pyodide (`CIRCULUSD_TEST_SANDBOX=pyodide`, 기본값)
+
+- `harness/backend` 의 의존성인 `pyodide`(정확한 버전 고정)를 `node_modules` 에서 그대로 읽습니다. CDN, `micropip`, 패키지 다운로드는 쓰지 않으며
+  (air-gapped 환경 가정) npm 패키지에 들어 있는 표준 라이브러리만 있습니다. pip 패키지·네이티브 확장, `subprocess`/`os.system`, 스레드는
+  쓸 수 없고, 모델에게 주는 도구 설명에도 그렇게 적혀 있습니다. `asyncio.run` 은 동작합니다.
+- **세션마다 Node 자식 프로세스 하나**(`backend/src/pyodide/child.ts`)가 인터프리터를 들고 있어(warm) 첫 호출만 Pyodide 를 읽고(약 2 초)
+  이후 호출은 수십 ms 입니다. 자식은 다음 옵션으로 뜹니다.
+  - `--permission`, `--allow-fs-read` 는 pyodide 패키지 디렉터리·`child.ts`·그 세션의 workspace 디렉터리만, `--allow-fs-write` 는 workspace 만.
+    `--allow-child-process`/`--allow-worker`/`--allow-addons`/`--allow-wasi` 는 주지 않습니다. 환경 변수는 비웁니다(`NODE_OPTIONS` 상속 없음).
+  - `--disallow-code-generation-from-strings`: Python 이 FFI 로 얻은 JS 함수의 `constructor`(= `Function`)로 임의 JS 를 만들 수 없게 합니다.
+  - `--wasm-max-mem-pages`: 인터프리터 메모리 상한(기본 512 MiB, `CIRCULUSD_TEST_PYODIDE_MEMORY_MB`). 넘으면 Python 에 `MemoryError`.
+- Python 의 `js` 모듈은 자식의 전역 객체가 아니라 빈 객체입니다(`jsglobals`). 세션의 workspace(호스트 임시 디렉터리 아래 세션별 디렉터리)는
+  NODEFS 로 `/workspace` 에 마운트되고 작업 디렉터리가 됩니다. 그 밖의 경로(`/tmp`, `/home/pyodide` 등)는 프로세스 메모리 안의 파일 시스템이라
+  호출 사이에 남지만 인터프리터가 다시 뜨면 사라집니다. workspace 는 `CIRCULUSD_TEST_SANDBOX_WORKSPACE_SIZE`(기본 `256m`)까지만 쓰기로 늘릴 수
+  있습니다(넘으면 `ENOSPC`; 사고 방지용이며 경계는 아님).
+- 호출마다 새 `__main__` 에서 `python script.py` 처럼 실행됩니다(전역 변수·이번 호출에서 import 한 모듈·`sys.argv`/`sys.path`/환경 변수·작업
+  디렉터리는 매번 초기화). 인터프리터 자체는 재사용하므로, 이미 import 된 표준 라이브러리 모듈이나 builtins 를 고치는 스크립트는 같은 세션의
+  다음 호출에 영향을 줄 수 있습니다. 종료 코드(`SystemExit`, 처리되지 않은 예외는 traceback 과 함께 1), stdin, 출력 상한·잘림 표시, 한 줄 코드
+  복구는 다른 방식과 같습니다.
+- 제한 시간을 넘기거나 턴을 abort 하면 그 세션의 자식 프로세스를 죽이고, 다음 호출에서 새로 띄웁니다(workspace 의 파일은 남음). Pyodide 가
+  치명적 오류를 내면(예: 막힌 `posix.system`) 그 호출은 실패로 보고되고 역시 다음 호출에서 새로 뜹니다. 한 시간(`CIRCULUSD_TEST_SANDBOX_SESSION_IDLE`)
+  놀거나 동시 세션 상한(`CIRCULUSD_TEST_SANDBOX_MAX_SESSIONS`, 기본 16)을 넘으면 가장 오래 쉰 세션의 자식이 내려가지만 workspace 는 남고,
+  세션을 `DELETE` 하거나 세션이 메모리에서 밀려날 때 workspace 도 지웁니다. 기동 시 일회용 자식으로 `print('ok')` 를 돌려 보고(probe) 실패하면
+  `python` 도구를 뺍니다.
+- **네트워크는 격리하지 않습니다.** Node 24 의 권한 모델은 네트워크를 막지 않고, Python 은 Pyodide 의 FFI 로 자기 프로세스의 JavaScript 객체에
+  닿을 수 있습니다. 자식은 Pyodide 가 제공하는 경로를 막아 둡니다: 모듈 hook 으로 Pyodide 가 쓰는 모듈(`node:fs`, `node:path` 등) 외의
+  `import`/`require`(`node:net`/`node:tls` 소켓 계층, `ws`, `node:child_process`, workspace 나 `data:` URL 의 스크립트)를 거절하고,
+  `fetch`/`WebSocket`/`XMLHttpRequest`/`EventSource` 와 `process.getBuiltinModule` 을 지운 뒤 Pyodide 를 읽습니다. 테스트가 이 경로들이 막혔음을
+  확인하지만 **보장이 아니라 최선의 노력**입니다. 네트워크까지 격리해야 하면 `CIRCULUSD_TEST_SANDBOX=circulusd` 를 쓰세요.
+- 테스트(`backend/test/pyodide-python.test.ts`)는 실행·stdout/stderr·종료 코드·traceback·stdin·제한 시간 뒤 재기동·abort·세션별 workspace 유지와
+  삭제·출력 상한·한 줄 복구에 더해 경계마다 하나씩 검사합니다: workspace 밖(다른 세션 workspace 포함) 읽기/쓰기·심볼릭 링크 탈출 실패, 프로세스
+  생성 실패, `js` 에 `process`/`require`/`fetch` 없음, `Function` 생성자 거절, Pyodide 의 소켓·`pyfetch`·`open_url`·`loadPackage(URL)` 이 로컬
+  리스너에 닿지 않음, 메모리·workspace 상한.
+
+### circulusd 샌드박스 (`CIRCULUSD_TEST_SANDBOX=circulusd`)
+
+이 방식에서는 `python` 도구가 circulusd 의 `sandboxd` 안에서 실행됩니다.
 circulusd 의 코드는 그대로 쓰고(수정 없음), 이 저장소는 circulusd 에 아직 없는 **session host + executord 역할**만 채웁니다.
 
 - `harness/sandbox/bin/sandboxd`: circulusd 의 `cmd/sandboxd` 를 그대로 크로스 컴파일한 것 (`corepack pnpm harness:sandbox:build`; `bin/` 은 git 에 들어가지 않음).
@@ -93,7 +142,7 @@ circulusd 의 코드는 그대로 쓰고(수정 없음), 이 저장소는 circul
 ¹ 가져온 하네스의 개발 환경 기록입니다. 현재 호스트의 실행 증거나 production qualification을 뜻하지 않습니다.
 
 어떤 launcher 인지는 기동 로그와 `/v1/capabilities` 의 `execution.python.launcher`, UI 헤더에 항상 드러납니다. 샌드박스를 못 띄우면
-`python` 도구는 **빠집니다**(호스트 실행으로 조용히 대체하지 않음). 격리 없이 호스트 파이썬으로 돌리려면 `CIRCULUSD_TEST_SANDBOX=host` 를
+`python` 도구는 **빠집니다**(호스트 실행이나 Pyodide 로 조용히 대체하지 않음). 격리 없이 호스트 파이썬으로 돌리려면 `CIRCULUSD_TEST_SANDBOX=host` 를
 명시해야 하고, `off` 는 도구를 끕니다.
 
 준비물(WSL2 Ubuntu 기준): util-linux(`unshare`, `setpriv`), `uidmap`(`newuidmap`/`newgidmap`), `/etc/subuid`·`/etc/subgid` 의 사용자 항목,
@@ -115,10 +164,12 @@ CIRCULUSD_TEST_SANDBOX_LIVE=1 CIRCULUSD_TEST_SANDBOX_LAUNCHER=nsjail node --test
 원문 ready token·credential·오류 cause는 출력하지 않습니다.
 
 `CIRCULUSD_TEST_SANDBOX_LIVE=0`은 명시적 비활성화입니다. launcher/distro 선택과 함께 쓰면 설정 오류이며, 알 수 없는 launcher나
-빈 distro도 실패합니다. 이 테스트 설정은 앱의 `CIRCULUSD_TEST_SANDBOX=circulusd|host|off`와 별개입니다.
+빈 distro도 실패합니다. 이 테스트 설정은 앱의 `CIRCULUSD_TEST_SANDBOX=pyodide|circulusd|host|off`와 별개입니다.
 
-도구 자체의 동작: stdout/stderr 만 돌아오고, 기본 30 초 제한(`CIRCULUSD_TEST_PYTHON_TIMEOUT_MS`), 스트림당 16 KiB 로 잘립니다.
-코드는 64 KiB, stdin 은 256 KiB 까지 받습니다(에이전트는 각각 100 KiB·1 MiB 에서 한 번 더 거절하고, 스크립트가 stdin 을 다 읽지 않고
+### 공통 동작
+
+도구 자체의 동작(모든 방식): stdout/stderr 만 돌아오고, 기본 30 초 제한(`CIRCULUSD_TEST_PYTHON_TIMEOUT_MS`), 스트림당 16 KiB 로 잘립니다.
+코드는 64 KiB, stdin 은 256 KiB 까지 받습니다(circulusd 에이전트는 각각 100 KiB·1 MiB 에서 한 번 더 거절하고, 스크립트가 stdin 을 다 읽지 않고
 끝나도 그 출력은 정상적으로 돌아옵니다).
 작은 모델이 코드를 한 줄로 만들며 `\n` 을 문자 그대로 보내 SyntaxError 가 나면 문자열 리터럴 밖의 것만 줄바꿈으로 바꿔 한 번 재실행하고
 결과 앞에 그 사실을 적습니다. mock 모델에서는 ```` ```python ```` 펜스 코드나 `python: print(2**10)` 형태가 이 도구로 라우팅되고,
@@ -128,7 +179,8 @@ UI 는 코드와 전체 출력을 접이식 블록으로 보여 줍니다.
 
 ```bash
 corepack pnpm -r --if-present check                      # 워크스페이스 전체 tsc (하네스 포함)
-corepack pnpm --filter @circulusd/harness-backend test   # 도구·엔진·HTTP/SSE·live gate 단위 테스트; 라이브는 명시 선택 시에만 실행
+corepack pnpm --filter @circulusd/harness-backend test   # 도구·엔진·HTTP/SSE·Pyodide·live gate 단위 테스트; 라이브는 명시 선택 시에만 실행
+node --test harness/backend/test/pyodide-python.test.ts  # Pyodide 런타임과 그 격리 경계만 (실제 Pyodide 를 띄움, 약 30 초)
 node --test harness/backend/test/sandbox-gate.test.ts   # 실제 sandbox 없이 skip/실패/진단 및 missing-binary nonzero 종료 검증
 ```
 
@@ -165,5 +217,5 @@ durable 이벤트에만 `id:` 가 붙고, 재접속 시 `Last-Event-ID` 이후�
   붙이는 양은 모델 context window(응답 여유분과 현재 요청을 뺀 것, 4 자 ≈ 1 토큰으로 계산)에 맞춰 오래된 턴부터 잘라 냅니다.
 - 엔진 자체에는 스텝 상한이 없어서, 도구를 끝없이 부르는 모델은 abort 전까지 돌았을 것입니다. 턴 하나는 도구 호출 50 회, 엔진 스텝
   1000 회를 넘으면 `TOOL_CALL_LIMIT` / `TURN_STEP_LIMIT` 으로 실패 처리됩니다(`backend/src/turn-runner.ts`).
-- `echo`/`now`/`calculator` 는 백엔드 프로세스 안에서 실행됩니다. `python` 은 sandboxd 를 거치지만 dispatch permit 은 이 저장소가 만든 것이고,
+- `echo`/`now`/`calculator` 는 백엔드 프로세스 안에서 실행됩니다. `python` 은 Pyodide 자식 프로세스(기본) 또는 sandboxd 를 거치고, sandboxd 의 dispatch permit 은 이 저장소가 만든 것이며,
   실제 durable 저장소는 관여하지 않으며, 이 프로젝트의 결과는 circulusd `docs/acceptance.md` 의 어떤 §53 항목도 승격하지 않습니다.

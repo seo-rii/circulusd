@@ -9,9 +9,13 @@ import { StringDecoder } from "node:string_decoder";
 import type { ToolContext, ToolDefinition, ToolExecution } from "./tools.ts";
 
 /**
- * The `python` tool. Two executors exist:
+ * The `python` tool. Three executors exist:
+ *   - PyodideExecutor (pyodide/executor.ts): runs the script on Pyodide
+ *     (CPython compiled to WebAssembly) in a Node child process per session
+ *     under Node's permission model. This is the default.
  *   - CirculusdSandboxExecutor (sandbox/executor.ts): runs the script inside
- *     circulusd's sandboxd through SandboxProcessService. This is the default.
+ *     circulusd's sandboxd through SandboxProcessService
+ *     (CIRCULUSD_TEST_SANDBOX=circulusd).
  *   - HostPythonExecutor (below): runs the host interpreter as a child
  *     process with no isolation at all. Opt-in via CIRCULUSD_TEST_SANDBOX=host.
  * The tool itself only shapes the request, applies the one-line-code repair,
@@ -25,7 +29,7 @@ export interface PythonRunRequest {
 }
 
 export interface PythonExecutor {
-  readonly kind: "host" | "circulusd-sandbox";
+  readonly kind: "host" | "circulusd-sandbox" | "pyodide";
   describe(): Record<string, unknown>;
   run(request: PythonRunRequest): Promise<ToolExecution>;
   /** Releases whatever the executor keeps for a session (its workspace, its sandbox). */
@@ -327,11 +331,18 @@ export function createPythonTool(executor: PythonExecutor): ToolDefinition {
   const where =
     executor.kind === "circulusd-sandbox"
       ? "inside an isolated Linux sandbox (circulusd sandboxd): no network, read-only system, a private /workspace"
-      : "on the backend host with no isolation (keep scripts small and non-destructive)";
+      : executor.kind === "pyodide"
+        ? "on Pyodide (CPython compiled to WebAssembly) in a restricted process"
+        : "on the backend host with no isolation (keep scripts small and non-destructive)";
+  const limits =
+    executor.kind === "pyodide"
+      ? "Pyodide cannot start processes (no subprocess or os.system) or threads, has no network access, and cannot install " +
+        "or load packages (no pip, micropip, or native extensions); only the working directory /workspace keeps files between calls. "
+      : "";
   return {
     name: "python",
     description:
-      `Run a Python 3 script ${where} and return what it prints. Only stdout/stderr come back, so print() ` +
+      `Run a Python 3 script ${where} and return what it prints. ${limits}Only stdout/stderr come back, so print() ` +
       "anything you want to see; the value of the last expression is not shown. Write the code with real line breaks, " +
       "not escaped \\n sequences. Standard library only. The working directory persists across calls within the same " +
       "session, so a file written by one call can be read by a later one. " +

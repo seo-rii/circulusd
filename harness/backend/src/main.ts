@@ -8,6 +8,7 @@ import {
   resolvePythonInterpreter,
   type PythonExecutor,
 } from "./python-tool.ts";
+import { PyodideExecutor } from "./pyodide/executor.ts";
 import { CirculusdSandboxExecutor } from "./sandbox/executor.ts";
 import { SANDBOX_LAUNCHER_KINDS, type SandboxLauncherKind } from "./sandbox/launcher.ts";
 import { bindAddressHost, createApp } from "./server.ts";
@@ -31,9 +32,9 @@ for (const entry of allowedHosts) {
   }
 }
 const historyInjection = (process.env.CIRCULUSD_TEST_HISTORY ?? "1") !== "0";
-const sandboxMode = process.env.CIRCULUSD_TEST_SANDBOX ?? "circulusd";
-if (!["circulusd", "host", "off"].includes(sandboxMode)) {
-  console.error(`CIRCULUSD_TEST_SANDBOX must be circulusd, host, or off, got ${sandboxMode}`);
+const sandboxMode = process.env.CIRCULUSD_TEST_SANDBOX ?? "pyodide";
+if (!["pyodide", "circulusd", "host", "off"].includes(sandboxMode)) {
+  console.error(`CIRCULUSD_TEST_SANDBOX must be pyodide, circulusd, host, or off, got ${sandboxMode}`);
   process.exit(2);
 }
 const launcher = (process.env.CIRCULUSD_TEST_SANDBOX_LAUNCHER ?? "auto") as SandboxLauncherKind;
@@ -50,6 +51,8 @@ if (sessionIdle !== undefined && sessionIdle !== "" && !/^(0|\d+(\.\d+)?(ns|us|�
   console.error(`CIRCULUSD_TEST_SANDBOX_SESSION_IDLE must be a Go duration such as 30m, 1h, or 0, got ${sessionIdle}`);
   process.exit(2);
 }
+const pyodideMemoryMb = optionalPositiveInteger("CIRCULUSD_TEST_PYODIDE_MEMORY_MB");
+const workspaceSize = process.env.CIRCULUSD_TEST_SANDBOX_WORKSPACE_SIZE ?? "256m";
 
 let provider;
 try {
@@ -69,7 +72,28 @@ const log = (line: string): void => console.log(`[${new Date().toISOString()}] $
 // leaves the tool out, and host mode must be chosen explicitly.
 let python: PythonExecutor | null = null;
 const pythonNotes: string[] = [];
-if (sandboxMode === "circulusd") {
+if (sandboxMode === "pyodide") {
+  try {
+    const sessionIdleMs = sessionIdle === undefined || sessionIdle === "" ? undefined : goDurationMs(sessionIdle);
+    const workspaceLimitBytes = byteSize(workspaceSize);
+    if (workspaceLimitBytes === null) throw new Error(`CIRCULUSD_TEST_SANDBOX_WORKSPACE_SIZE must be a size such as 256m, got ${workspaceSize}`);
+    python = await PyodideExecutor.start({
+      ...(maxSessions === undefined ? {} : { maxSessions }),
+      ...(sessionIdleMs === undefined ? {} : { sessionIdleMs }),
+      ...(sandboxStartupTimeoutMs === undefined ? {} : { startupTimeoutMs: sandboxStartupTimeoutMs }),
+      ...(pyodideMemoryMb === undefined ? {} : { memoryLimitBytes: pyodideMemoryMb * 1024 * 1024 }),
+      workspaceLimitBytes,
+      log,
+    });
+    pythonNotes.push(
+      "pyodide mode confines files and processes with the Node permission model but does NOT isolate the network; " +
+        "set CIRCULUSD_TEST_SANDBOX=circulusd for an isolating sandbox",
+    );
+  } catch (error) {
+    pythonNotes.push(`pyodide failed to start: ${error instanceof Error ? error.message : String(error)}`);
+    pythonNotes.push("the python tool is DISABLED; check the pyodide package (corepack pnpm install), or set CIRCULUSD_TEST_SANDBOX=circulusd");
+  }
+} else if (sandboxMode === "circulusd") {
   try {
     python = await CirculusdSandboxExecutor.start({
       distro: process.env.CIRCULUSD_TEST_SANDBOX_DISTRO ?? null,
@@ -77,7 +101,7 @@ if (sandboxMode === "circulusd") {
       launcher,
       python: process.env.CIRCULUSD_TEST_SANDBOX_PYTHON ?? "/usr/bin/python3",
       image: process.env.CIRCULUSD_TEST_SANDBOX_IMAGE ?? null,
-      workspaceSize: process.env.CIRCULUSD_TEST_SANDBOX_WORKSPACE_SIZE ?? "256m",
+      workspaceSize,
       ...(maxSessions === undefined ? {} : { maxSessions }),
       ...(sessionIdle === undefined || sessionIdle === "" ? {} : { sessionIdle }),
       ...(sandboxStartupTimeoutMs === undefined ? {} : { startupTimeoutMs: sandboxStartupTimeoutMs }),
@@ -135,6 +159,20 @@ console.log(`  model: ${description.kind} (${description.modelId} via ${descript
 console.log(`  tools: ${tools.map((tool) => tool.name).join(", ")}`);
 if (python === null) {
   console.log("  python: DISABLED");
+} else if (python.kind === "pyodide") {
+  const pyodide = python as PyodideExecutor;
+  const ready = pyodide.ready;
+  const details = pyodide.describe();
+  const sessions = details.sessions as { max: number; idleMs: number };
+  const limits = details.limits as { memoryBytes: number; workspaceBytes: number };
+  console.log(
+    `  python: pyodide ${ready?.pyodide ?? "?"} (Python ${ready?.python ?? "?"}) in a Node permission-model child per session` +
+      ` (load ${ready?.loadMs ?? "?"} ms, probe ${ready?.probeMs ?? "?"} ms), timeout ${PYTHON_TIMEOUT_MS} ms`,
+  );
+  console.log(
+    `          up to ${sessions.max} warm interpreters, idle stop after ${sessions.idleMs === 0 ? "never" : `${sessions.idleMs} ms`}` +
+      `, memory ${limits.memoryBytes / 1024 / 1024} MiB, workspace ${limits.workspaceBytes / 1024 / 1024} MiB, workspaces under ${String(details.workspaces)}`,
+  );
 } else if (python.kind === "circulusd-sandbox") {
   const ready = (python as CirculusdSandboxExecutor).ready;
   console.log(
@@ -172,6 +210,25 @@ const shutdown = (signal: string): void => {
 };
 process.once("SIGINT", () => shutdown("SIGINT"));
 process.once("SIGTERM", () => shutdown("SIGTERM"));
+
+/** Milliseconds of a Go duration string (already validated above), e.g. 1h30m, 45s, 0. */
+function goDurationMs(text: string): number {
+  const units: Record<string, number> = { ns: 1e-6, us: 1e-3, "µs": 1e-3, ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+  let total = 0;
+  for (const match of text.matchAll(/(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)/g)) {
+    total += Number(match[1]) * (units[match[2] as string] as number);
+  }
+  return Math.round(total);
+}
+
+/** Bytes of a size such as 256m, 1g, 512k or 1048576; null when malformed. */
+function byteSize(text: string): number | null {
+  const match = /^(\d+)([kmg]?)$/i.exec(text.trim());
+  if (match === null) return null;
+  const factor = { "": 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[(match[2] as string).toLowerCase()] as number;
+  const value = Number(match[1]) * factor;
+  return value > 0 ? value : null;
+}
 
 function optionalPositiveInteger(name: string): number | undefined {
   const raw = process.env[name]?.trim();

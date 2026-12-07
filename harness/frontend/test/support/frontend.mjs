@@ -58,7 +58,7 @@ export function frontend() {
     },
   };
   const source = readFileSync(new URL("../../app.js", import.meta.url), "utf8");
-  runInNewContext(source + "\nwindow.testApp = { state, ui, newSession, submitPrompt, abortTurn, resumeOrCreate, openEvents, handleEvent };", context);
+  runInNewContext(source + "\nwindow.testApp = { state, ui, newSession, submitPrompt, abortTurn, resumeOrCreate, openEvents, handleEvent, describePython };", context);
   const app = context.window.testApp;
   function respond(request, body, status = 200) {
     request.resolve(new Response(status === 204 ? null : JSON.stringify(body), { status }));
