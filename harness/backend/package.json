@@ -13,7 +13,8 @@
   "dependencies": {
     "@circulusd/pi-runtime": "workspace:*",
     "@circulusd/protocol-types": "workspace:*",
-    "@earendil-works/pi-ai": "0.84.3"
+    "@earendil-works/pi-ai": "0.84.3",
+    "pyodide": "314.0.8"
   },
   "devDependencies": {
     "@types/node": "26.3.0",
