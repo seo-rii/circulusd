@@ -5124,7 +5124,7 @@ release manifest는 bundle의 `release-manifest.json`이며 wire 형식은 `api/
 {
   "schemaVersion": 1,
   "release": {"version": "0.3.0", "status": "candidate", "architectures": ["x86_64"]},
-  "toolchains": {"go": "1.26.9", "node": "24.1.0", "pnpm": "10.30.0", "protoc": "3.21.12", "protocGenGo": "1.36.10", "protocGenConnectGo": "1.19.1"},
+  "toolchains": {"go": "1.26.11", "node": "24.1.0", "pnpm": "10.30.0", "protoc": "3.21.12", "protocGenGo": "1.36.10", "protocGenConnectGo": "1.19.1"},
   "components": [
     {"name": "platformd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/platformd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "platformd.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
     {"name": "agentd", "version": "0.3.0", "commit": "<commit>", "license": "Apache-2.0", "source": "https://source.example.invalid/agentd", "qualification": "conformance-pass", "artifacts": [{"architecture": "x86_64", "name": "agentd.tar.zst", "sha256": "<sha256>", "sizeBytes": 1048576, "signature": {"algorithm": "ed25519", "keyId": "release-root-1", "value": "<signature>"}}]},
