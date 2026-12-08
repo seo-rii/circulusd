@@ -41,6 +41,8 @@ the sessions.
 - [Configure a model provider or enable the Python tool](harness/README.md).
 - [Configure and verify the unkernel ARM64 execution provider](docs/unkernel.md).
 
+For registered WebAssembly CLI tools, see [Run a WASI formatter or converter](docs/reference/wasi-tools.md).
+
 ## Development
 
 Prerequisites are pinned in `.tool-versions`. The root uses one Go module and a pnpm workspace.

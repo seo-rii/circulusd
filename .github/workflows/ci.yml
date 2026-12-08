@@ -50,6 +50,18 @@ jobs:
           fi
       - name: go test -race
         run: go test -race ./...
+      - name: Qualify registered WASI tool execution
+        env:
+          WASMTIME_RELEASE: v48.0.11
+          WASMTIME_SHA256: 662d75719d9619feb70f4b365592c195dc9f62adf9707d4c7f10b0feac938192
+        run: |
+          package="wasmtime-${WASMTIME_RELEASE}-x86_64-linux"
+          download="$RUNNER_TEMP/$package.tar.xz"
+          curl -fsSL --retry 3 --max-time 120 -o "$download" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/$WASMTIME_RELEASE/$package.tar.xz"
+          echo "$WASMTIME_SHA256  $download" | sha256sum -c -
+          tar -xJf "$download" -C "$RUNNER_TEMP" "$package/wasmtime"
+          CIRCULUSD_TEST_WASMTIME="$RUNNER_TEMP/$package/wasmtime" go test -count=1 ./internal/wasitool
 
   node:
     name: Node
