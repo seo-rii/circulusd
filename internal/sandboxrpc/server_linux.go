@@ -608,12 +608,20 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 		processID := deriveProcessID(handler.processKey, message.GetMeta().GetIdempotencyKey(), logicalDigest)
 		deadline := time.Now().Add(time.Duration(message.GetTimeoutMs()) * time.Millisecond)
 		startContext := requestContext
-		if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR {
-			if spawnReceipt.until.Before(deadline) {
-				deadline = spawnReceipt.until
+		if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL || handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR {
+			// A queued launch must still hold both permits when it starts.
+			startDeadline := deadline
+			if spawnReceipt.until.Before(startDeadline) {
+				startDeadline = spawnReceipt.until
+			}
+			if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR {
+				deadline = startDeadline
+			} else if expires := time.UnixMilli(int64(workspace.GetExpiresAtUnixMs())); expires.Before(deadline) {
+				// An unkernel tool may finish after dispatch, while its workspace grant holds.
+				deadline = expires
 			}
 			var cancelStart context.CancelFunc
-			startContext, cancelStart = context.WithDeadline(requestContext, deadline)
+			startContext, cancelStart = context.WithDeadline(requestContext, startDeadline)
 			defer cancelStart()
 		}
 		result, spawnError := handler.supervisor.Spawn(startContext, sandboxd.SpawnRequest{

@@ -47,12 +47,13 @@ type Provider struct {
 }
 
 type slot struct {
-	id        uint64
-	key       executor.CacheKey
-	fence     executor.LaunchFence
-	authority executor.LaunchAuthority
-	starting  *launchAttempt
-	record    *record
+	id                uint64
+	key               executor.CacheKey
+	fence             executor.LaunchFence
+	authority         executor.LaunchAuthority
+	replaceProjection bool // a newer authority requires fresh bytes before this slot is reusable
+	starting          *launchAttempt
+	record            *record
 }
 
 type launchAttempt struct {
@@ -183,11 +184,24 @@ func (p *Provider) ensure(ctx context.Context, req executor.EnsureRequest, archi
 		if fence.Generation() != s.fence.Generation() {
 			s.authority = req.Spec.LaunchAuthority
 			s.fence = fence
-			if r := s.record; r != nil {
-				r.spec.LaunchAuthority = s.authority
-				r.cancel()
-				r.operations, r.cancel = context.WithCancel(context.Background())
+			if archive != nil {
+				s.replaceProjection = true
 			}
+			if r := s.record; r != nil {
+				if s.replaceProjection {
+					// Revoke old operations and their guest processes before a new
+					// projection or authority can publish anything for this slot.
+					p.beginStop(r)
+				} else {
+					r.spec.LaunchAuthority = s.authority
+					r.cancel()
+					r.operations, r.cancel = context.WithCancel(context.Background())
+				}
+			}
+		}
+		if s.replaceProjection && archive == nil {
+			p.mu.Unlock()
+			return result, fmt.Errorf("%w: a fresh workspace projection is required", executor.ErrInvalidSpec)
 		}
 		if s.starting != nil {
 			attempt := s.starting
@@ -203,6 +217,14 @@ func (p *Provider) ensure(ctx context.Context, req executor.EnsureRequest, archi
 			continue
 		}
 		if r := s.record; r != nil && r.state != executor.LifecycleDestroyed {
+			if s.replaceProjection {
+				p.mu.Unlock()
+				err := p.DestroyAuthorized(ctx, r.handle, req.Spec.LaunchAuthority)
+				if err != nil && !errors.Is(err, executor.ErrStaleHandle) {
+					return result, err
+				}
+				continue
+			}
 			stateErr := p.ready(r)
 			if stateErr == nil && archive != nil {
 				stateErr = fmt.Errorf("%w: an existing guest already owns this workspace projection", executor.ErrInvalidSpec)
@@ -258,7 +280,7 @@ func (p *Provider) ensure(ctx context.Context, req executor.EnsureRequest, archi
 		p.mu.Lock()
 		// A fresh projection is supplied by this exact authority. Never publish
 		// its bytes on behalf of a newer authority that fenced the launch.
-		if archive != nil && !s.fence.Authorizes(req.Spec.LaunchAuthority) {
+		if (archive != nil || s.replaceProjection) && !s.fence.Authorizes(req.Spec.LaunchAuthority) {
 			err = errors.Join(err, executor.ErrStaleAuthority)
 		}
 		if err != nil {
@@ -274,6 +296,7 @@ func (p *Provider) ensure(ctx context.Context, req executor.EnsureRequest, archi
 			operations, cancel := context.WithCancel(context.Background())
 			r := &record{handle: handle, spec: spec, instance: vm, done: vm.done, state: executor.LifecycleReady, operations: operations, cancel: cancel}
 			s.record = r
+			s.replaceProjection = false
 			r.lifetime = time.AfterFunc(time.Until(deadline), func() { _ = p.Stop(context.Background(), handle) })
 			p.armIdle(r)
 			go p.monitor(r)
