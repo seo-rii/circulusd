@@ -858,6 +858,14 @@ def validate_json_schemas() -> None:
                     "hostKernelShared": True,
                     "features": [],
                 },
+                "kata": {
+                    "status": {
+                        "availability": "unavailable",
+                        "reason": "No qualified Kata RuntimeClass configured",
+                    },
+                    "hostKernelShared": False,
+                    "features": [],
+                },
                 "firecracker": {
                     "status": {
                         "availability": "unavailable",

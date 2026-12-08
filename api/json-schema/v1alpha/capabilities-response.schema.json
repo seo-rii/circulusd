@@ -72,6 +72,9 @@
         },
         "firecracker": {
           "$ref": "#/$defs/backendCapability"
+        },
+        "kata": {
+          "$ref": "#/$defs/backendCapability"
         }
       }
     },
@@ -130,6 +133,9 @@
               },
               "firecracker": {
                 "$ref": "#/$defs/resourceLimits"
+              },
+              "kata": {
+                "$ref": "#/$defs/resourceLimits"
               }
             }
           }
@@ -173,7 +179,7 @@
     },
     "backend": {
       "type": "string",
-      "enum": ["nsjail", "docker", "firecracker"]
+      "enum": ["nsjail", "docker", "firecracker", "kata"]
     },
     "status": {
       "type": "object",
