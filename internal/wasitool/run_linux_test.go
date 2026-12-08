@@ -168,6 +168,40 @@ func TestCancellationDuringFileCopyKeepsExistingWorkspaceOutput(t *testing.T) {
 	}
 }
 
+func TestInstalledRegistryRequiresProtectedDirectories(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(root, "config")
+	if err := os.Mkdir(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	save(t, filepath.Join(parent, "tools.json"), []byte("{}"))
+	open := func(path string) error {
+		f, _, err := openImageRegistry(t.Context(), root, path, uint32(os.Geteuid()))
+		if f != nil {
+			f.Close()
+		}
+		return err
+	}
+	if err := open("config/tools.json"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(parent, filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := open("alias/tools.json"); err == nil {
+		t.Fatal("followed registry directory symlink")
+	}
+	if err := os.Chmod(parent, 0770); err != nil {
+		t.Fatal(err)
+	}
+	if err := open("config/tools.json"); err == nil {
+		t.Fatal("accepted group-writable registry parent")
+	}
+}
+
 func TestOutputBudgetIsShared(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)

@@ -30,7 +30,7 @@ Each name starts with a lowercase ASCII letter and may contain lowercase letters
 
 ## Expose one command to sandboxd
 
-Package the registry at `/etc/circulusd/wasi-tools.json` as a root-owned file in the sealed execution image. Install the runner and an executable link for each permitted module, for example `/usr/libexec/circulusd/wasi-command-format` pointing to `/usr/libexec/circulusd/wasi-tool`. Add only the per-tool link to the image's existing `sandboxd` command manifest.
+Package the registry at `/etc/circulusd/wasi-tools.json` as a root-owned file in the sealed execution image. Installed aliases require every directory from `/` through `/etc/circulusd` to be root-owned, free of symlinks, and protected against group and other writes. Install the runner and an executable link for each permitted module, for example `/usr/libexec/circulusd/wasi-command-format` pointing to `/usr/libexec/circulusd/wasi-tool`. Add only the per-tool link to the image's existing `sandboxd` command manifest.
 
 ```json
 {"schemaVersion":1,"commands":[{"name":"format","path":"/usr/libexec/circulusd/wasi-command-format"}]}

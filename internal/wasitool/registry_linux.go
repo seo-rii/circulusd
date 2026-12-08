@@ -49,7 +49,12 @@ func openRegular(path string, limit int64) (*os.File, unix.Stat_t, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, st, errors.New("expected a canonical absolute file path")
 	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	return openRegularAt(unix.AT_FDCWD, path, limit)
+}
+
+func openRegularAt(dir int, path string, limit int64) (*os.File, unix.Stat_t, error) {
+	var st unix.Stat_t
+	fd, err := unix.Openat(dir, path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, st, err
 	}
@@ -59,6 +64,43 @@ func openRegular(path string, limit int64) (*os.File, unix.Stat_t, error) {
 		return nil, st, errors.New("invalid file type or size")
 	}
 	return f, st, nil
+}
+
+// Open each directory by its verified parent's descriptor. Installed aliases
+// authorize one image-owned registry; no parent may redirect its pathname.
+func openImageRegistry(ctx context.Context, root, relative string, owner uint32) (*os.File, unix.Stat_t, error) {
+	var st unix.Stat_t
+	if !filepath.IsLocal(relative) || filepath.Clean(relative) != relative || relative == "." {
+		return nil, st, errors.New("invalid image registry pathname")
+	}
+	flags := unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	dir, err := unix.Open(root, flags, 0)
+	if err != nil {
+		return nil, st, err
+	}
+	defer func() { _ = unix.Close(dir) }()
+	components := strings.Split(relative, "/")
+	for i, part := range components {
+		if err := context.Cause(ctx); err != nil {
+			return nil, st, err
+		}
+		if err := unix.Fstat(dir, &st); err != nil {
+			return nil, st, err
+		}
+		if st.Uid != owner || st.Mode&0022 != 0 {
+			return nil, st, errors.New("unsafe image registry directory ownership or permissions")
+		}
+		if i == len(components)-1 {
+			return openRegularAt(dir, part, 1<<20)
+		}
+		next, err := unix.Openat(dir, part, flags, 0)
+		if err != nil {
+			return nil, st, err
+		}
+		_ = unix.Close(dir)
+		dir = next
+	}
+	return nil, st, errors.New("missing image registry name")
 }
 
 func validArtifact(a artifact) bool {
@@ -72,7 +114,17 @@ func loadRegistry(ctx context.Context, path, name string, installed bool) (artif
 	if err := context.Cause(ctx); err != nil {
 		return fail(err)
 	}
-	f, st, err := openRegular(path, 1<<20)
+	var f *os.File
+	var st unix.Stat_t
+	var err error
+	if installed {
+		if path != InstalledRegistry {
+			return fail(errors.New("invalid installed WASI registry path"))
+		}
+		f, st, err = openImageRegistry(ctx, "/", strings.TrimPrefix(InstalledRegistry, "/"), 0)
+	} else {
+		f, st, err = openRegular(path, 1<<20)
+	}
 	if err != nil {
 		return fail(err)
 	}
