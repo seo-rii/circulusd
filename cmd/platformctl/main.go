@@ -34,6 +34,7 @@ import (
 	v1 "github.com/hancomac/circulusd/api/generated/circulus/v1alpha"
 	"github.com/hancomac/circulusd/internal/config"
 	"github.com/hancomac/circulusd/internal/conformance"
+	guestprobe "github.com/hancomac/circulusd/internal/conformance/unkernel"
 	"github.com/hancomac/circulusd/internal/controlrpc"
 	"github.com/hancomac/circulusd/internal/doctor"
 	"github.com/hancomac/circulusd/internal/doctoruds"
@@ -55,6 +56,7 @@ const (
 )
 
 type configurationSnapshot struct {
+	unkernel      config.UnkernelConfiguration
 	dataDirectory string
 	backends      []config.Backend
 }
@@ -334,6 +336,7 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 	configurationPath := flags.String("config", defaultConfigurationPath, "absolute platform configuration path")
 	releasePath := flags.String("release-manifest", defaultReleasePath, "absolute release manifest path")
 	releaseRootsPath := flags.String("release-trust-roots", defaultReleaseRootsPath, "absolute offline release trust-root path")
+	guestProfile := flags.String("unkernel-profile", "", "private JSON profile for a live unkernel.execution guest probe")
 	profileName := flags.String("profile", string(config.InstallProfileFull), "install profile")
 	platformdSocket := flags.String("platformd-socket", defaultPlatformdSocket, "canonical absolute platformd control socket path")
 	agentdSocket := flags.String("agentd-socket", defaultAgentdSocket, "canonical absolute agentd control socket path")
@@ -386,6 +389,7 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 		config.InstallProfileDocker,
 		config.InstallProfileFull,
 		config.InstallProfileFirecracker,
+		config.InstallProfileUnkernel,
 		config.InstallProfileDevelopment:
 	default:
 		if dependencies.stderr != nil {
@@ -480,6 +484,27 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 	probes = append(probes, hostProbes...)
 	probes = append(probes, releaseProbe)
 	probes = append(probes, udsProbe)
+	if *guestProfile != "" {
+		settings := configuration.unkernel
+		cfg, err := guestprobe.LoadProfile(*guestProfile)
+		if err != nil || !settings.Enabled || cfg.NodeBinary != settings.NodeBinary || cfg.LauncherPath != settings.LauncherPath ||
+			cfg.RunDir != settings.RuntimeDirectory || cfg.KernelPath != settings.KernelPath || cfg.RootfsPath != settings.RootfsPath ||
+			cfg.SandboxdPath != settings.SandboxdPath || cfg.CommandManifestPath != settings.CommandManifestPath || cfg.MemoryMiB != settings.MemoryMiB {
+			fmt.Fprintln(dependencies.stderr, "platformctl: unkernel probe must match the enabled executor configuration")
+			return 1
+		}
+		probes = append(probes, doctor.Probe{Component: "unkernel.execution", Run: func(ctx context.Context) conformance.Result {
+			result := conformance.Result{Component: "unkernel.execution", Status: conformance.Pass, Evidence: conformance.Evidence{
+				Class: conformance.EvidenceClassExternal, BinaryDigest: cfg.SandboxdDigest, EnvironmentDigest: cfg.EnvironmentDigest,
+				ArtifactReferences: []conformance.ArtifactReference{{Name: "kernel", Digest: cfg.KernelDigest}, {Name: "rootfs", Digest: cfg.RootfsDigest}, {Name: "command-manifest", Digest: cfg.CommandManifestDigest}},
+			}}
+			if err := guestprobe.Check(ctx, cfg); err != nil {
+				result.Status = conformance.Fail
+				result.Reason = "unkernel guest execution or workspace check failed"
+			}
+			return result
+		}})
+	}
 	probes = append(probes, dependencies.additionalProbes...)
 	report, err := doctor.Run(ctx, doctor.Plan{
 		RunID:              runID,
@@ -534,6 +559,7 @@ func defaultDependencies() commandDependencies {
 				return configurationSnapshot{}, "", err
 			}
 			return configurationSnapshot{
+				unkernel:      configuration.Executors.Unkernel,
 				dataDirectory: configuration.Server.DataDirectory,
 				backends:      append([]config.Backend(nil), configuration.Execution.AllowedBackends...),
 			}, "sha256:" + hex.EncodeToString(hasher.Sum(nil)), nil

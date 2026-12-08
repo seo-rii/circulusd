@@ -155,7 +155,7 @@ Native process는 Pi Worker 내부에서 직접 실행하지 않는다. 모든 n
 | Pi Worker 역할 | 재생성 가능한 실행 캐시 |
 | Workspace authoritative state | celld의 Workspace DO + content-addressed blob store |
 | Sandbox filesystem | Workspace DO의 일시적인 projection |
-| Native execution | NsJail, Docker 또는 Firecracker |
+| Native execution | NsJail, Docker, Firecracker 또는 unkernel |
 | 기본 reference backend | Docker; lightweight profile에서는 NsJail |
 | 강화된 native backend | Firecracker |
 | Native package resolution | extension 요구사항 합집합을 `ExecutionEnvironmentRevision`으로 resolve |
@@ -201,7 +201,7 @@ Pi AgentEngine
 2. 세션별 Pi 및 lifecycle hook 완전 분리
 3. 사용자별 시스템 프롬프트와 모델 설정
 4. 파일을 영속적으로 관리하는 workspace
-5. NsJail, Docker, Firecracker 중 native 실행 환경 선택
+5. NsJail, Docker, Firecracker, unkernel 중 native 실행 환경 선택
 6. Python, Node.js, LibreOffice, ffmpeg 등 native binary 실행
 7. local stdio MCP와 LAN Streamable HTTP MCP 연결
 8. 사용자별 권한, 리소스 제한, 네트워크 정책
@@ -281,7 +281,7 @@ Pi AgentEngine
 | AgentEngine | Session DO의 durable state를 입력으로 받아 Pi step을 실행하는 adapter 경계 |
 | Pi Worker | 세션별로 생성되는 Dynamic Worker |
 | Agent Placement | Pi Worker가 배치되는 workerd process 및 optional outer sandbox 정책 |
-| Execution Backend | native process를 실행하는 `nsjail`, `docker`, `firecracker` provider |
+| Execution Backend | native process를 실행하는 `nsjail`, `docker`, `firecracker`, `unkernel` provider |
 | Execution Environment Revision | 여러 extension의 native package 요구를 합성한 immutable toolchain 환경 |
 | Sandbox | native binary 또는 고위험 workerd를 격리하는 실행 환경 |
 | sandboxd | sandbox 내부에서 process lifecycle과 workspace projection을 중개하는 최소 공통 agent |
@@ -1391,7 +1391,7 @@ interface UserState {
   tenantId: string;
 
   defaultExtensions: ExtensionSelection[];
-  defaultExecutionBackend: "nsjail" | "docker" | "firecracker";
+  defaultExecutionBackend: "nsjail" | "docker" | "firecracker" | "unkernel";
   preferredAgentIsolation?: AgentIsolationPolicy;
 
   modelConfiguration: ModelConfiguration;
@@ -1414,7 +1414,7 @@ interface SessionState {
   workspaceId: string;
 
   runtime: RuntimePointer;
-  executionBackend: "nsjail" | "docker" | "firecracker";
+  executionBackend: "nsjail" | "docker" | "firecracker" | "unkernel";
   executionEnvironmentRevision: string;
   agentIsolation: AgentIsolationPolicy;
 
@@ -2109,7 +2109,7 @@ interface WorkspaceWriteLease {
   effectId: string;
   sessionId: string;
   sandboxId: string;
-  backend: "nsjail" | "docker" | "firecracker";
+  backend: "nsjail" | "docker" | "firecracker" | "unkernel";
   baseRevision: number;
 
   leaseGeneration: number;
@@ -2283,6 +2283,7 @@ manifest의 `permissions.workspace.write: false`가 이 경로의 선언적 근�
 - `nsjail`
 - `docker`
 - `firecracker`
+- `unkernel`
 
 UI 권장 표시:
 
@@ -2291,6 +2292,7 @@ UI 권장 표시:
 ○ NsJail       — Lightweight / host kernel 공유
 ○ Docker       — Container / host kernel 공유
 ○ Firecracker  — MicroVM / guest kernel
+○ unkernel     — WebAssembly Linux / ARM64 guest
 ```
 
 ### 19.1 Backend 특성
@@ -2307,6 +2309,8 @@ UI 권장 표시:
 | 권장 용도 | curated short/medium native tool, 저지연 | 범용 toolchain, OCI 호환 | hostile/high-risk native code |
 
 NsJail이 항상 Docker보다 안전하거나 항상 약하다고 가정하지 않는다. 둘 다 shared-kernel class이며 실제 보안 강도는 namespace, mount, UID mapping, seccomp, cgroup, network policy에 따라 달라진다.
+
+unkernel은 Node 프로세스에서 WebAssembly Linux 커널을 구동하며 AArch64 게스트 바이너리를 실행한다. 별도의 게스트 커널이 있고 하드웨어 `microvm` 최소 격리 정책에서는 선택할 수 없다. 프로토콜의 backend 값은 16이다. 초기 프로필은 vCPU 1개, 오프라인 실행, `proxy-only` secret 정책, `materialized-manifest` workspace projection을 지원한다. 서버는 SDK와 이미지, sandboxd, 명령 manifest를 사전 배치한다. 게스트 RAM 상한은 호스트 Node 프로세스의 RSS 상한과 별도로 적용한다.
 
 ### 19.2 선택 범위
 
@@ -2382,6 +2386,12 @@ interface ExecutionEnvironmentRevision {
 
     docker?: {
       imageDigest: string;
+    };
+
+    unkernel?: {
+      kernelDigest: string;
+      rootfsDigest: string;
+      commandManifestDigest: string;
     };
 
     firecracker?: {
@@ -2494,7 +2504,7 @@ exec = spawn → optional writeStdin → closeStdin → wait
 interface SandboxSpec {
   launchAuthority: OpaqueSandboxAuthority;
 
-  backend: "nsjail" | "docker" | "firecracker";
+  backend: "nsjail" | "docker" | "firecracker" | "unkernel";
   executionEnvironmentDigest: string;
 
   resourceProfile: string;
@@ -2557,7 +2567,7 @@ issuer, signing-key generation/revocation을 cryptographically 검증하지 않�
 
 backend와 execution-environment digest는 trusted launcher가 `sandboxd` 시작 인자로 주며
 server handler가 listener 생성 전에 immutable copy로 보관한다. 허용 backend는 `nsjail`,
-`docker`, `firecracker`뿐이고 environment digest는 lowercase canonical
+`docker`, `firecracker`, `unkernel`이고 environment digest는 lowercase canonical
 `sha256:<64-hex>`여야 한다. 이 결속은 같은 sandbox ID/generation을 다른 backend나 image로
 혼동하는 것을 막지만, handshake nonce proof가 backend binary나 image bytes를 attest한다는
 뜻은 아니다. signed release와 실제 backend/environment qualification은 별도 gate다.
@@ -4589,7 +4599,7 @@ NsJail jail, Docker container, Firecracker guest 안에서 동일한 작은 bina
   (둘은 설치 layout 기본값을 사용할 수 있음)
 - non-root canonical `--command-manifest-owner-uid`
 - canonical `--sandbox-id`와 positive `--generation`
-- `--backend=nsjail|docker|firecracker`
+- `--backend=nsjail|docker|firecracker|unkernel`
 - canonical `--execution-environment-digest=sha256:<64-lowercase-hex>`
 - `--protocol-version=1`과 하나 이상의 `--allow-client-uid`
 - FD 3의 one-use 32-byte named-pipe launch nonce
@@ -5668,7 +5678,7 @@ parser가 하나의 값만 받는 항목. 이 값들은 선택지가 아니라 �
 - `state`의 credential, evidence, trust-roots 파일은 `server.dataDirectory` 또는 그 하위에 둘 수 없다. data directory는 daemon이 쓰고 sandbox에 projection되는 tree를 담는다.
 - `resourceProfiles`와 `agentShardProfiles`는 각각 1개 이상이다. `policy.users.defaultMaximumResourceProfile`은 정의된 resource profile을 가리킨다. `policy.extensions.<id>.minimumResourceProfile`은 정의된 profile이어야 하며 모든 항목이 기본 최대 profile 이하여야 한다.
 - `models.default`는 `models.endpoints`의 key여야 한다.
-- 설치 profile은 활성 backend 집합을 고정한다. `lightweight`는 nsjail만, `docker`는 docker만, `firecracker`는 firecracker만 활성이고 각자가 default backend다. `full`은 default backend가 `docker` 또는 `nsjail`이며, `strictInstall: true`이면 세 backend가 모두 활성이어야 한다. `development`는 nsjail 또는 docker가 활성이고 firecracker는 비활성이다. 위 예시는 `full` profile이다.
+- 설치 profile은 활성 backend 집합을 고정한다. `lightweight`는 nsjail만, `docker`는 docker만, `firecracker`는 firecracker만, `unkernel`은 unkernel만 활성이고 각자가 default backend다. `full`은 default backend가 `docker` 또는 `nsjail`이며, `strictInstall: true`이면 세 backend가 모두 활성이어야 한다. `development`는 nsjail, docker, unkernel 중 하나 이상이 활성이고 firecracker는 비활성이다. 위 예시는 `full` profile이다.
 
 이 schema에 없는 key는 거부된다. 본문에서 언급하지만 설정 schema에 아직 없는 key(예: `sessions.concurrentTurnPolicy`, §34.1)와 값(예: `execution.sandboxScope: workspace`, §25; `workspace.projectionMode: fuse-experimental`, §17.7)은 예약이다.
 
@@ -7095,7 +7105,7 @@ Agent Isolation은 기본적으로 admin/Registry policy가 자동 결정하고 
 38. celld state plane은 §15.8의 내구성 계약을 충족해야 하며, upgrade마다 재검증한다.
 ```
 
-이 구조를 기준으로 일반 session은 저비용 workerd isolate로 높은 밀도로 실행하고, native 작업은 NsJail/Docker/Firecracker 중 명시적으로 선택할 수 있다. Workspace와 turn state는 backend/process lifetime과 분리되어 있으므로 향후 browser, CUA, document generator, custom binary를 추가할 때도 core durable state model을 유지할 수 있다.
+이 구조를 기준으로 일반 session은 저비용 workerd isolate로 높은 밀도로 실행하고, native 작업은 NsJail/Docker/Firecracker/unkernel 중 명시적으로 선택할 수 있다. Workspace와 turn state는 backend/process lifetime과 분리되어 있으므로 향후 browser, CUA, document generator, custom binary를 추가할 때도 core durable state model을 유지할 수 있다.
 
 
 

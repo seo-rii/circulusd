@@ -14,7 +14,7 @@ func TestNonceProofVector(t *testing.T) {
 	nonce := bytes.Repeat([]byte{0x5a}, 32)
 	sandboxID := []byte("sandbox_ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 	proof := hex.EncodeToString(nonceProof(nonce, sandboxID, 1, v1.ProtocolPeer_PROTOCOL_PEER_SANDBOXD))
-	if proof != "e5031f826862f15e62835970bf8bd757b6e837675f70dc3f8050a82b683f8f5c" {
+	if proof != "f7e4a49169cdf7b2e5cc286468706b2985981b1c327a2d265e3b03799e73424d" {
 		t.Fatalf("nonce proof = %s", proof)
 	}
 }

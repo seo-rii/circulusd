@@ -199,7 +199,7 @@ func (configuration Configuration) Validate() error {
 	}
 	seenBackends := make(map[Backend]struct{}, len(configuration.Execution.AllowedBackends))
 	for _, backend := range configuration.Execution.AllowedBackends {
-		if backend != BackendNsJail && backend != BackendDocker && backend != BackendFirecracker {
+		if backend != BackendNsJail && backend != BackendDocker && backend != BackendFirecracker && backend != BackendUnkernel {
 			return fmt.Errorf("%w: unknown execution backend", ErrInvalidConfiguration)
 		}
 		if _, duplicate := seenBackends[backend]; duplicate {
@@ -214,6 +214,8 @@ func (configuration Configuration) Validate() error {
 			enabled = configuration.Executors.Docker.Enabled
 		case BackendFirecracker:
 			enabled = configuration.Executors.Firecracker.Enabled
+		case BackendUnkernel:
+			enabled = configuration.Executors.Unkernel.Enabled
 		}
 		if !enabled {
 			return fmt.Errorf("%w: allowed execution backend is disabled", ErrInvalidConfiguration)
@@ -222,9 +224,11 @@ func (configuration Configuration) Validate() error {
 	_, nsJailAllowed := seenBackends[BackendNsJail]
 	_, dockerAllowed := seenBackends[BackendDocker]
 	_, firecrackerAllowed := seenBackends[BackendFirecracker]
+	_, unkernelAllowed := seenBackends[BackendUnkernel]
 	if configuration.Executors.NsJail.Enabled != nsJailAllowed ||
 		configuration.Executors.Docker.Enabled != dockerAllowed ||
-		configuration.Executors.Firecracker.Enabled != firecrackerAllowed {
+		configuration.Executors.Firecracker.Enabled != firecrackerAllowed ||
+		configuration.Executors.Unkernel.Enabled != unkernelAllowed {
 		return fmt.Errorf("%w: execution backend enablement", ErrInvalidConfiguration)
 	}
 	if _, allowed := seenBackends[configuration.Execution.DefaultBackend]; !allowed {
@@ -255,6 +259,19 @@ func (configuration Configuration) Validate() error {
 		((configuration.Executors.Docker.Mode != "system" && configuration.Executors.Docker.Mode != "rootless") ||
 			configuration.Executors.Docker.Socket.scheme != "unix") {
 		return fmt.Errorf("%w: docker executor", ErrInvalidConfiguration)
+	}
+	if u := configuration.Executors.Unkernel; u.Enabled {
+		for _, path := range []string{u.NodeBinary, u.LauncherPath, u.RuntimeDirectory, u.KernelPath, u.RootfsPath, u.SandboxdPath, u.CommandManifestPath} {
+			if !validNonRootPath(path) {
+				return fmt.Errorf("%w: unkernel requires absolute asset, launcher and runtime paths", ErrInvalidConfiguration)
+			}
+		}
+		if u.MaxSandboxes > 64 {
+			return fmt.Errorf("%w: unkernel sandbox capacity", ErrInvalidConfiguration)
+		}
+		if u.MemoryMiB < 128 || u.MemoryMiB > 512 {
+			return fmt.Errorf("%w: unkernel guest memory", ErrInvalidConfiguration)
+		}
 	}
 	if configuration.Executors.Firecracker.Enabled &&
 		(!validNonRootPath(configuration.Executors.Firecracker.FirecrackerBinary) ||
@@ -380,21 +397,24 @@ func (configuration Configuration) ValidateForProfile(profile InstallProfile) er
 	nsJailEnabled := configuration.Executors.NsJail.Enabled
 	dockerEnabled := configuration.Executors.Docker.Enabled
 	firecrackerEnabled := configuration.Executors.Firecracker.Enabled
+	unkernelEnabled := configuration.Executors.Unkernel.Enabled
 	defaultBackend := configuration.Execution.DefaultBackend
 	valid := false
 	switch profile {
 	case InstallProfileLightweight:
-		valid = nsJailEnabled && !dockerEnabled && !firecrackerEnabled && defaultBackend == BackendNsJail
+		valid = nsJailEnabled && !dockerEnabled && !firecrackerEnabled && !unkernelEnabled && defaultBackend == BackendNsJail
 	case InstallProfileDocker:
-		valid = !nsJailEnabled && dockerEnabled && !firecrackerEnabled && defaultBackend == BackendDocker
+		valid = !nsJailEnabled && dockerEnabled && !firecrackerEnabled && !unkernelEnabled && defaultBackend == BackendDocker
 	case InstallProfileFirecracker:
-		valid = !nsJailEnabled && !dockerEnabled && firecrackerEnabled && defaultBackend == BackendFirecracker
+		valid = !nsJailEnabled && !dockerEnabled && firecrackerEnabled && !unkernelEnabled && defaultBackend == BackendFirecracker
+	case InstallProfileUnkernel:
+		valid = unkernelEnabled && len(configuration.Execution.AllowedBackends) == 1 && defaultBackend == BackendUnkernel
 	case InstallProfileFull:
 		validDefault := defaultBackend == BackendDocker || defaultBackend == BackendNsJail
 		valid = validDefault && (!configuration.StrictInstall ||
 			(nsJailEnabled && dockerEnabled && firecrackerEnabled))
 	case InstallProfileDevelopment:
-		valid = (nsJailEnabled || dockerEnabled) && !firecrackerEnabled
+		valid = (nsJailEnabled || dockerEnabled || unkernelEnabled) && !firecrackerEnabled
 	}
 	if !valid {
 		return fmt.Errorf("%w: %s", ErrInstallProfileMismatch, profile)

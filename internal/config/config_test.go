@@ -799,3 +799,38 @@ func TestParseAcceptsCrossFieldBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestUnkernelOnlyProfile(t *testing.T) {
+	configuration, err := config.Parse(strings.NewReader(validConfiguration))
+	if err != nil {
+		t.Fatal(err)
+	}
+	configuration.Execution.AllowedBackends = []config.Backend{config.BackendUnkernel}
+	configuration.Execution.DefaultBackend = config.BackendUnkernel
+	configuration.Executors.NsJail.Enabled = false
+	configuration.Executors.Docker.Enabled = false
+	configuration.Executors.Firecracker.Enabled = false
+	configuration.Executors.Unkernel = config.UnkernelConfiguration{
+		Enabled: true, NodeBinary: "/usr/bin/node", LauncherPath: "/opt/unkernel/launch.mjs", RuntimeDirectory: "/run/unkernel",
+		KernelPath: "/opt/images/kernel.wasm", RootfsPath: "/opt/images/guest.erofs", SandboxdPath: "/opt/images/sandboxd",
+		CommandManifestPath: "/opt/images/commands.json", MemoryMiB: 256,
+	}
+	if err := configuration.ValidateForProfile(config.InstallProfileUnkernel); err != nil {
+		t.Fatal(err)
+	}
+	if err := configuration.ValidateForProfile(config.InstallProfileLightweight); !errors.Is(err, config.ErrInstallProfileMismatch) {
+		t.Fatalf("lightweight profile: %v", err)
+	}
+	for _, mutate := range []func(*config.UnkernelConfiguration){
+		func(c *config.UnkernelConfiguration) { c.Enabled = false },
+		func(c *config.UnkernelConfiguration) { c.KernelPath = "relative" },
+		func(c *config.UnkernelConfiguration) { c.CommandManifestPath = "" },
+		func(c *config.UnkernelConfiguration) { c.MemoryMiB = 513 },
+	} {
+		bad := configuration
+		mutate(&bad.Executors.Unkernel)
+		if err := bad.Validate(); !errors.Is(err, config.ErrInvalidConfiguration) {
+			t.Fatalf("configuration %+v accepted: %v", bad.Executors.Unkernel, err)
+		}
+	}
+}

@@ -858,6 +858,14 @@ def validate_json_schemas() -> None:
                     "hostKernelShared": True,
                     "features": [],
                 },
+                "unkernel": {
+                    "status": {
+                        "availability": "unavailable",
+                        "reason": "No pinned aarch64 guest environment configured",
+                    },
+                    "hostKernelShared": False,
+                    "features": [],
+                },
                 "firecracker": {
                     "status": {
                         "availability": "unavailable",

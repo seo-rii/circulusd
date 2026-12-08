@@ -408,3 +408,52 @@ func id(t *testing.T, kind identity.Kind, fill byte) identity.ID {
 	}
 	return value
 }
+
+func newUnkernelFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	f.policy.Backend = executor.BackendUnkernel
+	f.policy.Architecture = environment.ArchitectureAArch64
+	f.policy.AllowedBackends = []executor.Backend{executor.BackendUnkernel}
+	f.policy.HostCapabilities = []executor.Capability{{Backend: executor.BackendUnkernel, Available: true}}
+	f.environment.Architecture = environment.ArchitectureAArch64
+	f.environment.Artifacts = environment.BackendArtifacts{Unkernel: &environment.UnkernelArtifact{
+		KernelDigest: digest('1'), RootfsDigest: digest('2'), CommandManifestDigest: digest('3'),
+	}}
+	f.redigest(t)
+	for i := range f.records {
+		f.records[i].Revision.SupportedBackends = []environment.Backend{environment.BackendUnkernel}
+		f.records[i].Assessment.AllowedExecutionBackends = []environment.Backend{environment.BackendUnkernel}
+		f.sign(t, i)
+	}
+	return f
+}
+
+func TestUnkernelPlanRequiresSignedAarch64Environment(t *testing.T) {
+	f := newUnkernelFixture(t)
+	planner, err := sessionplan.New(f.registry(t), f.policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planner.Plan(context.Background(), f.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := plan.EnsureRequest()
+	if err != nil || req.Spec.Backend != executor.BackendUnkernel || plan.SessionBinding().Backend != executor.BackendUnkernel ||
+		plan.RuntimeRevision().Backend != environment.BackendUnkernel || req.Spec.EnvironmentDigest != f.environment.Digest {
+		t.Fatalf("invalid unkernel plan: %+v, %v", req, err)
+	}
+	env := plan.Environment()
+	env.Artifacts.Unkernel.CommandManifestDigest = digest('8')
+	if plan.Environment().Artifacts.Unkernel.CommandManifestDigest != digest('3') {
+		t.Fatal("caller mutated pinned plan artifact")
+	}
+	if changed, err := environment.DigestRevision(env); err != nil || changed == f.environment.Digest {
+		t.Fatalf("command manifest digest was not bound: %v", err)
+	}
+	env.Architecture = environment.ArchitectureX8664
+	if _, err := environment.DigestRevision(env); err == nil {
+		t.Fatal("unrunnable x86 guest accepted")
+	}
+}

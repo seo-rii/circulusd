@@ -72,6 +72,9 @@
         },
         "firecracker": {
           "$ref": "#/$defs/backendCapability"
+        },
+        "unkernel": {
+          "$ref": "#/$defs/backendCapability"
         }
       }
     },
@@ -130,6 +133,9 @@
               },
               "firecracker": {
                 "$ref": "#/$defs/resourceLimits"
+              },
+              "unkernel": {
+                "$ref": "#/$defs/resourceLimits"
               }
             }
           }
@@ -173,7 +179,7 @@
     },
     "backend": {
       "type": "string",
-      "enum": ["nsjail", "docker", "firecracker"]
+      "enum": ["nsjail", "docker", "firecracker", "unkernel"]
     },
     "status": {
       "type": "object",

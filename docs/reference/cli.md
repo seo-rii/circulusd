@@ -177,7 +177,7 @@ It reports these capabilities as unavailable with reason `NOT_WIRED`:
 
 - `agent.isolation`, `api.public`
 - `execution.docker`, `execution.environments`, `execution.firecracker`,
-  `execution.nsjail`
+  `execution.nsjail`, `execution.unkernel`
 - `extension.registry`, `mcp.gateway`, `model.gateway`
 - `resource.profiles`, `state.celld`
 
@@ -301,7 +301,7 @@ as available. It reports these capabilities as unavailable with reason
 `NOT_WIRED`:
 
 - `execution.docker`, `execution.environments`
-- `execution.firecracker`, `execution.nsjail`
+- `execution.firecracker`, `execution.nsjail`, `execution.unkernel`
 
 ## sandboxd
 
@@ -310,7 +310,7 @@ launch-time authority. It serves `SandboxProcessService` (package
 `internal/sandboxrpc`) to the executord peer.
 
 ```text
-sandboxd --sandbox-id ID --generation N --backend nsjail|docker|firecracker \
+sandboxd --sandbox-id ID --generation N --backend nsjail|docker|firecracker|unkernel \
          --execution-environment-digest sha256:HEX --protocol-version 1 \
          --command-manifest-owner-uid UID --allow-client-uid UID... \
          [--control-socket PATH] [--command-manifest PATH] \
@@ -324,7 +324,7 @@ sandboxd --sandbox-id ID --generation N --backend nsjail|docker|firecracker \
 | `--command-manifest-owner-uid` | required | Expected owner UID of the manifest. Not `0` or `4294967295`. |
 | `--sandbox-id` | required | Sandbox identity, for example `sandbox_` followed by 26 base32 characters. |
 | `--generation` | required | Canonical decimal from 1 to 2^53-1. |
-| `--backend` | required | `nsjail`, `docker` or `firecracker`. |
+| `--backend` | required | `nsjail`, `docker`, `firecracker` or `unkernel`. |
 | `--execution-environment-digest` | required | `sha256:` followed by 64 lowercase hex digits. |
 | `--protocol-version` | required | Must be `1`. |
 | `--allow-client-uid` | required | Peer UID allowed to use the socket. Repeatable. |
@@ -350,7 +350,7 @@ The directory must have mode exactly `0700` and be owned by sandboxd's
 effective UID. The socket file must not already exist.
 
 **Process runner.** The bundled runner uses `os/exec` with workspace root
-`/workspace`. The surrounding NsJail, Docker or Firecracker sandbox provides
+`/workspace`. The surrounding NsJail, Docker, Firecracker or unkernel sandbox provides
 isolation. Without `--process-cgroup-root`, cancel, deadline and cleanup reach
 a tool's process group only, so a descendant that calls `setsid` escapes them.
 With it, each tool process gets its own cgroup and sandboxd fails to start if
@@ -452,7 +452,8 @@ bytes, and free of control characters.
 | `docker` | Docker only |
 | `firecracker` | Firecracker only |
 | `full` | NsJail or Docker; Firecracker optional |
-| `development` | NsJail or Docker, without Firecracker |
+| `unkernel` | unkernel only |
+| `development` | NsJail, Docker or unkernel, without Firecracker |
 
 Every profile except `development` is a production profile. A release
 manifest that cannot be loaded or validated stops the command with exit `1`

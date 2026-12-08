@@ -28,6 +28,7 @@ const (
 	BackendNsJail      Backend = "nsjail"
 	BackendDocker      Backend = "docker"
 	BackendFirecracker Backend = "firecracker"
+	BackendUnkernel    Backend = "unkernel"
 )
 
 type Package struct {
@@ -49,10 +50,19 @@ type FirecrackerArtifact struct {
 	RootfsDigest string
 }
 
+// UnkernelArtifact identifies an offline aarch64 guest and the commands its
+// sandboxd may start. The sandboxd binary is pinned by Revision.SandboxdDigest.
+type UnkernelArtifact struct {
+	KernelDigest          string
+	RootfsDigest          string
+	CommandManifestDigest string
+}
+
 type BackendArtifacts struct {
 	NsJail      *NsJailArtifact
 	Docker      *DockerArtifact
 	Firecracker *FirecrackerArtifact
+	Unkernel    *UnkernelArtifact
 }
 
 type Revision struct {

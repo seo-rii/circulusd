@@ -117,6 +117,7 @@ func ExecutordProfile() Profile {
 			"execution.environments",
 			"execution.firecracker",
 			"execution.nsjail",
+			"execution.unkernel",
 		},
 	}
 }

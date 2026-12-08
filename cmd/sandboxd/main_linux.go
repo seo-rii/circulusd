@@ -124,6 +124,26 @@ func (values *uidValues) Set(raw string) error {
 }
 
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "--unkernel-import" || os.Args[1] == "--unkernel-export") {
+		if err := transferUnkernelWorkspace(os.Args[1]); err != nil {
+			fmt.Fprintln(os.Stderr, "sandboxd: guest workspace transfer failed:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--unkernel-relay" {
+		if err := relayUnkernelControl(); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) >= 3 && os.Args[1] == "--unkernel-tool" {
+		if err := execUnkernelTool(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "sandboxd: cannot start unprivileged guest tool")
+			os.Exit(126)
+		}
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// sandboxd is PID 1 of its sandbox, or a subreaper otherwise: every
@@ -160,7 +180,7 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 	flags.Var(&manifestOwnerUID, "command-manifest-owner-uid", "expected owner UID of the sealed command manifest")
 	flags.Var(&sandboxID, "sandbox-id", "launch-time sandbox identity")
 	flags.Var(&generationValue, "generation", "positive launch-time sandbox generation")
-	flags.Var(&backendValue, "backend", "launch-time execution backend: nsjail, docker, or firecracker")
+	flags.Var(&backendValue, "backend", "launch-time execution backend: nsjail, docker, firecracker, or unkernel")
 	flags.Var(&executionEnvironmentDigestValue, "execution-environment-digest", "canonical launch-time SHA-256 environment digest")
 	flags.Var(&protocolVersion, "protocol-version", "sandbox protocol major version")
 	flags.Var(&allowedClientUIDs, "allow-client-uid", "peer UID allowed to use the private socket; may be repeated")
@@ -179,6 +199,8 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		backend = v1.ExecutionBackend_EXECUTION_BACKEND_DOCKER
 	case "firecracker":
 		backend = v1.ExecutionBackend_EXECUTION_BACKEND_FIRECRACKER
+	case "unkernel":
+		backend = v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL
 	}
 	executionEnvironmentDigest, executionEnvironmentDigestError := hex.DecodeString(
 		strings.TrimPrefix(executionEnvironmentDigestValue.value, "sha256:"),
@@ -228,6 +250,15 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 			return 1
 		}
 		runner = cgroupRunner
+	}
+
+	if backend == v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL {
+		if os.Geteuid() != 0 || parsedManifestOwnerUID == unkernelToolUID ||
+			len(allowedClientUIDs.values) != 1 || allowedClientUIDs.values[0] != 0 {
+			fmt.Fprintln(dependencies.stderr, "sandboxd: invalid unkernel guest credentials")
+			return 1
+		}
+		runner = unkernelToolRunner{runner}
 	}
 
 	commands, err := dependencies.loadCommands(manifestPath.value, uint32(parsedManifestOwnerUID))

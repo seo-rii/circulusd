@@ -1,0 +1,12 @@
+{
+  "name": "@circulusd/unkernel-runtime",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "unkernel": "0.3.0-261202-b033dc7"
+  },
+  "scripts": {
+    "test": "node --test launch.test.mjs"
+  }
+}
