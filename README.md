@@ -8,7 +8,7 @@ The implementation follows [SPEC.md](SPEC.md), Draft v0.3.2. The non-negotiable 
 - an external call requires a state-issued dispatch permit after a durable commit;
 - a Workspace durable object owns revisions, the single mutable lease, and its invocation ledger;
 - Pi Workers, workerd shards, sandboxes, containers, and microVMs are disposable caches;
-- NsJail, Docker, and Firecracker never silently fall back to another backend;
+- execution backend selection fails closed when the requested backend is unavailable;
 - mock components are development-only and never count as real conformance.
 
 ## Quick start
@@ -140,7 +140,9 @@ one-use 32-byte nonce pipe. A complete invocation has this shape:
   3<"$CIRCULUSD_LAUNCH_NONCE_PIPE"
 ```
 
-The backend must be `nsjail`, `docker`, or `firecracker`, and the environment
+The Kata launcher creates an isolated Pod with a preconfigured Kubernetes RuntimeClass and a digest-pinned sandboxd image. See [the Kata Containers guide](docs/kata.md).
+
+The backend must be `nsjail`, `docker`, `firecracker`, or `kata`, and the environment
 digest must be `sha256:` followed by 64 lowercase hexadecimal digits. The
 manifest owner must be a canonical non-root UID and the sandbox generation must
 be positive. These values are fixed before the control socket opens; they are
