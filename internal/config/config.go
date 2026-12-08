@@ -266,6 +266,9 @@ func (configuration Configuration) Validate() error {
 				return fmt.Errorf("%w: unkernel requires absolute asset, launcher and runtime paths", ErrInvalidConfiguration)
 			}
 		}
+		if u.MaxSandboxes > 64 {
+			return fmt.Errorf("%w: unkernel sandbox capacity", ErrInvalidConfiguration)
+		}
 		if u.MemoryMiB < 128 || u.MemoryMiB > 512 {
 			return fmt.Errorf("%w: unkernel guest memory", ErrInvalidConfiguration)
 		}

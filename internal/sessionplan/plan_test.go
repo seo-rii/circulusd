@@ -409,7 +409,8 @@ func id(t *testing.T, kind identity.Kind, fill byte) identity.ID {
 	return value
 }
 
-func TestUnkernelPlanRequiresSignedAarch64Environment(t *testing.T) {
+func newUnkernelFixture(t *testing.T) *fixture {
+	t.Helper()
 	f := newFixture(t)
 	f.policy.Backend = executor.BackendUnkernel
 	f.policy.Architecture = environment.ArchitectureAArch64
@@ -425,6 +426,11 @@ func TestUnkernelPlanRequiresSignedAarch64Environment(t *testing.T) {
 		f.records[i].Assessment.AllowedExecutionBackends = []environment.Backend{environment.BackendUnkernel}
 		f.sign(t, i)
 	}
+	return f
+}
+
+func TestUnkernelPlanRequiresSignedAarch64Environment(t *testing.T) {
+	f := newUnkernelFixture(t)
 	planner, err := sessionplan.New(f.registry(t), f.policy)
 	if err != nil {
 		t.Fatal(err)

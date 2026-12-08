@@ -300,6 +300,7 @@ type FirecrackerConfiguration struct {
 }
 
 type UnkernelConfiguration struct {
+	MaxSandboxes        uint32 `yaml:"maxSandboxes"`
 	Enabled             bool   `yaml:"enabled"`
 	NodeBinary          string `yaml:"nodeBinary"`
 	LauncherPath        string `yaml:"launcherPath"`
