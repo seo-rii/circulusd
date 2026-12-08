@@ -27,6 +27,7 @@ import (
 	"time"
 
 	v1 "github.com/hancomac/circulusd/api/generated/circulus/v1alpha"
+	"github.com/hancomac/circulusd/internal/executor/gvisor"
 	"github.com/hancomac/circulusd/internal/identity"
 	"github.com/hancomac/circulusd/internal/sandboxd"
 	"github.com/hancomac/circulusd/internal/sandboxrpc"
@@ -138,7 +139,7 @@ func main() {
 	os.Exit(exitCode)
 }
 
-func execute(ctx context.Context, arguments []string, dependencies daemonDependencies) int {
+func execute(ctx context.Context, arguments []string, dependencies daemonDependencies) (exitCode int) {
 	flags := flag.NewFlagSet("sandboxd", flag.ContinueOnError)
 	flagOutput := dependencies.stderr
 	if flagOutput == nil {
@@ -150,6 +151,7 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 	manifestOwnerUID := singleStringValue{name: "command manifest owner UID"}
 	sandboxID := singleStringValue{name: "sandbox ID"}
 	generationValue := singleStringValue{name: "generation"}
+	gvisorProfile := singleStringValue{name: "gvisor profile"}
 	backendValue := singleStringValue{name: "backend"}
 	executionEnvironmentDigestValue := singleStringValue{name: "execution environment digest"}
 	protocolVersion := singleStringValue{name: "protocol version"}
@@ -160,7 +162,8 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 	flags.Var(&manifestOwnerUID, "command-manifest-owner-uid", "expected owner UID of the sealed command manifest")
 	flags.Var(&sandboxID, "sandbox-id", "launch-time sandbox identity")
 	flags.Var(&generationValue, "generation", "positive launch-time sandbox generation")
-	flags.Var(&backendValue, "backend", "launch-time execution backend: nsjail, docker, or firecracker")
+	flags.Var(&backendValue, "backend", "launch-time execution backend: nsjail, docker, firecracker or gvisor")
+	flags.Var(&gvisorProfile, "gvisor-profile", "private per-generation rootless runsc launch profile")
 	flags.Var(&executionEnvironmentDigestValue, "execution-environment-digest", "canonical launch-time SHA-256 environment digest")
 	flags.Var(&protocolVersion, "protocol-version", "sandbox protocol major version")
 	flags.Var(&allowedClientUIDs, "allow-client-uid", "peer UID allowed to use the private socket; may be repeated")
@@ -177,6 +180,8 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		backend = v1.ExecutionBackend_EXECUTION_BACKEND_NSJAIL
 	case "docker":
 		backend = v1.ExecutionBackend_EXECUTION_BACKEND_DOCKER
+	case "gvisor":
+		backend = v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR
 	case "firecracker":
 		backend = v1.ExecutionBackend_EXECUTION_BACKEND_FIRECRACKER
 	}
@@ -191,7 +196,8 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 	if sandboxIDError != nil || generationError != nil || generation == 0 ||
 		generation > maximumSharedGeneration || strconv.FormatUint(generation, 10) != generationValue.value ||
 		backend == v1.ExecutionBackend_EXECUTION_BACKEND_UNSPECIFIED || !backendValue.set ||
-		!validExecutionEnvironmentDigest ||
+		!validExecutionEnvironmentDigest || (gvisorProfile.set != (backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR)) ||
+		(gvisorProfile.set && (processCgroupRoot.set || !filepath.IsAbs(gvisorProfile.value) || filepath.Clean(gvisorProfile.value) != gvisorProfile.value)) ||
 		manifestOwnerError != nil || parsedManifestOwnerUID == 0 || parsedManifestOwnerUID == uint64(^uint32(0)) ||
 		strconv.FormatUint(parsedManifestOwnerUID, 10) != manifestOwnerUID.value || !manifestOwnerUID.set ||
 		protocolVersion.value != supportedProtocolVersion || !protocolVersion.set ||
@@ -235,6 +241,30 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		fmt.Fprintf(dependencies.stderr, "sandboxd: load command manifest: %v\n", err)
 		return 1
 	}
+	var workspaceScope sandboxrpc.WorkspaceScope
+	if gvisorProfile.set {
+		config, err := gvisor.LoadConfig(gvisorProfile.value)
+		if err == nil {
+			err = config.ValidateControlPaths(gvisorProfile.value, socketPath.value, manifestPath.value)
+		}
+		if err != nil {
+			fmt.Fprintf(dependencies.stderr, "sandboxd: gvisor profile: %v\n", err)
+			return 1
+		}
+		runsc, err := gvisor.NewRunner(ctx, config, commands, sandboxd.LaunchAuthority{SandboxID: parsedSandboxID.String(), Generation: generation}, executionEnvironmentDigestValue.value)
+		if err != nil {
+			fmt.Fprintf(dependencies.stderr, "sandboxd: initialize gvisor: %v\n", err)
+			return 1
+		}
+		defer func() {
+			if err := runsc.Close(); err != nil {
+				fmt.Fprintf(dependencies.stderr, "sandboxd: close gvisor: %v\n", err)
+				exitCode = 1
+			}
+		}()
+		runner = runsc
+		workspaceScope = config.Binding
+	}
 	nonce, err := dependencies.readNonce(ctx)
 	if err != nil || len(nonce) != launchNonceBytes {
 		clearBytes(nonce)
@@ -264,6 +294,7 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 	defer supervisor.Fence(generation + 1) // generation is bounded below uint64 overflow.
 
 	server, err := dependencies.listen(sandboxrpc.ServerConfig{
+		WorkspaceScope:             workspaceScope,
 		SocketPath:                 socketPath.value,
 		AllowedClientUIDs:          append([]uint32(nil), allowedClientUIDs.values...),
 		SandboxID:                  []byte(parsedSandboxID.String()),
