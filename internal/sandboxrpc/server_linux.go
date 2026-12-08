@@ -630,10 +630,24 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 		if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_KATA {
 			deadline = time.UnixMilli(handler.workspaceDeadlineUnixMS)
 		}
-		if bindsWorkspace(handler.backend) && spawnReceipt.until.Before(deadline) {
-			deadline = spawnReceipt.until
+		startContext := requestContext
+		if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL || bindsWorkspace(handler.backend) {
+			// A queued launch must still hold both permits when it starts.
+			startDeadline := deadline
+			if spawnReceipt.until.Before(startDeadline) {
+				startDeadline = spawnReceipt.until
+			}
+			if bindsWorkspace(handler.backend) {
+				deadline = startDeadline
+			} else if expires := time.UnixMilli(int64(workspace.GetExpiresAtUnixMs())); expires.Before(deadline) {
+				// An unkernel tool may finish after dispatch, while its workspace grant holds.
+				deadline = expires
+			}
+			var cancelStart context.CancelFunc
+			startContext, cancelStart = context.WithDeadline(requestContext, startDeadline)
+			defer cancelStart()
 		}
-		result, spawnError := handler.supervisor.Spawn(requestContext, sandboxd.SpawnRequest{
+		result, spawnError := handler.supervisor.Spawn(startContext, sandboxd.SpawnRequest{
 			RequestID:        base64.RawURLEncoding.EncodeToString(message.GetMeta().GetIdempotencyKey()),
 			ProcessID:        base64.RawURLEncoding.EncodeToString(processID),
 			InvocationID:     base64.RawURLEncoding.EncodeToString(message.GetInvocationId().GetValue()),

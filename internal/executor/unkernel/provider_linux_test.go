@@ -409,3 +409,80 @@ func TestProjectionIOAdmitsOnlyBoundedStaging(t *testing.T) {
 		t.Fatal("shared staging file admitted")
 	}
 }
+
+func TestWorkspaceRolloverRetiresOldProjectionBeforeReplacement(t *testing.T) {
+	c := testConfig(t)
+	c.MaxSandboxes = 1
+	spec, tenant := testSpec(t, c)
+	p, instances := newFixture(t, c)
+	var seeds []string
+	start := p.start
+	p.start = func(ctx context.Context, c Config, id identity.ID, generation uint64, spec executor.SandboxSpec, archive io.Reader) (*instance, error) {
+		seed, err := io.ReadAll(archive)
+		if err != nil {
+			return nil, err
+		}
+		seeds = append(seeds, string(seed))
+		return start(ctx, c, id, generation, spec, archive)
+	}
+	req := executor.EnsureRequest{Mode: executor.DeploymentProduction, Spec: spec}
+	old, err := p.EnsureWorkspace(t.Context(), req, strings.NewReader("first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm := (*instances)[0]
+	oldKill := vm.kill
+	draining := make(chan struct{})
+	// Hold process exit while the replacement request is cancelled.
+	vm.kill = sync.OnceFunc(func() { close(draining) })
+	defer oldKill()
+	newAuthority, err := executor.NewLaunchAuthority(tenant, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Spec.LaunchAuthority = newAuthority
+	cancelled, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := p.EnsureWorkspace(cancelled, req, strings.NewReader("cancelled"))
+		result <- err
+	}()
+	select {
+	case <-draining:
+	case err := <-result:
+		t.Fatalf("replacement returned before stopping first guest: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("previous guest was not stopped")
+	}
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled replacement: %v", err)
+	}
+	if _, err := p.EnsureSandbox(t.Context(), req); err == nil {
+		t.Fatal("unseeded caller reused the revoked projection")
+	}
+	if err := p.DestroyAuthorized(t.Context(), old.Handle, spec.LaunchAuthority); !errors.Is(err, executor.ErrStaleAuthority) {
+		t.Fatalf("stale authority during replacement: %v", err)
+	}
+	oldKill()
+	next, err := p.EnsureWorkspace(t.Context(), req, strings.NewReader("second"))
+	if err != nil || next.Reused || next.Handle.Generation() <= old.Handle.Generation() {
+		t.Fatalf("materialize newer authority: %+v %v", next, err)
+	}
+	if _, err = os.Stat(vm.directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old private workspace still present: %v", err)
+	}
+	if len(seeds) != 2 || seeds[0] != "first" || seeds[1] != "second" {
+		t.Fatalf("guest initial projections: %v", seeds)
+	}
+	if _, err = p.EnsureWorkspace(t.Context(), req, strings.NewReader("duplicate")); !errors.Is(err, executor.ErrInvalidSpec) {
+		t.Fatalf("same generation replaced a live projection: %v", err)
+	}
+	if err = p.DestroyAuthorized(t.Context(), old.Handle, spec.LaunchAuthority); !errors.Is(err, executor.ErrStaleHandle) {
+		t.Fatalf("old handle affected replacement: %v", err)
+	}
+	if health, err := p.Health(t.Context(), next.Handle); err != nil || !health.AcceptingWork {
+		t.Fatalf("replacement health: %+v, %v", health, err)
+	}
+}
