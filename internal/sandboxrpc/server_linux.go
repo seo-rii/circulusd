@@ -595,7 +595,24 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 
 	stored, err := handler.runOnce(requestContext, "spawn", message.GetMeta(), logicalDigest, spawnReceipt, func() (proto.Message, error) {
 		processID := deriveProcessID(handler.processKey, message.GetMeta().GetIdempotencyKey(), logicalDigest)
-		result, spawnError := handler.supervisor.Spawn(requestContext, sandboxd.SpawnRequest{
+		deadline := time.Now().Add(time.Duration(message.GetTimeoutMs()) * time.Millisecond)
+		startContext := requestContext
+		if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL {
+			// The guest cannot renew the Workspace authority while a tool runs.
+			// A queued launch and its eventual process must obey the same expiry.
+			if expires := time.UnixMilli(int64(workspace.GetExpiresAtUnixMs())); expires.Before(deadline) {
+				deadline = expires
+			}
+			// The dispatch deadline also limits when the tool may start.
+			startDeadline := deadline
+			if spawnReceipt.until.Before(startDeadline) {
+				startDeadline = spawnReceipt.until
+			}
+			var cancelStart context.CancelFunc
+			startContext, cancelStart = context.WithDeadline(requestContext, startDeadline)
+			defer cancelStart()
+		}
+		result, spawnError := handler.supervisor.Spawn(startContext, sandboxd.SpawnRequest{
 			RequestID:        base64.RawURLEncoding.EncodeToString(message.GetMeta().GetIdempotencyKey()),
 			ProcessID:        base64.RawURLEncoding.EncodeToString(processID),
 			InvocationID:     base64.RawURLEncoding.EncodeToString(message.GetInvocationId().GetValue()),
@@ -604,7 +621,7 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 			WorkingDirectory: workingDirectory,
 			StdinMode:        stdinMode,
 			OutputLimitBytes: int64(message.GetOutputLimitBytes()),
-			Deadline:         time.Now().Add(time.Duration(message.GetTimeoutMs()) * time.Millisecond),
+			Deadline:         deadline,
 		})
 		if spawnError != nil {
 			return nil, redactedError(spawnError)

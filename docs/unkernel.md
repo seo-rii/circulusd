@@ -27,11 +27,13 @@ The Go provider leases a sandboxd client after the nonce handshake with the exac
 
 The profile admits up to four guests by default and accepts `maxSandboxes` from 1 to 64. Each guest uses 128 to 512 MiB of guest RAM. The materialized workspace transfer is limited to 64 MiB of raw tar each way and 16,384 entries. Read-only projections are bind-mounted read-only. Each guest tool runs in a cgroup in the guest, and finalization terminates the tool cgroup before exporting. Discard partial output on an export error.
 
+The provider retains generation fences for up to 4,096 distinct session cache keys during its lifetime. Once that table is full, admission for new keys fails even after their predecessors have been destroyed. Replacing the provider requires quiescing its guests and revalidating sessions against the durable authority.
+
 ## Compose session execution
 
 Construct one `executiondispatch.Runtime` per approved execution profile with `NewRuntime`. Supply the parsed platform configuration, independent resource, network and effective policy pins, and a signed session plan. Reuse this runtime across sessions so its generation fences and guest capacity limit cover all its callers. `OpenSession` checks each plan against the approved profile. `Materialize` binds the initial Workspace projection to a guest.
 
-The broker routes `executor.run` through `NewStarter` with that guest, a verified native effect ledger and a verified Workspace authority. The authority must resolve the command and the Workspace-issued protection permit for the exact dispatch, and durably publish the result under the same fence. The starter checks the command digest before sending it to sandboxd. The underlying sandboxd RPC also supports streaming stdin, signals and cancellation. The Session dispatch adapter currently accepts commands with closed stdin.
+The broker routes `executor.run` through `NewStarter` with that guest, a verified native effect ledger and a verified Workspace authority. The authority must resolve the command and the Workspace-issued protection permit for the exact dispatch, and durably publish the result under the same fence. The starter checks the command digest before sending it to sandboxd. The underlying sandboxd RPC also supports streaming stdin, signals and cancellation. The Session dispatch adapter currently accepts commands with closed stdin. The guest enforces the Workspace permit expiry for both queued starts and running tools. The dispatch deadline further limits when a process may start.
 
 ## Verify a host
 
