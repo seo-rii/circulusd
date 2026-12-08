@@ -52,3 +52,12 @@ After `READY`, use `sandboxrpc.NewClient` with the local socket, the launcher us
 An empty workspace is a per-Pod 64 MiB memory-backed emptyDir. To use a materialized workspace, the Workspace controller first acquires its lease and prepares a bound filesystem PVC in the dedicated namespace. Set `workspaceClaim`, `workspaceClaimUid` and `workspaceId` in the private profile. Set the PVC label `circulusd.io/workspace` to the same canonical workspace ID. Writable PVCs require ReadWriteOncePod. The launcher verifies the claim before creation and again before delivering the nonce, and requests a read-only mount when configured. Maintain the PVC identity and lease throughout the session. [Kubernetes volume access modes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes)
 
 Stop the launcher and wait for successful Pod teardown before scanning or committing a writable PVC. Cleanup verifies the random launch ownership label and deletes with a Pod UID precondition. The launcher never deletes the PVC. On an ambiguous API error, including cleanup failure, keep the workspace fenced until the owning operator verifies termination. If the launcher is killed abruptly, Pod activeDeadlineSeconds bounds a scheduled VM's lifetime. Configure namespace cleanup for abandoned Pending or terminal Pods. The launcher's local integration test exercises a simulated Kubernetes API and an authenticated sandboxd connection. A real host acceptance run must verify that the configured runtime actually boots a VM, UID 1000 cannot modify or rename the control directory, the CNI denies unwanted traffic, resource limits hold, and stopping the generation releases its workspace.
+
+## Live guest qualification
+
+Prepare a private test profile with `readOnly: true`, an emptyDir workspace and the approved `sh` command mapped to the image's POSIX shell. The shell needs the `id` utility. Run the following command on the executor host with access to the dedicated test namespace. It creates one Pod, authenticates sandboxd, exercises a manifest command, checks the guest's UID/GID, protected control directory, read-only workspace, stdout, stderr and exit status, and waits for UID-conditional Pod deletion.
+
+```sh
+CIRCULUSD_KATA_TEST_PROFILE=/absolute/path/to/qualification.json \
+  go test -count=1 -tags kata_live -run '^TestLiveKata$' -v ./internal/executor/kata
+```

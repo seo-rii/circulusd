@@ -248,23 +248,28 @@ func TestRejectUnsafeClusterBeforePodCreation(t *testing.T) {
 	}
 }
 
-// Permits here belong exclusively to the in-process test endpoint. The
+// Qualification permits belong exclusively to a disposable test guest. The
 // production launcher only relays RPCs issued by the executor and Workspace.
-func testGuestProcess(t *testing.T, ctx context.Context, req Request, client *sandboxrpc.Client, runner *sandboxd.FakeRunner) {
-	t.Helper()
+func qualificationSpawn(req Request, environment []byte) *v1.SpawnProcessRequest {
 	id := func(s string) *v1.OpaqueId { return &v1.OpaqueId{Value: []byte(s)} }
-	meta := func(b byte) *v1.RpcRequestMeta {
-		return &v1.RpcRequestMeta{IdempotencyKey: bytes.Repeat([]byte{b}, 16)}
-	}
 	digest := func(b byte) *v1.Digest {
 		return &v1.Digest{Algorithm: v1.DigestAlgorithm_DIGEST_ALGORITHM_SHA256, Value: bytes.Repeat([]byte{b}, 32)}
 	}
 	now := time.Now()
 	expires := uint64(now.Add(time.Minute).UnixMilli())
 	d := &v1.DispatchPermit{Value: meta(1).IdempotencyKey, TenantId: id("tenant"), UserId: id("user"), SessionId: id("session"), TurnId: id("turn"), EffectId: id("effect"), InvocationId: id("invocation"), RequestDigest: digest(1), Service: v1.EffectService_EFFECT_SERVICE_EXECUTOR, Operation: "executor.run", ReplayPolicy: v1.ReplayPolicy_REPLAY_POLICY_NEVER, DispatchAttempt: 1, TurnLeaseGeneration: 1, PlacementGeneration: 1, SandboxGeneration: req.Generation, AuthorizationGeneration: 1, DeadlineUnixMs: expires}
-	handle := &v1.SandboxHandle{SandboxId: id(req.SandboxID), Generation: req.Generation, Backend: v1.ExecutionBackend_EXECUTION_BACKEND_KATA, ExecutionEnvironmentDigest: digest(0xaa)}
+	handle := &v1.SandboxHandle{SandboxId: id(req.SandboxID), Generation: req.Generation, Backend: v1.ExecutionBackend_EXECUTION_BACKEND_KATA, ExecutionEnvironmentDigest: &v1.Digest{Algorithm: v1.DigestAlgorithm_DIGEST_ALGORITHM_SHA256, Value: environment}}
 	w := &v1.WorkspaceProtectionPermit{Value: meta(2).IdempotencyKey, TenantId: d.TenantId, UserId: d.UserId, WorkspaceId: id("workspace"), SessionId: d.SessionId, EffectId: d.EffectId, InvocationId: d.InvocationId, RequestDigest: d.RequestDigest, SandboxId: handle.SandboxId, Backend: handle.Backend, AccessMode: v1.WorkspaceAccessMode_WORKSPACE_ACCESS_MODE_READ_ONLY, DispatchAttempt: 1, TurnLeaseGeneration: 1, PlacementGeneration: 1, SandboxGeneration: req.Generation, ProjectionGeneration: 1, AuthorizationGeneration: 1, IssuedAtUnixMs: uint64(now.Add(-time.Second).UnixMilli()), ExpiresAtUnixMs: expires, MaximumHoldDeadlineUnixMs: expires}
-	spawn, err := client.Spawn(ctx, &v1.SpawnProcessRequest{Meta: meta(3), DispatchPermit: d, WorkspaceProtection: w, Sandbox: handle, InvocationId: d.InvocationId, RequestDigest: d.RequestDigest, Executable: "echo", TimeoutMs: 15000, OutputLimitBytes: 4096, StdinMode: v1.StdinMode_STDIN_MODE_STREAM})
+	return &v1.SpawnProcessRequest{Meta: meta(3), DispatchPermit: d, WorkspaceProtection: w, Sandbox: handle, InvocationId: d.InvocationId, RequestDigest: d.RequestDigest, Executable: "echo", TimeoutMs: 15000, OutputLimitBytes: 4096, StdinMode: v1.StdinMode_STDIN_MODE_STREAM}
+}
+
+func meta(b byte) *v1.RpcRequestMeta {
+	return &v1.RpcRequestMeta{IdempotencyKey: bytes.Repeat([]byte{b}, 16)}
+}
+
+func testGuestProcess(t *testing.T, ctx context.Context, req Request, client *sandboxrpc.Client, runner *sandboxd.FakeRunner) {
+	t.Helper()
+	spawn, err := client.Spawn(ctx, qualificationSpawn(req, bytes.Repeat([]byte{0xaa}, 32)))
 	if err != nil {
 		t.Fatal(err)
 	}
