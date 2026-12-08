@@ -182,7 +182,8 @@ func ListenServer(config ServerConfig) (*Server, error) {
 	if config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_NSJAIL &&
 		config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_DOCKER &&
 		config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_FIRECRACKER &&
-		config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL {
+		config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL &&
+		config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_KATA {
 		return nil, fmt.Errorf("sandboxrpc: launch backend is invalid")
 	}
 	if len(config.ExecutionEnvironmentDigest) != sha256.Size {
@@ -494,7 +495,8 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 	validBackend := message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_NSJAIL ||
 		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_DOCKER ||
 		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_FIRECRACKER ||
-		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL
+		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL ||
+		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_KATA
 	validWorkspaceAccess := workspace.GetAccessMode() == v1.WorkspaceAccessMode_WORKSPACE_ACCESS_MODE_READ_ONLY ||
 		workspace.GetAccessMode() == v1.WorkspaceAccessMode_WORKSPACE_ACCESS_MODE_READ_WRITE
 	validReplayPolicy := dispatch.GetReplayPolicy() == v1.ReplayPolicy_REPLAY_POLICY_SAFE ||

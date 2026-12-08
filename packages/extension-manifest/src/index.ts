@@ -57,7 +57,7 @@ const HOOKS = [
 ] as const;
 const REPLAY_MODES = ["safe", "idempotency-key", "confirm", "never"] as const;
 const STATE_SCOPES = ["user", "workspace", "session"] as const;
-const BACKENDS = ["nsjail", "docker", "firecracker", "unkernel", "gvisor"] as const;
+const BACKENDS = ["nsjail", "docker", "firecracker", "unkernel", "gvisor", "kata"] as const;
 const PROCESS_SCOPES = ["shared", "tenant", "session"] as const;
 const OUTER_ISOLATIONS = ["none", "nsjail", "docker", "firecracker"] as const;
 const NETWORK_MODES = ["none", "mcp-only", "lan-allowlist", "proxy", "custom"] as const;

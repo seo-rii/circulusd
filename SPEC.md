@@ -281,7 +281,7 @@ Pi AgentEngine
 | AgentEngine | Session DO의 durable state를 입력으로 받아 Pi step을 실행하는 adapter 경계 |
 | Pi Worker | 세션별로 생성되는 Dynamic Worker |
 | Agent Placement | Pi Worker가 배치되는 workerd process 및 optional outer sandbox 정책 |
-| Execution Backend | native process를 실행하는 `nsjail`, `docker`, `firecracker`, `unkernel`, `gvisor` provider |
+| Execution Backend | native process를 실행하는 `nsjail`, `docker`, `firecracker`, `unkernel`, `gvisor`, `kata` provider |
 | Execution Environment Revision | 여러 extension의 native package 요구를 합성한 immutable toolchain 환경 |
 | Sandbox | native binary 또는 고위험 workerd를 격리하는 실행 환경 |
 | sandboxd | sandbox 내부에서 process lifecycle과 workspace projection을 중개하는 최소 공통 agent |
@@ -1391,7 +1391,7 @@ interface UserState {
   tenantId: string;
 
   defaultExtensions: ExtensionSelection[];
-  defaultExecutionBackend: "nsjail" | "docker" | "firecracker" | "unkernel" | "gvisor";
+  defaultExecutionBackend: "nsjail" | "docker" | "firecracker" | "unkernel" | "gvisor" | "kata";
   preferredAgentIsolation?: AgentIsolationPolicy;
 
   modelConfiguration: ModelConfiguration;
@@ -1414,7 +1414,7 @@ interface SessionState {
   workspaceId: string;
 
   runtime: RuntimePointer;
-  executionBackend: "nsjail" | "docker" | "firecracker" | "unkernel" | "gvisor";
+  executionBackend: "nsjail" | "docker" | "firecracker" | "unkernel" | "gvisor" | "kata";
   executionEnvironmentRevision: string;
   agentIsolation: AgentIsolationPolicy;
 
@@ -2109,7 +2109,7 @@ interface WorkspaceWriteLease {
   effectId: string;
   sessionId: string;
   sandboxId: string;
-  backend: "nsjail" | "docker" | "firecracker" | "unkernel" | "gvisor";
+  backend: "nsjail" | "docker" | "firecracker" | "unkernel" | "gvisor" | "kata";
   baseRevision: number;
 
   leaseGeneration: number;
@@ -2285,6 +2285,7 @@ manifest의 `permissions.workspace.write: false`가 이 경로의 선언적 근�
 - `firecracker`
 - `unkernel`
 - [`gvisor`](docs/gvisor.md)
+- [`kata`](docs/kata.md)
 
 UI 권장 표시:
 
@@ -2295,6 +2296,7 @@ UI 권장 표시:
 ○ Firecracker  — MicroVM / guest kernel
 ○ unkernel     — WebAssembly Linux / ARM64 guest
 ○ gVisor       — runsc / 사용자 공간 Linux 시스템 콜 처리
+○ Kata         — Kubernetes RuntimeClass / Pod별 guest kernel
 ```
 
 ### 19.1 Backend 특성
@@ -2400,6 +2402,10 @@ interface ExecutionEnvironmentRevision {
       runtimeDigest: string;
       rootfsDigest: string;
       commandManifestDigest: string;
+    };
+
+    kata?: {
+      imageDigest: string;
     };
 
     firecracker?: {
@@ -2512,7 +2518,7 @@ exec = spawn → optional writeStdin → closeStdin → wait
 interface SandboxSpec {
   launchAuthority: OpaqueSandboxAuthority;
 
-  backend: "nsjail" | "docker" | "firecracker" | "unkernel" | "gvisor";
+  backend: "nsjail" | "docker" | "firecracker" | "unkernel" | "gvisor" | "kata";
   executionEnvironmentDigest: string;
 
   resourceProfile: string;
@@ -4607,7 +4613,7 @@ NsJail jail, Docker container, Firecracker guest 안에서 동일한 작은 bina
   (둘은 설치 layout 기본값을 사용할 수 있음)
 - non-root canonical `--command-manifest-owner-uid`
 - canonical `--sandbox-id`와 positive `--generation`
-- `--backend=nsjail|docker|firecracker|unkernel|gvisor`
+- `--backend=nsjail|docker|firecracker|unkernel|gvisor|kata`
 - canonical `--execution-environment-digest=sha256:<64-lowercase-hex>`
 - `--protocol-version=1`과 하나 이상의 `--allow-client-uid`
 - FD 3의 one-use 32-byte named-pipe launch nonce
@@ -5686,7 +5692,7 @@ parser가 하나의 값만 받는 항목. 이 값들은 선택지가 아니라 �
 - `state`의 credential, evidence, trust-roots 파일은 `server.dataDirectory` 또는 그 하위에 둘 수 없다. data directory는 daemon이 쓰고 sandbox에 projection되는 tree를 담는다.
 - `resourceProfiles`와 `agentShardProfiles`는 각각 1개 이상이다. `policy.users.defaultMaximumResourceProfile`은 정의된 resource profile을 가리킨다. `policy.extensions.<id>.minimumResourceProfile`은 정의된 profile이어야 하며 모든 항목이 기본 최대 profile 이하여야 한다.
 - `models.default`는 `models.endpoints`의 key여야 한다.
-- 설치 profile은 활성 backend 집합을 고정한다. `lightweight`는 nsjail만, `docker`는 docker만, `firecracker`는 firecracker만, `unkernel`은 unkernel만, `gvisor`는 gvisor만 활성이고 각자가 default backend다. `full`은 default backend가 `docker` 또는 `nsjail`이며, `strictInstall: true`이면 세 backend가 모두 활성이어야 한다. `development`는 nsjail, docker, unkernel, gvisor 중 하나 이상이 활성이고 firecracker는 비활성이다. 위 예시는 `full` profile이다.
+- 설치 profile은 활성 backend 집합을 고정한다. `lightweight`는 nsjail만, `docker`는 docker만, `firecracker`는 firecracker만, `unkernel`은 unkernel만, `gvisor`는 gvisor만, `kata`는 kata만 활성이고 각자가 default backend다. `full`은 default backend가 `docker` 또는 `nsjail`이며, `strictInstall: true`이면 세 backend가 모두 활성이어야 한다. `development`는 nsjail, docker, unkernel, gvisor 중 하나 이상이 활성이고 firecracker와 kata는 비활성이다. 위 예시는 `full` profile이다.
 
 이 schema에 없는 key는 거부된다. 본문에서 언급하지만 설정 schema에 아직 없는 key(예: `sessions.concurrentTurnPolicy`, §34.1)와 값(예: `execution.sandboxScope: workspace`, §25; `workspace.projectionMode: fuse-experimental`, §17.7)은 예약이다.
 

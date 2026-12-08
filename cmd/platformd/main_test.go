@@ -141,6 +141,7 @@ func TestPlatformdServesHonestCapabilitiesAndRemovesItsSocket(t *testing.T) {
 		"execution.environments",
 		"execution.firecracker",
 		"execution.gvisor",
+		"execution.kata",
 		"execution.nsjail",
 		"execution.unkernel",
 		"extension.registry",

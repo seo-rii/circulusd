@@ -149,7 +149,8 @@ function validatedAuditEvent(
     executionBackend !== "docker" &&
     executionBackend !== "firecracker" &&
     executionBackend !== "unkernel" &&
-    executionBackend !== "gvisor"
+    executionBackend !== "gvisor" &&
+    executionBackend !== "kata"
   ) {
     controlError(
       "INVALID_ARGUMENT",

@@ -88,6 +88,7 @@ func TestBaseGatesProduceExactlyTheDoctorRequiredComponents(t *testing.T) {
 var requiredComponentsWithoutProducer = []string{
 	"effect-recovery.boundary-matrix",
 	"gvisor.execution",
+	"kata.execution",
 	"object-store.bucket-access",
 	"object-store.concurrent-cas",
 	"object-store.conditional-write",
@@ -136,6 +137,7 @@ func TestEveryDoctorRequiredComponentHasAProducerOrIsKnownMissing(t *testing.T) 
 		{config.InstallProfileDocker, []config.Backend{config.BackendDocker}},
 		{config.InstallProfileFirecracker, []config.Backend{config.BackendFirecracker}},
 		{config.InstallProfileGVisor, []config.Backend{config.BackendGVisor}},
+		{config.InstallProfileKata, []config.Backend{config.BackendKata}},
 		{config.InstallProfileFull, []config.Backend{config.BackendNsJail, config.BackendDocker, config.BackendFirecracker}},
 		{config.InstallProfileDevelopment, []config.Backend{config.BackendNsJail, config.BackendDocker}},
 	} {

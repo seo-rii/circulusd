@@ -174,8 +174,8 @@ function checkedAdd(left: number, right: number, field: string): number {
 }
 
 function validatedBackend(value: unknown, field: string): WorkspaceBackend {
-  if (value !== "nsjail" && value !== "docker" && value !== "firecracker" && value !== "unkernel" && value !== "gvisor") {
-    workspaceError("INVALID_ARGUMENT", `${field} must be nsjail, docker, firecracker, unkernel, or gvisor`);
+  if (value !== "nsjail" && value !== "docker" && value !== "firecracker" && value !== "unkernel" && value !== "gvisor" && value !== "kata") {
+    workspaceError("INVALID_ARGUMENT", `${field} must be nsjail, docker, firecracker, unkernel, gvisor, or kata`);
   }
   return value;
 }

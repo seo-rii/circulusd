@@ -143,7 +143,9 @@ one-use 32-byte nonce pipe. A complete invocation has this shape:
 
 The gVisor runner starts each approved Linux command with a pinned, rootless `runsc` using systrap. See [the gVisor guide](docs/gvisor.md).
 
-The backend must be `nsjail`, `docker`, `firecracker`, `unkernel`, or `gvisor`, and the environment
+The Kata launcher creates an isolated Pod with a preconfigured Kubernetes RuntimeClass and a digest-pinned sandboxd image. See [the Kata Containers guide](docs/kata.md).
+
+The backend must be `nsjail`, `docker`, `firecracker`, `unkernel`, `gvisor`, or `kata`, and the environment
 digest must be `sha256:` followed by 64 lowercase hexadecimal digits. The
 manifest owner must be a canonical non-root UID and the sandbox generation must
 be positive. These values are fixed before the control socket opens; they are

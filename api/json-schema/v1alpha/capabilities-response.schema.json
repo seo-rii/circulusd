@@ -78,6 +78,9 @@
         },
         "gvisor": {
           "$ref": "#/$defs/backendCapability"
+        },
+        "kata": {
+          "$ref": "#/$defs/backendCapability"
         }
       }
     },
@@ -142,6 +145,9 @@
               },
               "gvisor": {
                 "$ref": "#/$defs/resourceLimits"
+              },
+              "kata": {
+                "$ref": "#/$defs/resourceLimits"
               }
             }
           }
@@ -185,7 +191,7 @@
     },
     "backend": {
       "type": "string",
-      "enum": ["nsjail", "docker", "firecracker", "unkernel", "gvisor"]
+      "enum": ["nsjail", "docker", "firecracker", "unkernel", "gvisor", "kata"]
     },
     "status": {
       "type": "object",

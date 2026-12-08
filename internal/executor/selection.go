@@ -35,7 +35,7 @@ func ResolveBackend(selection BackendSelection) (BackendSelectionResult, error) 
 			continue
 		}
 		switch preference.backend {
-		case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendMock:
+		case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendKata, BackendMock:
 		default:
 			return BackendSelectionResult{}, fmt.Errorf(
 				"%w: %s preference names unsupported backend %q",
@@ -69,7 +69,7 @@ func ResolveBackend(selection BackendSelection) (BackendSelectionResult, error) 
 		set := make(map[Backend]struct{}, len(input.backends))
 		for _, backend := range input.backends {
 			switch backend {
-			case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendMock:
+			case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendKata, BackendMock:
 			default:
 				return BackendSelectionResult{}, fmt.Errorf(
 					"%w: %s set names unsupported backend %q",
@@ -97,7 +97,7 @@ func ResolveBackend(selection BackendSelection) (BackendSelectionResult, error) 
 	hostCapabilities := make(map[Backend]Capability, len(selection.HostCapabilities))
 	for _, capability := range selection.HostCapabilities {
 		switch capability.Backend {
-		case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendMock:
+		case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendKata, BackendMock:
 		default:
 			return BackendSelectionResult{}, fmt.Errorf(
 				"%w: host capability names unsupported backend %q",
@@ -143,7 +143,7 @@ func ResolveBackend(selection BackendSelection) (BackendSelectionResult, error) 
 		seenFallbacks := make(map[Backend]struct{}, len(selection.Fallback.Order))
 		for _, backend := range selection.Fallback.Order {
 			switch backend {
-			case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendMock:
+			case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendKata, BackendMock:
 			default:
 				return BackendSelectionResult{}, fmt.Errorf(
 					"%w: fallback order names unsupported backend %q",
@@ -176,7 +176,7 @@ func ResolveBackend(selection BackendSelection) (BackendSelectionResult, error) 
 		)
 	}
 
-	canonicalOrder := [...]Backend{BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendMock}
+	canonicalOrder := [...]Backend{BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendKata, BackendMock}
 	eligible := make([]Backend, 0, len(canonicalOrder))
 	for _, backend := range canonicalOrder {
 		allowed := true

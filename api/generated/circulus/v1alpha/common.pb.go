@@ -202,6 +202,7 @@ const (
 	ExecutionBackend_EXECUTION_BACKEND_FIRECRACKER ExecutionBackend = 3
 	ExecutionBackend_EXECUTION_BACKEND_UNKERNEL    ExecutionBackend = 16
 	ExecutionBackend_EXECUTION_BACKEND_GVISOR      ExecutionBackend = 17
+	ExecutionBackend_EXECUTION_BACKEND_KATA        ExecutionBackend = 18
 )
 
 // Enum value maps for ExecutionBackend.
@@ -213,6 +214,7 @@ var (
 		3:  "EXECUTION_BACKEND_FIRECRACKER",
 		16: "EXECUTION_BACKEND_UNKERNEL",
 		17: "EXECUTION_BACKEND_GVISOR",
+		18: "EXECUTION_BACKEND_KATA",
 	}
 	ExecutionBackend_value = map[string]int32{
 		"EXECUTION_BACKEND_UNSPECIFIED": 0,
@@ -221,6 +223,7 @@ var (
 		"EXECUTION_BACKEND_FIRECRACKER": 3,
 		"EXECUTION_BACKEND_UNKERNEL":    16,
 		"EXECUTION_BACKEND_GVISOR":      17,
+		"EXECUTION_BACKEND_KATA":        18,
 	}
 )
 
@@ -1341,14 +1344,15 @@ const file_circulus_v1alpha_common_proto_rawDesc = "" +
 	"\"PROTOCOL_FEATURE_INVOCATION_LEDGER\x10\x03\x12&\n" +
 	"\"PROTOCOL_FEATURE_AUTHORITY_RENEWAL\x10\x04\x12#\n" +
 	"\x1fPROTOCOL_FEATURE_OVERLAYFS_DIFF\x10\x05\x12)\n" +
-	"%PROTOCOL_FEATURE_READ_ONLY_INVOCATION\x10\x06\"\x04\b\a\x10\x1f*\xd8\x01\n" +
+	"%PROTOCOL_FEATURE_READ_ONLY_INVOCATION\x10\x06\"\x04\b\a\x10\x1f*\xf4\x01\n" +
 	"\x10ExecutionBackend\x12!\n" +
 	"\x1dEXECUTION_BACKEND_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18EXECUTION_BACKEND_NSJAIL\x10\x01\x12\x1c\n" +
 	"\x18EXECUTION_BACKEND_DOCKER\x10\x02\x12!\n" +
 	"\x1dEXECUTION_BACKEND_FIRECRACKER\x10\x03\x12\x1e\n" +
 	"\x1aEXECUTION_BACKEND_UNKERNEL\x10\x10\x12\x1c\n" +
-	"\x18EXECUTION_BACKEND_GVISOR\x10\x11\"\x04\b\x04\x10\x0f*\xe4\x01\n" +
+	"\x18EXECUTION_BACKEND_GVISOR\x10\x11\x12\x1a\n" +
+	"\x16EXECUTION_BACKEND_KATA\x10\x12\"\x04\b\x04\x10\x0f*\xe4\x01\n" +
 	"\x16CapabilityAvailability\x12'\n" +
 	"#CAPABILITY_AVAILABILITY_UNSPECIFIED\x10\x00\x12%\n" +
 	"!CAPABILITY_AVAILABILITY_AVAILABLE\x10\x01\x12'\n" +

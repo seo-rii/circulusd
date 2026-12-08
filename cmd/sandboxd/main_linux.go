@@ -180,7 +180,7 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 	flags.Var(&manifestOwnerUID, "command-manifest-owner-uid", "expected owner UID of the sealed command manifest")
 	flags.Var(&sandboxID, "sandbox-id", "launch-time sandbox identity")
 	flags.Var(&generationValue, "generation", "positive launch-time sandbox generation")
-	flags.Var(&backendValue, "backend", "launch-time execution backend: nsjail, docker, firecracker, or unkernel")
+	flags.Var(&backendValue, "backend", "launch-time execution backend: nsjail, docker, firecracker, unkernel, or kata")
 	flags.Var(&executionEnvironmentDigestValue, "execution-environment-digest", "canonical launch-time SHA-256 environment digest")
 	flags.Var(&protocolVersion, "protocol-version", "sandbox protocol major version")
 	flags.Var(&allowedClientUIDs, "allow-client-uid", "peer UID allowed to use the private socket; may be repeated")
@@ -197,6 +197,8 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		backend = v1.ExecutionBackend_EXECUTION_BACKEND_NSJAIL
 	case "docker":
 		backend = v1.ExecutionBackend_EXECUTION_BACKEND_DOCKER
+	case "kata":
+		backend = v1.ExecutionBackend_EXECUTION_BACKEND_KATA
 	case "firecracker":
 		backend = v1.ExecutionBackend_EXECUTION_BACKEND_FIRECRACKER
 	case "unkernel":
@@ -259,6 +261,9 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 			return 1
 		}
 		runner = unkernelToolRunner{runner}
+	}
+	if backend == v1.ExecutionBackend_EXECUTION_BACKEND_KATA {
+		runner = kataRunner{runner}
 	}
 
 	commands, err := dependencies.loadCommands(manifestPath.value, uint32(parsedManifestOwnerUID))
