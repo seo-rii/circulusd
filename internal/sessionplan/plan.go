@@ -115,7 +115,7 @@ func New(registry *extensionregistry.Registry, policy Policy) (*Planner, error) 
 		policy.Backend = executor.BackendNsJail
 	}
 	switch policy.Backend {
-	case executor.BackendNsJail:
+	case executor.BackendNsJail, executor.BackendGVisor:
 	case executor.BackendUnkernel:
 		if policy.Architecture != environment.ArchitectureAArch64 {
 			return nil, fmt.Errorf("%w: unkernel requires an aarch64 environment", ErrInvalidPolicy)
@@ -184,6 +184,9 @@ func (planner *Planner) Plan(ctx context.Context, request Request) (Plan, error)
 	}
 	if runtime.Environment.Artifacts.Unkernel != nil {
 		artifacts = append(artifacts, executor.BackendUnkernel)
+	}
+	if runtime.Environment.Artifacts.GVisor != nil {
+		artifacts = append(artifacts, executor.BackendGVisor)
 	}
 	selected, err := executor.ResolveBackend(planner.selection(artifacts))
 	if err != nil {
@@ -282,6 +285,10 @@ func cloneEnvironment(value environment.Revision) environment.Revision {
 	if value.Artifacts.Unkernel != nil {
 		artifact := *value.Artifacts.Unkernel
 		value.Artifacts.Unkernel = &artifact
+	}
+	if value.Artifacts.GVisor != nil {
+		artifact := *value.Artifacts.GVisor
+		value.Artifacts.GVisor = &artifact
 	}
 	return value
 }
