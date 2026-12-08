@@ -408,3 +408,37 @@ func id(t *testing.T, kind identity.Kind, fill byte) identity.ID {
 	}
 	return value
 }
+
+func TestSignedKataEnvironmentBindsSession(t *testing.T) {
+	f := newFixture(t)
+	f.environment.Artifacts = environment.BackendArtifacts{Kata: &environment.KataArtifact{ImageDigest: digest('9')}}
+	f.redigest(t)
+	for i := range f.records {
+		f.records[i].Revision.SupportedBackends = []environment.Backend{environment.BackendKata}
+		f.records[i].Assessment.AllowedExecutionBackends = []environment.Backend{environment.BackendKata}
+		f.sign(t, i)
+	}
+	f.policy.Backend = executor.BackendKata
+	f.policy.AllowedBackends = []executor.Backend{executor.BackendKata}
+	f.policy.HostCapabilities = []executor.Capability{{Backend: executor.BackendKata, Available: true}}
+	p, err := sessionplan.New(f.registry(t), f.policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := p.Plan(t.Context(), f.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = plan.Validate(); err != nil || plan.SandboxSpec().Backend != executor.BackendKata || plan.Environment().Artifacts.Kata.ImageDigest != digest('9') {
+		t.Fatalf("Kata plan: %v", err)
+	}
+	changed := plan.Environment()
+	changed.Artifacts.Kata.ImageDigest = digest('8')
+	if plan.Environment().Artifacts.Kata.ImageDigest == changed.Artifacts.Kata.ImageDigest {
+		t.Fatal("plan lent mutable Kata image pin")
+	}
+	hash, err := environment.DigestRevision(changed)
+	if err != nil || hash == plan.Environment().Digest {
+		t.Fatalf("image change did not alter revision: %v", err)
+	}
+}

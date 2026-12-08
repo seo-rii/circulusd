@@ -33,6 +33,7 @@ type Backend string
 
 const (
 	BackendNsJail      Backend = "nsjail"
+	BackendKata        Backend = "kata"
 	BackendDocker      Backend = "docker"
 	BackendFirecracker Backend = "firecracker"
 )
@@ -44,6 +45,7 @@ const (
 	InstallProfileDocker      InstallProfile = "docker"
 	InstallProfileFull        InstallProfile = "full"
 	InstallProfileFirecracker InstallProfile = "firecracker"
+	InstallProfileKata        InstallProfile = "kata"
 	InstallProfileDevelopment InstallProfile = "development"
 )
 
@@ -297,7 +299,13 @@ type FirecrackerConfiguration struct {
 	RootfsDirectory   string `yaml:"rootfsDirectory"`
 }
 
+type KataConfiguration struct {
+	Enabled     bool   `yaml:"enabled"`
+	ProfilePath string `yaml:"profilePath"`
+}
+
 type ExecutorsConfiguration struct {
+	Kata        KataConfiguration        `yaml:"kata"`
 	NsJail      NsJailConfiguration      `yaml:"nsjail"`
 	Docker      DockerConfiguration      `yaml:"docker"`
 	Firecracker FirecrackerConfiguration `yaml:"firecracker"`

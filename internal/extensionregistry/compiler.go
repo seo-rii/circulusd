@@ -38,7 +38,7 @@ func (registry *Registry) CompileRuntime(request CompileRequest) (RuntimeRevisio
 		return RuntimeRevision{}, fmt.Errorf("%w: unsupported architecture %q", ErrInvalidRequest, request.Architecture)
 	}
 	switch request.Backend {
-	case environment.BackendNsJail, environment.BackendDocker, environment.BackendFirecracker:
+	case environment.BackendNsJail, environment.BackendDocker, environment.BackendFirecracker, environment.BackendKata:
 	default:
 		return RuntimeRevision{}, fmt.Errorf("%w: unsupported backend %q", ErrInvalidRequest, request.Backend)
 	}
@@ -230,6 +230,10 @@ func (registry *Registry) CompileRuntime(request CompileRequest) (RuntimeRevisio
 	if resolvedEnvironment.Artifacts.NsJail != nil {
 		artifact := *resolvedEnvironment.Artifacts.NsJail
 		resolvedEnvironment.Artifacts.NsJail = &artifact
+	}
+	if resolvedEnvironment.Artifacts.Kata != nil {
+		artifact := *resolvedEnvironment.Artifacts.Kata
+		resolvedEnvironment.Artifacts.Kata = &artifact
 	}
 	if resolvedEnvironment.Artifacts.Docker != nil {
 		artifact := *resolvedEnvironment.Artifacts.Docker

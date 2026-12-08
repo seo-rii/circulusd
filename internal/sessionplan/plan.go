@@ -1,4 +1,4 @@
-// Package sessionplan composes signed extension compilation and exact NsJail
+// Package sessionplan composes signed extension compilation and exact native backend
 // selection into one immutable session/sandbox plan. Planning performs no
 // session admission, provider calls or filesystem operations. Its output is
 // configuration, not an authorization or production-conformance proof; callers
@@ -26,12 +26,13 @@ var (
 const maximumSharedInteger = uint64(9_007_199_254_740_991)
 
 // Policy is supplied by trusted composition, not public JSON or extension
-// configuration. The first single-node profile always selects NsJail with no
-// fallback. Capability availability does not attest kernel qualification.
+// configuration. Backend defaults to NsJail. Fallback is disabled.
+// Capability availability does not attest kernel qualification.
 type Policy struct {
 	TenantID         identity.ID
 	Architecture     environment.Architecture
 	Mode             executor.DeploymentMode
+	Backend          executor.Backend
 	AllowedBackends  []executor.Backend
 	HostCapabilities []executor.Capability
 	// MinimumIsolation applies to the Agent process. Native tool backends are
@@ -110,6 +111,14 @@ func New(registry *extensionregistry.Registry, policy Policy) (*Planner, error) 
 		(policy.Architecture != environment.ArchitectureX8664 && policy.Architecture != environment.ArchitectureAArch64) {
 		return nil, ErrInvalidPolicy
 	}
+	if policy.Backend == "" {
+		policy.Backend = executor.BackendNsJail
+	}
+	switch policy.Backend {
+	case executor.BackendNsJail, executor.BackendKata:
+	default:
+		return nil, fmt.Errorf("%w: unsupported session backend %q", ErrInvalidPolicy, policy.Backend)
+	}
 	policy.AllowedBackends = append([]executor.Backend(nil), policy.AllowedBackends...)
 	policy.HostCapabilities = append([]executor.Capability(nil), policy.HostCapabilities...)
 	policy.Workerd.CompatibilityFlags = append([]string(nil), policy.Workerd.CompatibilityFlags...)
@@ -124,7 +133,7 @@ func New(registry *extensionregistry.Registry, policy Policy) (*Planner, error) 
 	if _, err := planner.sandbox(policy.EffectivePolicyDigest, "policy-validation").CanonicalCacheKey(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidPolicy, err)
 	}
-	if _, err := executor.ResolveBackend(planner.selection([]executor.Backend{executor.BackendNsJail})); err != nil {
+	if _, err := executor.ResolveBackend(planner.selection([]executor.Backend{policy.Backend})); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidPolicy, err)
 	}
 	return planner, nil
@@ -148,7 +157,7 @@ func (planner *Planner) Plan(ctx context.Context, request Request) (Plan, error)
 	policy := planner.policy
 	runtime, err := planner.registry.CompileRuntime(extensionregistry.CompileRequest{
 		Selections: selections, Configuration: request.Configuration, Workerd: policy.Workerd, Pi: policy.Pi,
-		Architecture: policy.Architecture, Backend: environment.BackendNsJail,
+		Architecture: policy.Architecture, Backend: environment.Backend(policy.Backend),
 		PolicyGeneration: policy.PolicyGeneration, PolicyMinimumIsolation: policy.MinimumIsolation,
 	})
 	if err != nil {
@@ -157,9 +166,9 @@ func (planner *Planner) Plan(ctx context.Context, request Request) (Plan, error)
 	if err := ctx.Err(); err != nil {
 		return Plan{}, err
 	}
-	// Registry checks each signed extension and assessment against NsJail and
+	// Registry checks each signed extension and assessment against the selected backend and
 	// revalidates the resolver result. Never accept a caller's artifact list.
-	artifacts := make([]executor.Backend, 0, 3)
+	artifacts := make([]executor.Backend, 0, 4)
 	if runtime.Environment.Artifacts.NsJail != nil {
 		artifacts = append(artifacts, executor.BackendNsJail)
 	}
@@ -169,11 +178,14 @@ func (planner *Planner) Plan(ctx context.Context, request Request) (Plan, error)
 	if runtime.Environment.Artifacts.Firecracker != nil {
 		artifacts = append(artifacts, executor.BackendFirecracker)
 	}
+	if runtime.Environment.Artifacts.Kata != nil {
+		artifacts = append(artifacts, executor.BackendKata)
+	}
 	selected, err := executor.ResolveBackend(planner.selection(artifacts))
 	if err != nil {
 		return Plan{}, fmt.Errorf("select session backend: %w", err)
 	}
-	if selected.Resolved != executor.BackendNsJail || selected.FallbackUsed || selected.SecurityDowngrade || runtime.Backend != environment.BackendNsJail {
+	if selected.Resolved != policy.Backend || selected.FallbackUsed || selected.SecurityDowngrade || runtime.Backend != environment.Backend(policy.Backend) {
 		return Plan{}, ErrInvalidPlan
 	}
 	sandbox := planner.sandbox(runtime.Environment.Digest, request.SessionID.String())
@@ -185,22 +197,22 @@ func (planner *Planner) Plan(ctx context.Context, request Request) (Plan, error)
 		seal: planSeal, mode: policy.Mode, runtime: cloneRuntime(runtime), sandbox: sandbox, cache: cache,
 		binding: SessionBinding{TenantID: policy.TenantID, UserID: request.UserID, SessionID: request.SessionID, WorkspaceID: request.WorkspaceID,
 			RuntimeRevisionDigest: runtime.Digest, EnvironmentDigest: runtime.Environment.Digest, EnvironmentRevisionID: runtime.Environment.ID,
-			Architecture: policy.Architecture, Backend: executor.BackendNsJail, PolicyGeneration: policy.PolicyGeneration,
+			Architecture: policy.Architecture, Backend: policy.Backend, PolicyGeneration: policy.PolicyGeneration,
 			AuthorizationGeneration: policy.AuthorizationGeneration},
 	}, nil
 }
 
 func (planner *Planner) selection(artifacts []executor.Backend) executor.BackendSelection {
-	return executor.BackendSelection{Mode: planner.policy.Mode, ToolOrSession: executor.BackendNsJail,
-		ServerAllowed: planner.policy.AllowedBackends, RegistryAllowed: []executor.Backend{executor.BackendNsJail},
-		ExtensionSupported: []executor.Backend{executor.BackendNsJail}, EnvironmentArtifacts: artifacts,
+	return executor.BackendSelection{Mode: planner.policy.Mode, ToolOrSession: planner.policy.Backend,
+		ServerAllowed: planner.policy.AllowedBackends, RegistryAllowed: []executor.Backend{planner.policy.Backend},
+		ExtensionSupported: []executor.Backend{planner.policy.Backend}, EnvironmentArtifacts: artifacts,
 		HostCapabilities: planner.policy.HostCapabilities, MinimumIsolation: executor.IsolationSharedKernel,
 		Fallback: executor.BackendFallbackPolicy{Mode: executor.FallbackDisabled}}
 }
 
 func (planner *Planner) sandbox(environmentDigest, sessionID string) executor.SandboxSpec {
 	p := planner.policy
-	return executor.SandboxSpec{LaunchAuthority: planner.authority, Backend: executor.BackendNsJail, EnvironmentDigest: environmentDigest,
+	return executor.SandboxSpec{LaunchAuthority: planner.authority, Backend: p.Backend, EnvironmentDigest: environmentDigest,
 		ResourceDigest: p.ResourceDigest, NetworkDigest: p.NetworkDigest, EffectivePolicyDigest: p.EffectivePolicyDigest,
 		SecretExposure: p.SecretExposure, SandboxProtocolVersion: p.SandboxProtocolVersion, IdleTimeoutSeconds: p.IdleTimeoutSeconds,
 		MaximumLifetimeSeconds: p.MaximumLifetimeSeconds, WorkspaceAccess: p.WorkspaceAccess, Projection: executor.ProjectionMaterializedManifest,
@@ -211,7 +223,7 @@ func (plan Plan) Validate() error {
 	if plan.seal != planSeal || plan.binding.SessionID.Kind() != identity.Session ||
 		plan.binding.RuntimeRevisionDigest != plan.runtime.Digest || plan.binding.EnvironmentDigest != plan.runtime.Environment.Digest ||
 		plan.binding.EnvironmentDigest != plan.sandbox.EnvironmentDigest || plan.binding.EnvironmentRevisionID != plan.runtime.Environment.ID ||
-		plan.binding.Backend != executor.BackendNsJail || plan.sandbox.Backend != executor.BackendNsJail ||
+		plan.binding.Backend != plan.sandbox.Backend || plan.runtime.Backend != environment.Backend(plan.binding.Backend) ||
 		plan.sandbox.Scope.Kind != executor.ScopeSession || plan.sandbox.Scope.Identity != plan.binding.SessionID.String() {
 		return ErrInvalidPlan
 	}
@@ -262,6 +274,10 @@ func cloneEnvironment(value environment.Revision) environment.Revision {
 	if value.Artifacts.Firecracker != nil {
 		artifact := *value.Artifacts.Firecracker
 		value.Artifacts.Firecracker = &artifact
+	}
+	if value.Artifacts.Kata != nil {
+		artifact := *value.Artifacts.Kata
+		value.Artifacts.Kata = &artifact
 	}
 	return value
 }

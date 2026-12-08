@@ -26,6 +26,7 @@ type Backend string
 
 const (
 	BackendNsJail      Backend = "nsjail"
+	BackendKata        Backend = "kata"
 	BackendDocker      Backend = "docker"
 	BackendFirecracker Backend = "firecracker"
 )
@@ -49,7 +50,10 @@ type FirecrackerArtifact struct {
 	RootfsDigest string
 }
 
+type KataArtifact struct{ ImageDigest string }
+
 type BackendArtifacts struct {
+	Kata        *KataArtifact
 	NsJail      *NsJailArtifact
 	Docker      *DockerArtifact
 	Firecracker *FirecrackerArtifact

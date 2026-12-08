@@ -199,7 +199,7 @@ func (configuration Configuration) Validate() error {
 	}
 	seenBackends := make(map[Backend]struct{}, len(configuration.Execution.AllowedBackends))
 	for _, backend := range configuration.Execution.AllowedBackends {
-		if backend != BackendNsJail && backend != BackendDocker && backend != BackendFirecracker {
+		if backend != BackendNsJail && backend != BackendDocker && backend != BackendFirecracker && backend != BackendKata {
 			return fmt.Errorf("%w: unknown execution backend", ErrInvalidConfiguration)
 		}
 		if _, duplicate := seenBackends[backend]; duplicate {
@@ -212,6 +212,8 @@ func (configuration Configuration) Validate() error {
 			enabled = configuration.Executors.NsJail.Enabled
 		case BackendDocker:
 			enabled = configuration.Executors.Docker.Enabled
+		case BackendKata:
+			enabled = configuration.Executors.Kata.Enabled
 		case BackendFirecracker:
 			enabled = configuration.Executors.Firecracker.Enabled
 		}
@@ -221,10 +223,11 @@ func (configuration Configuration) Validate() error {
 	}
 	_, nsJailAllowed := seenBackends[BackendNsJail]
 	_, dockerAllowed := seenBackends[BackendDocker]
+	_, kataAllowed := seenBackends[BackendKata]
 	_, firecrackerAllowed := seenBackends[BackendFirecracker]
 	if configuration.Executors.NsJail.Enabled != nsJailAllowed ||
 		configuration.Executors.Docker.Enabled != dockerAllowed ||
-		configuration.Executors.Firecracker.Enabled != firecrackerAllowed {
+		configuration.Executors.Firecracker.Enabled != firecrackerAllowed || configuration.Executors.Kata.Enabled != kataAllowed {
 		return fmt.Errorf("%w: execution backend enablement", ErrInvalidConfiguration)
 	}
 	if _, allowed := seenBackends[configuration.Execution.DefaultBackend]; !allowed {
@@ -255,6 +258,9 @@ func (configuration Configuration) Validate() error {
 		((configuration.Executors.Docker.Mode != "system" && configuration.Executors.Docker.Mode != "rootless") ||
 			configuration.Executors.Docker.Socket.scheme != "unix") {
 		return fmt.Errorf("%w: docker executor", ErrInvalidConfiguration)
+	}
+	if configuration.Executors.Kata.Enabled && !validNonRootPath(configuration.Executors.Kata.ProfilePath) {
+		return fmt.Errorf("%w: Kata executor profile path", ErrInvalidConfiguration)
 	}
 	if configuration.Executors.Firecracker.Enabled &&
 		(!validNonRootPath(configuration.Executors.Firecracker.FirecrackerBinary) ||
@@ -383,18 +389,20 @@ func (configuration Configuration) ValidateForProfile(profile InstallProfile) er
 	defaultBackend := configuration.Execution.DefaultBackend
 	valid := false
 	switch profile {
+	case InstallProfileKata:
+		valid = configuration.Executors.Kata.Enabled && len(configuration.Execution.AllowedBackends) == 1 && defaultBackend == BackendKata
 	case InstallProfileLightweight:
-		valid = nsJailEnabled && !dockerEnabled && !firecrackerEnabled && defaultBackend == BackendNsJail
+		valid = !configuration.Executors.Kata.Enabled && nsJailEnabled && !dockerEnabled && !firecrackerEnabled && defaultBackend == BackendNsJail
 	case InstallProfileDocker:
-		valid = !nsJailEnabled && dockerEnabled && !firecrackerEnabled && defaultBackend == BackendDocker
+		valid = !configuration.Executors.Kata.Enabled && !nsJailEnabled && dockerEnabled && !firecrackerEnabled && defaultBackend == BackendDocker
 	case InstallProfileFirecracker:
-		valid = !nsJailEnabled && !dockerEnabled && firecrackerEnabled && defaultBackend == BackendFirecracker
+		valid = !configuration.Executors.Kata.Enabled && !nsJailEnabled && !dockerEnabled && firecrackerEnabled && defaultBackend == BackendFirecracker
 	case InstallProfileFull:
 		validDefault := defaultBackend == BackendDocker || defaultBackend == BackendNsJail
 		valid = validDefault && (!configuration.StrictInstall ||
 			(nsJailEnabled && dockerEnabled && firecrackerEnabled))
 	case InstallProfileDevelopment:
-		valid = (nsJailEnabled || dockerEnabled) && !firecrackerEnabled
+		valid = !configuration.Executors.Kata.Enabled && (nsJailEnabled || dockerEnabled) && !firecrackerEnabled
 	}
 	if !valid {
 		return fmt.Errorf("%w: %s", ErrInstallProfileMismatch, profile)

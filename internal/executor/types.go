@@ -29,6 +29,7 @@ type Backend string
 const (
 	BackendNsJail      Backend = "nsjail"
 	BackendDocker      Backend = "docker"
+	BackendKata        Backend = "kata"
 	BackendFirecracker Backend = "firecracker"
 	BackendMock        Backend = "mock"
 )
