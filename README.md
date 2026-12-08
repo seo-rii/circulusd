@@ -40,6 +40,8 @@ the sessions.
 - [Import a lifecycle hook into an embedded Pi engine](workers/pi-runtime/README.md#import-a-pi-runtime-extension) or [validate an offline extension bundle](packages/extension-manifest/README.md).
 - [Configure a model provider or enable the Python tool](harness/README.md).
 
+For registered WebAssembly CLI tools, see [Run a WASI formatter or converter](docs/reference/wasi-tools.md).
+
 ## Development
 
 Prerequisites are pinned in `.tool-versions`. The root uses one Go module and a pnpm workspace.
