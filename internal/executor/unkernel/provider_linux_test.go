@@ -177,7 +177,7 @@ func TestStopInterruptsFinalization(t *testing.T) {
 	vm := (*instances)[0]
 	vm.signalExport = func() error { close(entered); return nil }
 	errs := make(chan error, 1)
-	go func() { errs <- p.FinalizeWorkspace(t.Context(), r.Handle, spec.LaunchAuthority, io.Discard) }()
+	go func() { errs <- p.FinalizeWorkspace(t.Context(), r.Handle, spec.LaunchAuthority, new(bytes.Buffer)) }()
 	<-entered
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
@@ -310,7 +310,7 @@ func TestStagedExportRetainsHostBudget(t *testing.T) {
 	}
 	writer := &pausedWriter{entered: make(chan struct{}), release: make(chan struct{})}
 	finished := make(chan error, 1)
-	go func() { finished <- p.FinalizeWorkspace(t.Context(), r.Handle, s.LaunchAuthority, writer) }()
+	go func() { finished <- p.finalize(t.Context(), r.Handle, s.LaunchAuthority, writer) }()
 	<-writer.entered
 	if err := p.Stop(t.Context(), r.Handle); err != nil {
 		t.Fatal(err)
@@ -326,5 +326,86 @@ func TestStagedExportRetainsHostBudget(t *testing.T) {
 	}
 	if _, err = p.EnsureSandbox(t.Context(), req); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDestroyAuthorizedChecksTheLatestFenceBeforeStopping(t *testing.T) {
+	c := testConfig(t)
+	spec, tenant := testSpec(t, c)
+	p, _ := newFixture(t, c)
+	req := executor.EnsureRequest{Mode: executor.DeploymentProduction, Spec: spec}
+	first, err := p.EnsureSandbox(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := executor.NewLaunchAuthority(tenant, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Spec.LaunchAuthority = current
+	reused, err := p.EnsureSandbox(t.Context(), req)
+	if err != nil || reused.Handle != first.Handle {
+		t.Fatalf("advance = %v,%v", reused, err)
+	}
+	if err = p.DestroyAuthorized(t.Context(), first.Handle, spec.LaunchAuthority); !errors.Is(err, executor.ErrStaleAuthority) {
+		t.Fatalf("stale destroy = %v", err)
+	}
+	health, err := p.Health(t.Context(), reused.Handle)
+	if err != nil || !health.AcceptingWork {
+		t.Fatalf("stale destroy affected live VM: %v,%v", health, err)
+	}
+	if err = p.DestroyAuthorized(t.Context(), reused.Handle, current); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.DestroyAuthorized(t.Context(), reused.Handle, current); err != nil {
+		t.Fatalf("retry = %v", err)
+	}
+	again, err := p.EnsureSandbox(t.Context(), req)
+	if err != nil || again.Handle == reused.Handle {
+		t.Fatalf("recreated = %v,%v", again, err)
+	}
+	if err = p.DestroyAuthorized(t.Context(), reused.Handle, current); !errors.Is(err, executor.ErrStaleHandle) {
+		t.Fatalf("old VM handle destroy = %v", err)
+	}
+}
+
+func TestProjectionIOAdmitsOnlyBoundedStaging(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	if validateArchiveSource(reader) == nil || validateArchiveSink(writer) == nil {
+		t.Fatal("pipe admitted")
+	}
+	if validateArchiveSource(io.MultiReader(strings.NewReader("tar"))) == nil || validateArchiveSink(&pausedWriter{}) == nil {
+		t.Fatal("unbounded stream admitted")
+	}
+	file, err := os.CreateTemp(t.TempDir(), "staged-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err = validateArchiveSink(file); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = file.WriteString("tar"); err != nil {
+		t.Fatal(err)
+	}
+	if validateArchiveSink(file) == nil {
+		t.Fatal("nonempty output file admitted")
+	}
+	if _, err = file.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if err = validateArchiveSource(file); err != nil {
+		t.Fatal(err)
+	}
+	if err = file.Chmod(0644); err != nil {
+		t.Fatal(err)
+	}
+	if validateArchiveSource(file) == nil {
+		t.Fatal("shared staging file admitted")
 	}
 }

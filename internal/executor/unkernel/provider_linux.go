@@ -124,10 +124,15 @@ func (p *Provider) EnsureSandbox(ctx context.Context, req executor.EnsureRequest
 }
 
 // EnsureWorkspace creates a fresh guest seeded with a trusted bounded tar projection.
-// A previously live guest may already contain different workspace contents.
+// The source must be a dedicated private local regular file or an in-memory
+// bytes.Buffer, bytes.Reader or strings.Reader. A previously live guest may
+// already contain different workspace contents.
 func (p *Provider) EnsureWorkspace(ctx context.Context, req executor.EnsureRequest, archive io.Reader) (executor.EnsureResult, error) {
-	if archive == nil {
-		return executor.EnsureResult{}, errors.New("unkernel: missing workspace archive")
+	if p == nil || ctx == nil {
+		return executor.EnsureResult{}, executor.ErrInvalidSpec
+	}
+	if err := validateArchiveSource(archive); err != nil {
+		return executor.EnsureResult{}, err
 	}
 	return p.ensure(ctx, req, archive)
 }
@@ -436,6 +441,10 @@ func (p *Provider) beginStop(r *record) {
 }
 
 func (p *Provider) Stop(ctx context.Context, handle executor.SandboxHandle) error {
+	return p.stop(ctx, handle, nil)
+}
+
+func (p *Provider) stop(ctx context.Context, handle executor.SandboxHandle, authority *executor.LaunchAuthority) error {
 	if p == nil || ctx == nil {
 		return executor.ErrInvalidSpec
 	}
@@ -443,7 +452,10 @@ func (p *Provider) Stop(ctx context.Context, handle executor.SandboxHandle) erro
 		return err
 	}
 	p.mu.Lock()
-	_, r, err := p.lookup(handle)
+	s, r, err := p.lookup(handle)
+	if err == nil && authority != nil && !s.fence.Authorizes(*authority) {
+		err = executor.ErrStaleAuthority
+	}
 	if err != nil {
 		p.mu.Unlock()
 		return err
@@ -462,12 +474,26 @@ func (p *Provider) Stop(ctx context.Context, handle executor.SandboxHandle) erro
 }
 
 func (p *Provider) Destroy(ctx context.Context, handle executor.SandboxHandle) error {
-	if err := p.Stop(ctx, handle); err != nil {
+	return p.destroy(ctx, handle, nil)
+}
+
+// DestroyAuthorized releases the guest owned by this exact session authority.
+// Admission and the transition to draining share the fence lock, so an older
+// session cannot stop a ready VM that a newer authority already reused.
+func (p *Provider) DestroyAuthorized(ctx context.Context, handle executor.SandboxHandle, authority executor.LaunchAuthority) error {
+	return p.destroy(ctx, handle, &authority)
+}
+
+func (p *Provider) destroy(ctx context.Context, handle executor.SandboxHandle, authority *executor.LaunchAuthority) error {
+	if err := p.stop(ctx, handle, authority); err != nil {
 		return err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, r, err := p.lookup(handle)
+	s, r, err := p.lookup(handle)
+	if err == nil && authority != nil && !s.fence.Authorizes(*authority) {
+		err = executor.ErrStaleAuthority
+	}
 	if err != nil {
 		return err
 	}
@@ -526,11 +552,20 @@ func (c Config) admits(spec executor.SandboxSpec) error {
 
 // FinalizeWorkspace ends admission, asks the trusted launcher to quiesce the
 // guest, and writes its final bounded tar. The caller must discard the output
-// on error. The handle stays stopped until Destroy closes its staging area.
+// on error. The sink must be an empty bytes.Buffer or an empty private local
+// regular file. The sink and source of a transfer are exclusively caller-owned
+// for its duration; sockets, pipes and other unbounded streams are rejected.
 func (p *Provider) FinalizeWorkspace(ctx context.Context, handle executor.SandboxHandle, authority executor.LaunchAuthority, writer io.Writer) error {
-	if p == nil || ctx == nil || writer == nil {
-		return errors.New("unkernel: nil workspace writer")
+	if p == nil || ctx == nil {
+		return executor.ErrInvalidSpec
 	}
+	if err := validateArchiveSink(writer); err != nil {
+		return err
+	}
+	return p.finalize(ctx, handle, authority, writer)
+}
+
+func (p *Provider) finalize(ctx context.Context, handle executor.SandboxHandle, authority executor.LaunchAuthority, writer io.Writer) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -594,7 +629,7 @@ func (p *Provider) FinalizeWorkspace(ctx context.Context, handle executor.Sandbo
 	if stat.Size() <= 0 || stat.Size() > maxArchiveBytes {
 		return errors.New("unkernel: invalid workspace export size")
 	}
-	n, err := io.Copy(writer, io.LimitReader(output, stat.Size()))
+	n, err := io.Copy(writer, archiveReader{ctx, io.LimitReader(output, stat.Size())})
 	if err != nil {
 		return err
 	}

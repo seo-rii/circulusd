@@ -21,6 +21,7 @@ import (
 	"github.com/hancomac/circulusd/internal/executor"
 	"github.com/hancomac/circulusd/internal/identity"
 	"github.com/hancomac/circulusd/internal/sandboxrpc"
+	"golang.org/x/sys/unix"
 )
 
 // Config binds a local offline installation to one trusted environment and
@@ -226,7 +227,7 @@ func launch(ctx context.Context, c Config, id identity.ID, generation uint64, sp
 		if err != nil {
 			return nil, err
 		}
-		n, copyErr := io.Copy(file, io.LimitReader(archive, maxArchiveBytes+1))
+		n, copyErr := io.Copy(file, archiveReader{ctx, io.LimitReader(archive, maxArchiveBytes+1)})
 		if err = errors.Join(copyErr, file.Close()); err != nil {
 			return nil, err
 		}
@@ -375,4 +376,91 @@ func receiveArchive(file io.Writer, pipe io.Reader) error {
 		return err
 	}
 	return nil
+}
+
+// Bounded archive transfer accepts only service-owned local staging files or
+// concrete memory readers/writers. A general io.Reader or io.Writer can block
+// past the deadline and retain a VM reservation forever.
+func validateArchiveSource(input io.Reader) error {
+	var size int64
+	switch v := input.(type) {
+	case *bytes.Reader:
+		if v != nil {
+			size = int64(v.Len())
+		}
+	case *bytes.Buffer:
+		if v != nil {
+			size = int64(v.Len())
+		}
+	case *strings.Reader:
+		if v != nil {
+			size = int64(v.Len())
+		}
+	case *os.File:
+		var err error
+		size, err = stagedFileSize(v, false)
+		if err != nil {
+			return err
+		}
+	default:
+		return errors.New("unkernel: workspace source must be a private staged file or in-memory archive")
+	}
+	if size <= 0 || size > maxArchiveBytes {
+		return errors.New("unkernel: invalid workspace input archive size")
+	}
+	return nil
+}
+
+func validateArchiveSink(output io.Writer) error {
+	switch v := output.(type) {
+	case *bytes.Buffer:
+		if v != nil && v.Len() == 0 {
+			return nil
+		}
+	case *os.File:
+		_, err := stagedFileSize(v, true)
+		return err
+	}
+	return errors.New("unkernel: workspace sink must be an empty private staged file or bytes.Buffer")
+}
+
+func stagedFileSize(file *os.File, writing bool) (int64, error) {
+	if file == nil {
+		return 0, errors.New("unkernel: missing workspace staging file")
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || int(stat.Uid) != os.Geteuid() || stat.Nlink > 1 {
+		return 0, errors.New("unkernel: workspace staging file must be private and owned by executord")
+	}
+	flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
+	if err != nil {
+		return 0, err
+	}
+	if flags&unix.O_PATH != 0 || (writing && flags&unix.O_ACCMODE == unix.O_RDONLY) || (!writing && flags&unix.O_ACCMODE == unix.O_WRONLY) {
+		return 0, errors.New("unkernel: workspace staging file has incompatible access mode")
+	}
+	offset, err := file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, err
+	}
+	if writing && (offset != 0 || info.Size() != 0) {
+		return 0, errors.New("unkernel: workspace output staging file must be empty")
+	}
+	return info.Size() - offset, nil
+}
+
+type archiveReader struct {
+	ctx   context.Context
+	input io.Reader
+}
+
+func (r archiveReader) Read(data []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.input.Read(data)
 }
