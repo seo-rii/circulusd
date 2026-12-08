@@ -194,6 +194,8 @@ const (
 	ProcessContainmentProcessGroup ProcessContainment = "process-group"
 	// ProcessContainmentCgroup: each process has its own cgroup v2 kill domain.
 	ProcessContainmentCgroup ProcessContainment = "cgroup"
+	// ProcessContainmentGVisor scopes signals to a whole runsc container.
+	ProcessContainmentGVisor ProcessContainment = "gvisor-sandbox"
 )
 
 // ProcessSignal always targets the runner's process group abstraction.

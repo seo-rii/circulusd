@@ -116,6 +116,7 @@ func ExecutordProfile() Profile {
 			"execution.docker",
 			"execution.environments",
 			"execution.firecracker",
+			"execution.gvisor",
 			"execution.nsjail",
 			"execution.unkernel",
 		},

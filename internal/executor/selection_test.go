@@ -403,3 +403,30 @@ func TestUnkernelSelectionHonorsIsolationAndExplicitFallback(t *testing.T) {
 		t.Fatalf("guest kernel to shared kernel downgrade: %v", err)
 	}
 }
+
+func TestGVisorSelectionHonorsIsolationAndExplicitFallback(t *testing.T) {
+	selection := backendSelection(func(s *executor.BackendSelection) {
+		s.ToolOrSession = executor.BackendGVisor
+		s.ServerAllowed = append(s.ServerAllowed, executor.BackendGVisor)
+		s.RegistryAllowed = append(s.RegistryAllowed, executor.BackendGVisor)
+		s.ExtensionSupported = append(s.ExtensionSupported, executor.BackendGVisor)
+		s.EnvironmentArtifacts = append(s.EnvironmentArtifacts, executor.BackendGVisor)
+		s.HostCapabilities = append(s.HostCapabilities, executor.Capability{Backend: executor.BackendGVisor, Available: true})
+	})
+	if result, err := executor.ResolveBackend(selection); err != nil || result.Resolved != executor.BackendGVisor || result.FallbackUsed {
+		t.Fatalf("gvisor selection: %+v %v", result, err)
+	}
+	selection.MinimumIsolation = executor.IsolationMicroVM
+	if _, err := executor.ResolveBackend(selection); !errors.Is(err, executor.ErrSecurityDowngrade) {
+		t.Fatalf("microVM requirement: %v", err)
+	}
+	selection.MinimumIsolation = executor.IsolationSharedKernel
+	selection.EnvironmentArtifacts = []executor.Backend{executor.BackendDocker}
+	if _, err := executor.ResolveBackend(selection); !errors.Is(err, executor.ErrBackendUnavailable) {
+		t.Fatalf("missing artifact silently selected another backend: %v", err)
+	}
+	selection.Fallback = executor.BackendFallbackPolicy{Mode: executor.FallbackExplicit, Order: []executor.Backend{executor.BackendDocker}}
+	if _, err := executor.ResolveBackend(selection); !errors.Is(err, executor.ErrSecurityDowngrade) {
+		t.Fatalf("guest kernel to shared kernel downgrade: %v", err)
+	}
+}

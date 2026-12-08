@@ -83,6 +83,7 @@ func NewDevelopmentExecRunner() Runner {
 }
 
 type developmentExecRunner struct {
+	sysProcAttr func(*syscall.SysProcAttr)
 	// newContainer, when set, gives each process its own kill domain.
 	newContainer func() (processContainer, error)
 }
@@ -107,6 +108,9 @@ func (runner developmentExecRunner) Start(ctx context.Context, spec RunSpec) (Ru
 	command.Dir = spec.WorkingDirectory
 	command.Env = environment
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if runner.sysProcAttr != nil {
+		runner.sysProcAttr(command.SysProcAttr)
+	}
 	var container processContainer
 	if runner.newContainer != nil {
 		if container, err = runner.newContainer(); err != nil {

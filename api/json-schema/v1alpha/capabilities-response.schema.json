@@ -75,6 +75,9 @@
         },
         "unkernel": {
           "$ref": "#/$defs/backendCapability"
+        },
+        "gvisor": {
+          "$ref": "#/$defs/backendCapability"
         }
       }
     },
@@ -136,6 +139,9 @@
               },
               "unkernel": {
                 "$ref": "#/$defs/resourceLimits"
+              },
+              "gvisor": {
+                "$ref": "#/$defs/resourceLimits"
               }
             }
           }
@@ -179,7 +185,7 @@
     },
     "backend": {
       "type": "string",
-      "enum": ["nsjail", "docker", "firecracker", "unkernel"]
+      "enum": ["nsjail", "docker", "firecracker", "unkernel", "gvisor"]
     },
     "status": {
       "type": "object",

@@ -395,6 +395,14 @@ func TestValidateForProfileEnforcesInstallMatrix(t *testing.T) {
 			value = strings.Replace(value, "nsjail:\n    enabled: true", "nsjail:\n    enabled: false", 1)
 			return strings.Replace(value, "docker:\n    enabled: true", "docker:\n    enabled: false", 1)
 		}},
+		{name: "gvisor", profile: config.InstallProfileGVisor, configure: func(value string) string {
+			value = strings.Replace(value, "allowedBackends: [nsjail, docker, firecracker]", "allowedBackends: [gvisor]", 1)
+			value = strings.Replace(value, "defaultBackend: docker", "defaultBackend: gvisor", 1)
+			for _, name := range []string{"nsjail", "docker", "firecracker"} {
+				value = strings.Replace(value, name+":\n    enabled: true", name+":\n    enabled: false", 1)
+			}
+			return strings.Replace(value, "executors:\n", "executors:\n  gvisor:\n    enabled: true\n", 1)
+		}},
 		{name: "full", profile: config.InstallProfileFull, configure: func(value string) string { return value }},
 		{name: "development nsjail and docker", profile: config.InstallProfileDevelopment, configure: func(value string) string {
 			value = strings.Replace(value, "allowedBackends: [nsjail, docker, firecracker]", "allowedBackends: [nsjail, docker]", 1)

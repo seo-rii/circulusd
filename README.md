@@ -8,7 +8,7 @@ The implementation follows [SPEC.md](SPEC.md), Draft v0.3.2. The non-negotiable 
 - an external call requires a state-issued dispatch permit after a durable commit;
 - a Workspace durable object owns revisions, the single mutable lease, and its invocation ledger;
 - Pi Workers, workerd shards, sandboxes, containers, and microVMs are disposable caches;
-- NsJail, Docker, Firecracker, and unkernel never silently fall back to another backend;
+- execution backend selection fails closed when the requested backend is unavailable;
 - mock components are development-only and never count as real conformance.
 
 ## Quick start
@@ -143,7 +143,9 @@ one-use 32-byte nonce pipe. A complete invocation has this shape:
   3<"$CIRCULUSD_LAUNCH_NONCE_PIPE"
 ```
 
-The backend must be `nsjail`, `docker`, `firecracker`, or `unkernel`, and the environment
+The gVisor runner starts each approved Linux command with a pinned, rootless `runsc` using systrap. See [the gVisor guide](docs/gvisor.md).
+
+The backend must be `nsjail`, `docker`, `firecracker`, `unkernel`, or `gvisor`, and the environment
 digest must be `sha256:` followed by 64 lowercase hexadecimal digits. The
 manifest owner must be a canonical non-root UID and the sandbox generation must
 be positive. These values are fixed before the control socket opens; they are

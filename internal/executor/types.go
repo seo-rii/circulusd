@@ -31,6 +31,7 @@ const (
 	BackendDocker      Backend = "docker"
 	BackendFirecracker Backend = "firecracker"
 	BackendUnkernel    Backend = "unkernel"
+	BackendGVisor      Backend = "gvisor"
 	BackendMock        Backend = "mock"
 )
 
