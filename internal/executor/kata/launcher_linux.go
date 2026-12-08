@@ -45,15 +45,15 @@ func (c cluster) cmd(ctx context.Context, args ...string) *exec.Cmd {
 }
 
 type limitedOutput struct {
-	bytes.Buffer
+	buf bytes.Buffer
 	max int
 }
 
 func (b *limitedOutput) Write(data []byte) (int, error) {
-	if len(data) > b.max-b.Len() {
+	if len(data) > b.max-b.buf.Len() {
 		return 0, errors.New("kata: kubectl response exceeds limit")
 	}
-	return b.Buffer.Write(data)
+	return b.buf.Write(data)
 }
 func (c cluster) run(ctx context.Context, stdin []byte, args ...string) (object, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -65,11 +65,11 @@ func (c cluster) run(ctx context.Context, stdin []byte, args ...string) (object,
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("kata: kubectl %s: %w", args[0], err)
 	}
-	if out.Len() == 0 {
+	if out.buf.Len() == 0 {
 		return nil, nil
 	}
 	var result object
-	err := json.Unmarshal(out.Bytes(), &result)
+	err := json.Unmarshal(out.buf.Bytes(), &result)
 	return result, err
 }
 func (c cluster) verifyClass(ctx context.Context) error {

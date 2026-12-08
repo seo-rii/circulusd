@@ -137,6 +137,23 @@ func profile(t *testing.T, dir string) Profile {
 	return Profile{ProtectionExpiresAtUnixMS: time.Now().Add(40 * time.Second).UnixMilli(), Binding: binding, Kubectl: binary, Kubeconfig: dir, Context: "example", Namespace: "tools", RuntimeClass: "private-kata", RuntimeClassUID: "class-uid", Handler: "kata-qemu", NodePool: "approved", Image: "registry.local/circulusd/sandbox@" + d, EnvironmentDigest: d, ResourceDigest: d, NetworkDigest: d, EffectivePolicyDigest: d, MaxSeconds: 60}
 }
 
+func TestKubectlResponseSizeLimit(t *testing.T) {
+	dir := t.TempDir()
+	api := cluster{profile(t, dir)}
+	const limit = 1 << 20
+	for _, size := range []int{limit, limit + 1} {
+		payload := bytes.Repeat([]byte(" "), size)
+		copy(payload, "{}")
+		if err := os.WriteFile(filepath.Join(dir, "pod"), payload, 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := api.get(t.Context(), "test-pod")
+		if (err == nil) != (size == limit) {
+			t.Fatalf("kubectl response of %d bytes: %v", size, err)
+		}
+	}
+}
+
 func TestAuthenticatedControlAndPodCleanup(t *testing.T) {
 	t.Setenv("GORACE", "atexit_sleep_ms=0")
 	dir, err := os.MkdirTemp("", "kata-test-")
