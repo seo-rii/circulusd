@@ -607,10 +607,16 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 	stored, err := handler.runOnce(requestContext, "spawn", message.GetMeta(), logicalDigest, spawnReceipt, func() (proto.Message, error) {
 		processID := deriveProcessID(handler.processKey, message.GetMeta().GetIdempotencyKey(), logicalDigest)
 		deadline := time.Now().Add(time.Duration(message.GetTimeoutMs()) * time.Millisecond)
-		if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR && spawnReceipt.until.Before(deadline) {
-			deadline = spawnReceipt.until
+		startContext := requestContext
+		if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR {
+			if spawnReceipt.until.Before(deadline) {
+				deadline = spawnReceipt.until
+			}
+			var cancelStart context.CancelFunc
+			startContext, cancelStart = context.WithDeadline(requestContext, deadline)
+			defer cancelStart()
 		}
-		result, spawnError := handler.supervisor.Spawn(requestContext, sandboxd.SpawnRequest{
+		result, spawnError := handler.supervisor.Spawn(startContext, sandboxd.SpawnRequest{
 			RequestID:        base64.RawURLEncoding.EncodeToString(message.GetMeta().GetIdempotencyKey()),
 			ProcessID:        base64.RawURLEncoding.EncodeToString(processID),
 			InvocationID:     base64.RawURLEncoding.EncodeToString(message.GetInvocationId().GetValue()),

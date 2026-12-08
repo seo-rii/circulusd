@@ -151,6 +151,9 @@ func (runner developmentExecRunner) Start(ctx context.Context, spec RunSpec) (Ru
 	command.Stdout = stdoutWriter
 	command.Stderr = stderrWriter
 	pid, err := startManagedChild(func() (int, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if err := command.Start(); err != nil {
 			return 0, err
 		}
