@@ -21,15 +21,16 @@ digest 바인딩)는 `workspace:*` 의존성으로 `workers/pi-runtime` 을 직�
 
 ## 실행
 
-요구사항: Node ≥ 24.1 (TypeScript 소스를 네이티브 type stripping으로 실행), pnpm 10. 모든 명령은 저장소 루트에서 실행합니다.
+Node와 pnpm 버전은 [`.tool-versions`](../.tool-versions)에 지정되어 있습니다. 저장소 루트에서 의존성을 설치하고 하네스를 실행하세요.
 
 ```bash
 corepack pnpm install --frozen-lockfile
-CIRCULUSD_TEST_MODEL=ollama:qwen3:8b corepack pnpm harness:dev   # http://127.0.0.1:8090, 로컬 Ollama 모델
-corepack pnpm harness:dev                                        # 모델 미지정 시 네트워크 없는 mock 모델
+CIRCULUSD_TEST_MODEL=mock CIRCULUSD_TEST_SANDBOX=off corepack pnpm harness:start
 ```
 
-환경 변수는 `harness/.env.example` 참고. `harness/.env` 를 두면 `harness:dev`/`harness:start` 가 읽습니다(`--env-file-if-exists`). 프로바이더 스펙:
+[로컬 채팅](http://127.0.0.1:8090/)에 `12*(3+4)`를 입력하면 계산기 도구가 `84`를 반환합니다. 이 예제는 Python을 끄고 내장 mock 모델을 사용합니다. Python을 쓰려면 `CIRCULUSD_TEST_SANDBOX=off`를 빼고 다시 시작하세요.
+
+설치된 로컬 Ollama 모델로 실행하려면 `CIRCULUSD_TEST_MODEL=ollama:qwen3:8b corepack pnpm harness:start`를 사용하세요. 환경 변수 예시는 [`.env.example`](.env.example)에 있습니다. `harness/.env`를 두면 `harness:dev`와 `harness:start`가 읽습니다.
 
 ```bash
 CIRCULUSD_TEST_MODEL=ollama:qwen3:8b                      # OLLAMA_HOST 또는 http://127.0.0.1:11434/v1 의 Ollama
@@ -43,6 +44,31 @@ CIRCULUSD_TEST_MODEL=openai-compatible:<id>@<base-url>    # 그 밖의 OpenAI �
 thinking 을 지원하는 모델(qwen3 등)의 사고 텍스트는 `model.thinking` ephemeral 이벤트로 UI 에 흘러가며
 durable 전사에는 남지 않습니다. 엔진과 무관하게 Ollama 모델의 툴 호출만 따로 확인하려면
 `node harness/backend/scripts/ollama-probe.mjs [model] [base-url]`.
+
+<a id="pi-tool-plugins"></a>
+
+## 기존 Pi 도구 플러그인 가져오기
+
+기본 export가 `pi.registerTool(...)`을 호출하는 로컬 모듈을 하네스 시작 시 불러올 수 있습니다. 예제로 이름을 받아 인사말을 반환하는 [greeting.mjs](examples/greeting.mjs)가 있습니다. 저장소 루트에서 실행하세요. Quick Start 서버가 이미 실행 중이면 Ctrl+C로 종료한 뒤 아래 명령으로 다시 시작합니다.
+
+```sh
+CIRCULUSD_TEST_PI_EXTENSION="$PWD/harness/examples/greeting.mjs" \
+  CIRCULUSD_TEST_MODEL=mock CIRCULUSD_TEST_SANDBOX=off corepack pnpm harness:start
+```
+
+다른 터미널에서 다음 명령을 실행하거나, 브라우저 채팅에 같은 `/tool` 메시지를 입력하세요. mock 모델이 등록된 도구에 JSON 인자를 전달합니다.
+
+```sh
+node harness/backend/scripts/smoke-turn.mjs http://127.0.0.1:8090 '/tool greet {"name":"Ada"}'
+```
+
+출력에 `tool.completed greet -> "Hello, Ada!"`와 `turn.completed`가 표시됩니다. 도구 호출을 지원하는 실제 모델에는 도구의 이름·설명·인자 스키마가 전달되므로 자연어로 요청할 수 있습니다. 등록 여부는 `GET /v1/capabilities` 응답의 `tools`에서 `source: "pi-extension"`으로 확인할 수 있습니다.
+
+기존 플러그인을 쓰려면 환경 변수에 해당 모듈의 **절대 파일 경로**를 넣고 서버를 다시 시작하세요. 의존성은 모듈에서 Node로 import할 수 있어야 합니다. 이 모듈은 백엔드 사용자의 파일·프로세스 권한으로 실행되고 같은 프로세스의 세션들이 공유하므로, 직접 작성했거나 신뢰하는 코드를 선택하세요.
+
+- 모듈 하나에서 시작 시 여러 도구를 등록할 수 있습니다. 각 도구에는 고유한 이름, 설명, 객체 인자의 JSON Schema, `execute(toolCallId, params, signal)`가 필요합니다. 결과는 `content: [{ type: "text", text: "…" }]` 형식입니다. 여러 텍스트 블록은 줄바꿈으로 이어지며, `isError: true`는 도구 실패로 전달됩니다.
+- 하네스는 직접 호출하도록 활성화된 도구를 가져옵니다. 선택 필드는 `label`, `defaultActive: true`, `exposure: "direct"`를 받습니다. 리플레이 정책은 `never`입니다.
+- 이 어댑터는 Pi의 도구 등록 API 일부를 지원합니다. `pi.on` 이벤트, TUI, 명령 등록, 실행 컨텍스트를 사용하는 플러그인은 포팅이 필요합니다. 엔진에 직접 lifecycle 훅을 연결하는 방법은 [Pi 런타임 API](../workers/pi-runtime/README.md#import-a-pi-runtime-extension)를 참고하세요. [Pi 확장 API 원문](https://docs.pi.dev/latest/extensions)
 
 ## `python` 도구 실행 방식
 
@@ -185,6 +211,8 @@ node --test harness/backend/test/sandbox-gate.test.ts   # 실제 sandbox 없이 
 ```
 
 ## API 요약
+
+[`curl`로 세션 생성부터 결과 확인까지 실행하는 예제](../api/README.md#run-a-turn-over-http)
 
 ```http
 GET    /v1/capabilities

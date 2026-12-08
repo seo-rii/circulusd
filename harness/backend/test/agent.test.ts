@@ -101,6 +101,11 @@ test("mock model routes prompts to tools deterministically", () => {
   assert.deepEqual(planToolCall("echo hello"), { name: "echo", arguments: { text: "hello" } });
   assert.deepEqual(planToolCall("지금 몇 시야?"), { name: "now", arguments: {} });
   assert.equal(planToolCall("안녕하세요"), null);
+  assert.deepEqual(planToolCall('/tool greet {"name":"Ada"}'), {
+    name: "greet", arguments: { name: "Ada" },
+  });
+  assert.equal(planToolCall('/tool greet {"expr":12*(3+4)}'), null);
+  assert.equal(planToolCall("/tool greet []"), null);
 });
 
 test("ollama spec resolves against the Ollama tag listing without a real server", async () => {

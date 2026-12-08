@@ -5403,6 +5403,19 @@ var LowLevelPiAgentEngine = class {
       checkpointSchemaVersion: this.#identity.checkpointSchemaVersion
     });
     this.#hooks = new HookDispatcher(this.#identity, this.#budgets.maxExtensionOutputBytes);
+    const extensions = options.extensions;
+    if (extensions !== void 0) {
+      if (!Array.isArray(extensions)) {
+        throw new PiRuntimeError("INVALID_CONFIGURATION", "options.extensions must be an array");
+      }
+      for (let index = 0; index < extensions.length; index++) {
+        const entry = Object.getOwnPropertyDescriptor(extensions, index);
+        if (entry === void 0 || !("value" in entry)) {
+          throw new PiRuntimeError("INVALID_CONFIGURATION", `options.extensions[${index}] must be a data element`);
+        }
+        this.#hooks.register(entry.value);
+      }
+    }
   }
   registerExtension(registration) {
     this.#hooks.register(registration);

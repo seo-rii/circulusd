@@ -7,6 +7,7 @@ import type { ReplayPolicy } from "@circulusd/protocol-types";
  * (see python-tool.ts and sandbox/executor.ts).
  */
 export interface ToolDefinition {
+  readonly source?: "pi-extension";
   readonly name: string;
   readonly description: string;
   readonly parameters: Readonly<Record<string, unknown>>;

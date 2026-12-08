@@ -4,6 +4,52 @@ The versioned `v1alpha` wire contract: protobuf services and messages, the
 generated Go code, the checked-in descriptor set, and the JSON Schemas for
 machine-readable documents.
 
+## Run a turn over HTTP
+
+Start the local harness using the [quick start](../README.md#quick-start).
+The examples below use its in-memory HTTP API on port 8090, with `curl`
+and `jq` in a second terminal. The `platformd-dev` daemon on port 8081
+serves diagnostics.
+
+Check the model and available tools, then create a session. A successful
+creation returns HTTP 201 and a new `sessionId`.
+
+```sh
+base=http://127.0.0.1:8090/v1
+curl -fsS "$base/capabilities" | jq '{model: .model.kind, tools: [.tools[].name]}'
+session_id=$(curl -fsS -H 'Content-Type: application/json' -d '{}' "$base/sessions" | jq -er '.sessionId')
+```
+
+Submit a calculator request to that session.
+
+```sh
+curl -fsS -H 'Content-Type: application/json' -H 'Idempotency-Key: calculator-1' \
+  -d '{"messages":[{"role":"user","content":"12*(3+4)"}]}' \
+  "$base/sessions/$session_id/turns" | jq '{turnId, replayed, eventsUrl}'
+```
+
+HTTP 202 means the harness accepted the turn. Repeating that command returns
+the original `turnId` and `replayed: true`. Use a fresh key for a new turn.
+Reusing the key with a different prompt returns HTTP 409 `IDEMPOTENCY_CONFLICT`.
+
+```sh
+curl -fsSN "$base/sessions/$session_id/events"
+```
+
+The session's event stream replays retained events and stays open for future
+turns. Look for `tool.completed` with `"text":"84"`, then `turn.completed`.
+Press Ctrl+C to close the stream. To resume, send `Last-Event-ID` with the
+last numeric `id:` you received. You can also read the final transcript and
+delete the example session.
+
+```sh
+curl -fsS "$base/sessions/$session_id" | jq '.transcript'
+curl -fsS -X DELETE "$base/sessions/$session_id"
+```
+
+Deletion returns HTTP 204. See the [harness endpoint list](../harness/README.md#api-요약)
+for session listing and turn cancellation.
+
 ## Layout
 
 | Path | Contents |

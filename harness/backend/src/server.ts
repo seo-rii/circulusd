@@ -117,6 +117,7 @@ export function createApp(options: AppOptions): App {
     onEvict: (session) => dropSessionResources(session, "evicted (session limit reached)"),
   });
 
+  const hasHostExtension = options.tools.some((tool) => tool.source === "pi-extension");
   const capabilities = (): Record<string, unknown> => ({
     service: "circulusd-test",
     version: "0.1.0",
@@ -132,6 +133,7 @@ export function createApp(options: AppOptions): App {
       name: tool.name,
       description: tool.description,
       replayPolicy: tool.replayPolicy,
+      ...(tool.source === undefined ? {} : { source: tool.source }),
     })),
     historyInjection: options.historyInjection,
     execution: {
@@ -186,7 +188,7 @@ export function createApp(options: AppOptions): App {
             agentIsolation: { processScope: "shared", outerIsolation: "none" },
             executionBackend: "in-process",
             sandboxScope: "none",
-            networkMode: options.provider.describe().kind === "mock" ? "none" : "model-gateway-only",
+            networkMode: hasHostExtension ? "host" : options.provider.describe().kind === "mock" ? "none" : "model-gateway-only",
           },
           eventsUrl: `/v1/sessions/${session.id}/events`,
         });

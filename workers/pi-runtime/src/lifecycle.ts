@@ -11,6 +11,7 @@ import {
 import type {
   EffectRequestDraft,
   EngineIdentity,
+  ExtensionDefinition,
   ExtensionManifest,
   ExtensionRegistration,
   PatchableHook,
@@ -44,6 +45,19 @@ function throwIfAborted(signal: AbortSignal): void {
   if (!signal.aborted) return;
   if (signal.reason instanceof BoundaryFault) throw signal.reason;
   throw new BoundaryFault("TURN_ABORTED", "turn was aborted", { cause: signal.reason });
+}
+
+/** Prepare an importable registration. The engine validates and snapshots it at registration. */
+export function defineExtension(definition: ExtensionDefinition): ExtensionRegistration {
+  exactRecord(
+    definition,
+    ["id", "create"],
+    ["priority", "tools", "patchableFields", "configuration"],
+    "extensionDefinition",
+    "INVALID_CONFIGURATION",
+  );
+  const { create, ...metadata } = definition;
+  return { manifest: { priority: 0, tools: [], patchableFields: {}, ...metadata }, create };
 }
 
 export class HookDispatcher {

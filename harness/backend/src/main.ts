@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 
+import { loadPiExtension } from "./pi-extension.ts";
 import { resolveModelProvider } from "./providers/index.ts";
 import {
   HostPythonExecutor,
@@ -13,7 +14,7 @@ import { CirculusdSandboxExecutor } from "./sandbox/executor.ts";
 import { SANDBOX_LAUNCHER_KINDS, type SandboxLauncherKind } from "./sandbox/launcher.ts";
 import { bindAddressHost, createApp } from "./server.ts";
 import { DEFAULT_SESSION_LIMIT } from "./session.ts";
-import { createToolDefinitions } from "./tools.ts";
+import { createToolDefinitions, type ToolDefinition } from "./tools.ts";
 
 const host = process.env.CIRCULUSD_TEST_HOST ?? "127.0.0.1";
 const port = Number(process.env.CIRCULUSD_TEST_PORT ?? "8090");
@@ -54,8 +55,12 @@ if (sessionIdle !== undefined && sessionIdle !== "" && !/^(0|\d+(\.\d+)?(ns|us|Â
 const pyodideMemoryMb = optionalPositiveInteger("CIRCULUSD_TEST_PYODIDE_MEMORY_MB");
 const workspaceSize = process.env.CIRCULUSD_TEST_SANDBOX_WORKSPACE_SIZE ?? "256m";
 
+let extensionTools: readonly ToolDefinition[] = [];
 let provider;
 try {
+  if (process.env.CIRCULUSD_TEST_PI_EXTENSION !== undefined) {
+    extensionTools = await loadPiExtension(process.env.CIRCULUSD_TEST_PI_EXTENSION);
+  }
   provider = await resolveModelProvider(process.env.CIRCULUSD_TEST_MODEL, {
     log: (line) => console.warn(line),
     ...(modelStallTimeoutMs === undefined ? {} : { stallTimeoutMs: modelStallTimeoutMs }),
@@ -123,7 +128,7 @@ if (sandboxMode === "pyodide") {
   pythonNotes.push("the python tool is off (CIRCULUSD_TEST_SANDBOX=off)");
 }
 
-const tools = createToolDefinitions(python === null ? [] : [createPythonTool(python)]);
+const tools = createToolDefinitions(python === null ? extensionTools : [createPythonTool(python), ...extensionTools]);
 const frontendDirectory = resolve(import.meta.dirname, "../../frontend");
 const pythonExecutor = python;
 const app = createApp({

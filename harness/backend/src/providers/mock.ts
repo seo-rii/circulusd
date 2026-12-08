@@ -142,6 +142,16 @@ export class MockModelProvider implements ModelProvider {
 }
 
 export function planToolCall(prompt: string): PlannedToolCall | null {
+  // A deterministic way to exercise an imported tool without a model service.
+  if (prompt.trimStart().startsWith("/tool ")) {
+    const command = /^\s*\/tool\s+(\S+)\s+(\{[\s\S]*\})\s*$/.exec(prompt);
+    if (!command?.[1] || !command[2]) return null;
+    try {
+      return { name: command[1], arguments: JSON.parse(command[2]) as JsonObject };
+    } catch {
+      return null;
+    }
+  }
   const echo = /^\s*(?:echo|따라\s*해|따라해)\s*[:：]?\s*(.+)$/i.exec(prompt);
   if (echo?.[1] !== undefined) {
     return { name: "echo", arguments: { text: echo[1].trim() } };

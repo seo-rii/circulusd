@@ -3,9 +3,11 @@ import { describe, expect, it } from "vitest";
 import {
   LowLevelPiAgentEngine,
   createOpaqueTurnAuthority,
+  defineExtension,
   type ExtensionRegistration,
 } from "../src/index.ts";
 import { genesis, identity, scriptedCore, successSettlement } from "./helpers.ts";
+import counter from "./imported-counter.ts";
 
 const authority = () => createOpaqueTurnAuthority(new Uint8Array([9]));
 
@@ -46,6 +48,21 @@ describe("deterministic extension lifecycle", () => {
         create: () => ({}),
       }),
     ).toThrowError(expect.objectContaining({ code: "INVALID_CONFIGURATION" }));
+    expect(getterCalls).toBe(0);
+  });
+
+  it("rejects accessor registrations in the extensions option before running the getter", () => {
+    const core = scriptedCore(() => ({ kind: "checkpoint_only", state: null }));
+    const extensions: ExtensionRegistration[] = [];
+    let getterCalls = 0;
+    Object.defineProperty(extensions, "0", {
+      get() {
+        getterCalls++;
+        return counter;
+      },
+    });
+    expect(() => new LowLevelPiAgentEngine(identity("session_imports"), core.factory, { extensions }))
+      .toThrowError(expect.objectContaining({ code: "INVALID_CONFIGURATION" }));
     expect(getterCalls).toBe(0);
   });
 
@@ -137,9 +154,9 @@ describe("deterministic extension lifecycle", () => {
       });
       return { kind: "turn_complete", state: { phase: "done" }, result: { ok: true } };
     });
-    const engine = new LowLevelPiAgentEngine(identity("session_hooks"), core.factory);
-    engine.registerExtension(registration("ext-b", 10));
-    engine.registerExtension(registration("ext-z", 20));
+    const engine = new LowLevelPiAgentEngine(identity("session_hooks"), core.factory, {
+      extensions: [registration("ext-b", 10), registration("ext-z", 20)],
+    });
     engine.registerExtension(registration("ext-a", 10));
     await engine.initialize();
     expect(calls).toEqual([
@@ -194,37 +211,26 @@ describe("deterministic extension lifecycle", () => {
 
   it("rejects duplicate tool registration before the runtime becomes ready", async () => {
     const core = scriptedCore(() => ({ kind: "checkpoint_only", state: null }));
-    const engine = new LowLevelPiAgentEngine(identity("session_collision"), core.factory);
-    for (const id of ["ext-a", "ext-b"]) {
-      engine.registerExtension({
-        manifest: { id, priority: 1, tools: ["duplicate"], patchableFields: {} },
-        create: () => ({}),
-      });
-    }
+    const first = defineExtension({ id: "ext-a", tools: ["duplicate"], create: () => ({}) });
+    const engine = new LowLevelPiAgentEngine(identity("session_collision"), core.factory, {
+      extensions: [first],
+    });
+    engine.registerExtension({
+      manifest: { id: "ext-b", priority: 1, tools: ["duplicate"], patchableFields: {} },
+      create: () => ({}),
+    });
     await expect(engine.initialize()).rejects.toMatchObject({ code: "TOOL_NAME_COLLISION" });
   });
 
-  it("constructs fresh extension instances for two sessions", async () => {
-    const registration: ExtensionRegistration = {
-      manifest: {
-        id: "counter",
-        priority: 1,
-        tools: [],
-        patchableFields: { beforeModelRequest: ["payload"] },
-      },
-      create: () => {
-        let turns = 0;
-        return {
-          async beforeTurn() {
-            turns += 1;
-          },
-          async beforeModelRequest(event) {
-            expect(event.request.payload).toEqual({});
-            return { payload: { turns } };
-          },
-        };
-      },
-    };
+  it("defaults an imported extension to priority zero with no tools or patch permissions", () => {
+    const create = () => ({});
+    expect(defineExtension({ id: "observer", create })).toEqual({
+      manifest: { id: "observer", priority: 0, tools: [], patchableFields: {} },
+      create,
+    });
+  });
+
+  it("creates a fresh instance of the same imported extension for each session", async () => {
     const make = (sessionId: string) => {
       const core = scriptedCore(() => ({
         kind: "model_request",
@@ -236,9 +242,7 @@ describe("deterministic extension lifecycle", () => {
           payload: {},
         },
       }));
-      const engine = new LowLevelPiAgentEngine(identity(sessionId), core.factory);
-      engine.registerExtension(registration);
-      return engine;
+      return new LowLevelPiAgentEngine(identity(sessionId), core.factory, { extensions: [counter] });
     };
     const left = make("session_left");
     const right = make("session_right");
@@ -251,7 +255,7 @@ describe("deterministic extension lifecycle", () => {
     if (leftResult.kind !== "effect_request" || rightResult.kind !== "effect_request") {
       throw new Error("expected model requests");
     }
-    expect(leftResult.request.payload).toEqual({ turns: 1 });
-    expect(rightResult.request.payload).toEqual({ turns: 1 });
+    expect(leftResult.request.payload).toEqual({ original: {}, turns: 1 });
+    expect(rightResult.request.payload).toEqual({ original: {}, turns: 1 });
   });
 });
