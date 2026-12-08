@@ -38,7 +38,7 @@ func (spec SandboxSpec) CanonicalCacheKey() (CacheKey, error) {
 		return CacheKey{}, fmt.Errorf("%w: missing launch authority", ErrInvalidSpec)
 	}
 	switch spec.Backend {
-	case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendKata, BackendMock:
+	case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendGVisor, BackendKata, BackendMock:
 	default:
 		return CacheKey{}, fmt.Errorf("%w: unsupported backend %q", ErrInvalidSpec, spec.Backend)
 	}

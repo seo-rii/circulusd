@@ -199,7 +199,7 @@ func (configuration Configuration) Validate() error {
 	}
 	seenBackends := make(map[Backend]struct{}, len(configuration.Execution.AllowedBackends))
 	for _, backend := range configuration.Execution.AllowedBackends {
-		if backend != BackendNsJail && backend != BackendDocker && backend != BackendFirecracker && backend != BackendUnkernel && backend != BackendKata {
+		if backend != BackendNsJail && backend != BackendDocker && backend != BackendFirecracker && backend != BackendUnkernel && backend != BackendGVisor && backend != BackendKata {
 			return fmt.Errorf("%w: unknown execution backend", ErrInvalidConfiguration)
 		}
 		if _, duplicate := seenBackends[backend]; duplicate {
@@ -212,6 +212,8 @@ func (configuration Configuration) Validate() error {
 			enabled = configuration.Executors.NsJail.Enabled
 		case BackendDocker:
 			enabled = configuration.Executors.Docker.Enabled
+		case BackendGVisor:
+			enabled = configuration.Executors.GVisor.Enabled
 		case BackendKata:
 			enabled = configuration.Executors.Kata.Enabled
 		case BackendFirecracker:
@@ -223,12 +225,13 @@ func (configuration Configuration) Validate() error {
 			return fmt.Errorf("%w: allowed execution backend is disabled", ErrInvalidConfiguration)
 		}
 	}
+	_, gVisorAllowed := seenBackends[BackendGVisor]
 	_, nsJailAllowed := seenBackends[BackendNsJail]
 	_, dockerAllowed := seenBackends[BackendDocker]
 	_, kataAllowed := seenBackends[BackendKata]
 	_, firecrackerAllowed := seenBackends[BackendFirecracker]
 	_, unkernelAllowed := seenBackends[BackendUnkernel]
-	if configuration.Executors.NsJail.Enabled != nsJailAllowed ||
+	if configuration.Executors.GVisor.Enabled != gVisorAllowed || configuration.Executors.NsJail.Enabled != nsJailAllowed ||
 		configuration.Executors.Docker.Enabled != dockerAllowed ||
 		configuration.Executors.Firecracker.Enabled != firecrackerAllowed ||
 		configuration.Executors.Unkernel.Enabled != unkernelAllowed ||
@@ -406,24 +409,27 @@ func (configuration Configuration) ValidateForProfile(profile InstallProfile) er
 	firecrackerEnabled := configuration.Executors.Firecracker.Enabled
 	unkernelEnabled := configuration.Executors.Unkernel.Enabled
 	defaultBackend := configuration.Execution.DefaultBackend
+	gVisorEnabled := configuration.Executors.GVisor.Enabled
 	valid := false
 	switch profile {
+	case InstallProfileGVisor:
+		valid = gVisorEnabled && len(configuration.Execution.AllowedBackends) == 1 && defaultBackend == BackendGVisor
 	case InstallProfileKata:
 		valid = configuration.Executors.Kata.Enabled && len(configuration.Execution.AllowedBackends) == 1 && defaultBackend == BackendKata
 	case InstallProfileLightweight:
-		valid = nsJailEnabled && !dockerEnabled && !firecrackerEnabled && !unkernelEnabled && !configuration.Executors.Kata.Enabled && defaultBackend == BackendNsJail
+		valid = nsJailEnabled && !dockerEnabled && !firecrackerEnabled && !unkernelEnabled && !gVisorEnabled && !configuration.Executors.Kata.Enabled && defaultBackend == BackendNsJail
 	case InstallProfileDocker:
-		valid = !nsJailEnabled && dockerEnabled && !firecrackerEnabled && !unkernelEnabled && !configuration.Executors.Kata.Enabled && defaultBackend == BackendDocker
+		valid = !nsJailEnabled && dockerEnabled && !firecrackerEnabled && !unkernelEnabled && !gVisorEnabled && !configuration.Executors.Kata.Enabled && defaultBackend == BackendDocker
 	case InstallProfileFirecracker:
-		valid = !nsJailEnabled && !dockerEnabled && firecrackerEnabled && !unkernelEnabled && !configuration.Executors.Kata.Enabled && defaultBackend == BackendFirecracker
+		valid = !nsJailEnabled && !dockerEnabled && firecrackerEnabled && !unkernelEnabled && !gVisorEnabled && !configuration.Executors.Kata.Enabled && defaultBackend == BackendFirecracker
 	case InstallProfileUnkernel:
-		valid = unkernelEnabled && len(configuration.Execution.AllowedBackends) == 1 && defaultBackend == BackendUnkernel
+		valid = !gVisorEnabled && unkernelEnabled && len(configuration.Execution.AllowedBackends) == 1 && defaultBackend == BackendUnkernel
 	case InstallProfileFull:
 		validDefault := defaultBackend == BackendDocker || defaultBackend == BackendNsJail
 		valid = validDefault && (!configuration.StrictInstall ||
 			(nsJailEnabled && dockerEnabled && firecrackerEnabled))
 	case InstallProfileDevelopment:
-		valid = (nsJailEnabled || dockerEnabled || unkernelEnabled) && !firecrackerEnabled && !configuration.Executors.Kata.Enabled
+		valid = (nsJailEnabled || dockerEnabled || unkernelEnabled || gVisorEnabled) && !firecrackerEnabled && !configuration.Executors.Kata.Enabled
 	}
 	if !valid {
 		return fmt.Errorf("%w: %s", ErrInstallProfileMismatch, profile)

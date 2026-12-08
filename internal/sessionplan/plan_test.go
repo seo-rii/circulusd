@@ -491,3 +491,53 @@ func TestSignedKataEnvironmentBindsSession(t *testing.T) {
 		t.Fatalf("image change did not alter revision: %v", err)
 	}
 }
+
+func newGVisorFixture(t *testing.T) *fixture {
+	t.Helper()
+	f := newFixture(t)
+	f.policy.Backend = executor.BackendGVisor
+	f.policy.Architecture = environment.ArchitectureAArch64
+	f.policy.AllowedBackends = []executor.Backend{executor.BackendGVisor}
+	f.policy.HostCapabilities = []executor.Capability{{Backend: executor.BackendGVisor, Available: true}}
+	f.environment.Architecture = environment.ArchitectureAArch64
+	f.environment.Artifacts = environment.BackendArtifacts{GVisor: &environment.GVisorArtifact{
+		RuntimeDigest: digest('1'), RootfsDigest: digest('2'), CommandManifestDigest: digest('3'),
+	}}
+	f.redigest(t)
+	for i := range f.records {
+		f.records[i].Revision.SupportedBackends = []environment.Backend{environment.BackendGVisor}
+		f.records[i].Assessment.AllowedExecutionBackends = []environment.Backend{environment.BackendGVisor}
+		f.sign(t, i)
+	}
+	return f
+}
+
+func TestGVisorPlanBindsSignedRuntimeAndCommandManifest(t *testing.T) {
+	f := newGVisorFixture(t)
+	planner, err := sessionplan.New(f.registry(t), f.policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planner.Plan(context.Background(), f.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := plan.EnsureRequest()
+	if err != nil || req.Spec.Backend != executor.BackendGVisor || plan.SessionBinding().Backend != executor.BackendGVisor ||
+		plan.RuntimeRevision().Backend != environment.BackendGVisor || req.Spec.EnvironmentDigest != f.environment.Digest {
+		t.Fatalf("invalid gvisor plan: %+v, %v", req, err)
+	}
+	env := plan.Environment()
+	env.Artifacts.GVisor.CommandManifestDigest = digest('8')
+	if plan.Environment().Artifacts.GVisor.CommandManifestDigest != digest('3') {
+		t.Fatal("caller mutated pinned plan artifact")
+	}
+	if changed, err := environment.DigestRevision(env); err != nil || changed == f.environment.Digest {
+		t.Fatalf("command manifest digest was not bound: %v", err)
+	}
+	env = plan.Environment()
+	env.Artifacts.GVisor.RuntimeDigest = digest('8')
+	if changed, err := environment.DigestRevision(env); err != nil || changed == f.environment.Digest {
+		t.Fatalf("runtime installation digest was not bound: %v", err)
+	}
+}

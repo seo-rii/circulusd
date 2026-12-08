@@ -38,7 +38,7 @@ func (registry *Registry) CompileRuntime(request CompileRequest) (RuntimeRevisio
 		return RuntimeRevision{}, fmt.Errorf("%w: unsupported architecture %q", ErrInvalidRequest, request.Architecture)
 	}
 	switch request.Backend {
-	case environment.BackendNsJail, environment.BackendDocker, environment.BackendFirecracker, environment.BackendUnkernel, environment.BackendKata:
+	case environment.BackendNsJail, environment.BackendDocker, environment.BackendFirecracker, environment.BackendUnkernel, environment.BackendGVisor, environment.BackendKata:
 	default:
 		return RuntimeRevision{}, fmt.Errorf("%w: unsupported backend %q", ErrInvalidRequest, request.Backend)
 	}
@@ -242,6 +242,10 @@ func (registry *Registry) CompileRuntime(request CompileRequest) (RuntimeRevisio
 	if resolvedEnvironment.Artifacts.Firecracker != nil {
 		artifact := *resolvedEnvironment.Artifacts.Firecracker
 		resolvedEnvironment.Artifacts.Firecracker = &artifact
+	}
+	if resolvedEnvironment.Artifacts.GVisor != nil {
+		artifact := *resolvedEnvironment.Artifacts.GVisor
+		resolvedEnvironment.Artifacts.GVisor = &artifact
 	}
 	return RuntimeRevision{
 		Digest: runtimeDigest,

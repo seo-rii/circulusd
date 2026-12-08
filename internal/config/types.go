@@ -37,6 +37,7 @@ const (
 	BackendDocker      Backend = "docker"
 	BackendFirecracker Backend = "firecracker"
 	BackendUnkernel    Backend = "unkernel"
+	BackendGVisor      Backend = "gvisor"
 )
 
 type InstallProfile string
@@ -47,6 +48,7 @@ const (
 	InstallProfileUnkernel    InstallProfile = "unkernel"
 	InstallProfileFull        InstallProfile = "full"
 	InstallProfileFirecracker InstallProfile = "firecracker"
+	InstallProfileGVisor      InstallProfile = "gvisor"
 	InstallProfileKata        InstallProfile = "kata"
 	InstallProfileDevelopment InstallProfile = "development"
 )
@@ -319,8 +321,13 @@ type UnkernelConfiguration struct {
 	MemoryMiB           uint32 `yaml:"memoryMiB"`
 }
 
+type GVisorConfiguration struct {
+	Enabled bool `yaml:"enabled"`
+}
+
 type ExecutorsConfiguration struct {
 	Unkernel    UnkernelConfiguration    `yaml:"unkernel"`
+	GVisor      GVisorConfiguration      `yaml:"gvisor"`
 	Kata        KataConfiguration        `yaml:"kata"`
 	NsJail      NsJailConfiguration      `yaml:"nsjail"`
 	Docker      DockerConfiguration      `yaml:"docker"`
