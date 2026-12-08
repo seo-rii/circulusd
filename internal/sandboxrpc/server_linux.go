@@ -37,6 +37,7 @@ const (
 // ServerConfig contains launch-time authority. None of these fields can be
 // supplied by a process RPC after the server begins listening.
 type ServerConfig struct {
+	WorkspaceScope             WorkspaceScope
 	SocketPath                 string
 	AllowedClientUIDs          []uint32
 	SandboxID                  []byte
@@ -62,6 +63,7 @@ type Server struct {
 }
 
 type rpcHandler struct {
+	workspaceScope WorkspaceScope
 	v1connect.UnimplementedControlServiceHandler
 	v1connect.UnimplementedSandboxProcessServiceHandler
 
@@ -182,8 +184,12 @@ func ListenServer(config ServerConfig) (*Server, error) {
 	if config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_NSJAIL &&
 		config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_DOCKER &&
 		config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_FIRECRACKER &&
-		config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL {
+		config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL &&
+		config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR {
 		return nil, fmt.Errorf("sandboxrpc: launch backend is invalid")
+	}
+	if config.Backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR && !config.WorkspaceScope.Valid() {
+		return nil, fmt.Errorf("sandboxrpc: gvisor requires a materialized workspace binding")
 	}
 	if len(config.ExecutionEnvironmentDigest) != sha256.Size {
 		return nil, fmt.Errorf("sandboxrpc: execution environment digest is invalid")
@@ -193,6 +199,9 @@ func ListenServer(config ServerConfig) (*Server, error) {
 	}
 	if config.Supervisor == nil {
 		return nil, fmt.Errorf("sandboxrpc: supervisor is required")
+	}
+	if config.Backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR && config.Supervisor.ProcessContainment() != sandboxd.ProcessContainmentGVisor {
+		return nil, fmt.Errorf("sandboxrpc: gvisor requires a runsc process runner")
 	}
 	authority := config.Supervisor.LaunchAuthority()
 	if authority.SandboxID != string(config.SandboxID) || authority.Generation != config.SandboxGeneration {
@@ -220,14 +229,15 @@ func ListenServer(config ServerConfig) (*Server, error) {
 	}
 
 	handler := &rpcHandler{
-		sandboxID:  append([]byte(nil), config.SandboxID...),
-		generation: config.SandboxGeneration,
-		backend:    config.Backend,
-		supervisor: config.Supervisor,
-		now:        config.Supervisor.Now,
-		keyLimit:   maximumIdempotencyKeys,
-		processes:  make(map[string]*processBinding),
-		operations: make(map[string]*operationCall),
+		workspaceScope: config.WorkspaceScope,
+		sandboxID:      append([]byte(nil), config.SandboxID...),
+		generation:     config.SandboxGeneration,
+		backend:        config.Backend,
+		supervisor:     config.Supervisor,
+		now:            config.Supervisor.Now,
+		keyLimit:       maximumIdempotencyKeys,
+		processes:      make(map[string]*processBinding),
+		operations:     make(map[string]*operationCall),
 	}
 	copy(handler.executionEnvironmentDigest[:], config.ExecutionEnvironmentDigest)
 	copy(handler.nonce[:], config.OneTimeNonce)
@@ -494,7 +504,8 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 	validBackend := message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_NSJAIL ||
 		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_DOCKER ||
 		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_FIRECRACKER ||
-		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL
+		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_UNKERNEL ||
+		message.GetSandbox().GetBackend() == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR
 	validWorkspaceAccess := workspace.GetAccessMode() == v1.WorkspaceAccessMode_WORKSPACE_ACCESS_MODE_READ_ONLY ||
 		workspace.GetAccessMode() == v1.WorkspaceAccessMode_WORKSPACE_ACCESS_MODE_READ_WRITE
 	validReplayPolicy := dispatch.GetReplayPolicy() == v1.ReplayPolicy_REPLAY_POLICY_SAFE ||
@@ -553,7 +564,7 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 		dispatch.GetSandboxGeneration() == message.GetSandbox().GetGeneration() &&
 		workspace.GetSandboxGeneration() == message.GetSandbox().GetGeneration() &&
 		dispatch.GetAuthorizationGeneration() == workspace.GetAuthorizationGeneration()
-	if !bindingsMatch {
+	if !bindingsMatch || (handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR && !handler.workspaceScope.matches(workspace)) {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("execution authority bindings mismatch"))
 	}
 	if !validOpaqueID(message.GetInvocationId().GetValue(), 128) || !isSHA256Digest(message.GetRequestDigest()) {
@@ -595,6 +606,10 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 
 	stored, err := handler.runOnce(requestContext, "spawn", message.GetMeta(), logicalDigest, spawnReceipt, func() (proto.Message, error) {
 		processID := deriveProcessID(handler.processKey, message.GetMeta().GetIdempotencyKey(), logicalDigest)
+		deadline := time.Now().Add(time.Duration(message.GetTimeoutMs()) * time.Millisecond)
+		if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR && spawnReceipt.until.Before(deadline) {
+			deadline = spawnReceipt.until
+		}
 		result, spawnError := handler.supervisor.Spawn(requestContext, sandboxd.SpawnRequest{
 			RequestID:        base64.RawURLEncoding.EncodeToString(message.GetMeta().GetIdempotencyKey()),
 			ProcessID:        base64.RawURLEncoding.EncodeToString(processID),
@@ -604,7 +619,7 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 			WorkingDirectory: workingDirectory,
 			StdinMode:        stdinMode,
 			OutputLimitBytes: int64(message.GetOutputLimitBytes()),
-			Deadline:         time.Now().Add(time.Duration(message.GetTimeoutMs()) * time.Millisecond),
+			Deadline:         deadline,
 		})
 		if spawnError != nil {
 			return nil, redactedError(spawnError)

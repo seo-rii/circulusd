@@ -671,7 +671,7 @@ func processContainmentOf(status *v1.CapabilityStatus) (string, bool) {
 		return "", false
 	}
 	switch sandboxd.ProcessContainment(containment) {
-	case sandboxd.ProcessContainmentCgroup, sandboxd.ProcessContainmentProcessGroup:
+	case sandboxd.ProcessContainmentCgroup, sandboxd.ProcessContainmentProcessGroup, sandboxd.ProcessContainmentGVisor:
 		return containment, true
 	}
 	return "", false
