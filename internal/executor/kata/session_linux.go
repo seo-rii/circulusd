@@ -19,6 +19,10 @@ func RunPlan(ctx context.Context, profile Profile, plan sessionplan.Plan, reques
 	if err := plan.Validate(); err != nil {
 		return err
 	}
+	if !profile.matchesSession(plan.SessionBinding()) {
+		return errors.New("kata: workspace binding differs from the admitted session")
+	}
+
 	spec := plan.SandboxSpec()
 	rev := plan.Environment()
 	if spec.Backend != executor.BackendKata || spec.EnvironmentDigest != profile.EnvironmentDigest || rev.Digest != profile.EnvironmentDigest || rev.Artifacts.Kata == nil || !strings.HasSuffix(profile.Image, "@"+rev.Artifacts.Kata.ImageDigest) ||
@@ -37,4 +41,9 @@ func RunPlan(ctx context.Context, profile Profile, plan sessionplan.Plan, reques
 	profile.NodeArchitecture = arch
 	profile.MaxSeconds = min(profile.MaxSeconds, spec.MaximumLifetimeSeconds)
 	return Run(ctx, profile, request, ready)
+}
+
+func (p Profile) matchesSession(binding sessionplan.SessionBinding) bool {
+	return p.Binding.TenantID == binding.TenantID.String() && p.Binding.UserID == binding.UserID.String() && p.Binding.SessionID == binding.SessionID.String() &&
+		p.Binding.WorkspaceID == binding.WorkspaceID.String() && p.Binding.AuthorizationGeneration == binding.AuthorizationGeneration
 }

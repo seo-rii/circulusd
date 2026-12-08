@@ -14,6 +14,8 @@ const (
 	privateDir    = controlMount + "/private"
 	guestSocket   = privateDir + "/control.sock"
 	guestFIFO     = privateDir + "/launch"
+	// GuestWorkspaceBindingPath is outside the tool's accessible filesystem.
+	GuestWorkspaceBindingPath = privateDir + "/workspace.json"
 )
 
 const bootstrap = `set -eu
@@ -23,6 +25,15 @@ chmod 0700 /run/circulusd/kata
 mkdir /run/circulusd/kata/private
 mkfifo /run/circulusd/kata/private/launch
 exec /usr/local/bin/sandboxd "$@" 3</run/circulusd/kata/private/launch`
+
+// Only the launcher's authenticated exec transport can create this file. The
+// peer sends its nonce separately after the complete binding is in place.
+const provisionWorkspaceBinding = `set -eu
+test "$CIRCULUSD_POD_UID" = "$1"
+while ! test -p /run/circulusd/kata/private/launch; do sleep .1; done
+umask 077
+set -C
+cat >` + GuestWorkspaceBindingPath
 
 const initialize = `set -eu
 test "$CIRCULUSD_POD_UID" = "$1"
@@ -37,6 +48,10 @@ exec /usr/bin/socat STDIO UNIX-CONNECT:/run/circulusd/kata/private/control.sock`
 
 func pod(p Profile, request Request, name, owner string) object {
 	workspace := object{"name": "workspace", "emptyDir": object{"medium": "Memory", "sizeLimit": "64Mi"}}
+	securityContext := object{"seccompProfile": object{"type": "RuntimeDefault"}}
+	if p.WorkspaceClaim == "" {
+		securityContext["fsGroup"] = 1000
+	}
 	if p.WorkspaceClaim != "" {
 		workspace = object{"name": "workspace", "persistentVolumeClaim": object{"claimName": p.WorkspaceClaim, "readOnly": p.ReadOnly}}
 	}
@@ -48,7 +63,7 @@ func pod(p Profile, request Request, name, owner string) object {
 	return object{"apiVersion": "v1", "kind": "Pod", "metadata": object{"name": name, "namespace": p.Namespace, "labels": object{"app.kubernetes.io/name": "circulusd-kata", "circulusd.io/launch": owner}}, "spec": object{
 		"runtimeClassName": p.RuntimeClass, "nodeSelector": nodeSelector, "automountServiceAccountToken": false, "enableServiceLinks": false,
 		"restartPolicy": "Never", "activeDeadlineSeconds": p.MaxSeconds, "terminationGracePeriodSeconds": 1,
-		"securityContext": object{"fsGroup": 1000, "seccompProfile": object{"type": "RuntimeDefault"}},
+		"securityContext": securityContext,
 		"containers": []object{{
 			"name": containerName, "image": p.Image, "imagePullPolicy": "Never", "command": []string{"/bin/sh", "-ec", bootstrap, "kata"},
 			"args":            []string{"--backend", "kata", "--sandbox-id", request.SandboxID, "--generation", strconv.FormatUint(request.Generation, 10), "--execution-environment-digest", p.EnvironmentDigest, "--protocol-version", "1", "--allow-client-uid", "0", "--control-socket", guestSocket, "--command-manifest", "/etc/circulusd/commands.json", "--command-manifest-owner-uid", "1001"},

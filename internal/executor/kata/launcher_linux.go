@@ -15,12 +15,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/hancomac/circulusd/internal/identity"
+	"github.com/hancomac/circulusd/internal/sandboxrpc"
+	"github.com/hancomac/circulusd/internal/strictjson"
 )
 
 // Request is furnished by the trusted executor. Its client retains the same
@@ -127,6 +130,13 @@ func (c cluster) verifyWorkspace(ctx context.Context) error {
 	status, _ := v["status"].(object)
 	if meta["uid"] != c.p.WorkspaceClaimUID || meta["deletionTimestamp"] != nil || labels["circulusd.io/workspace"] != c.p.WorkspaceID || status["phase"] != "Bound" || spec["volumeMode"] != "Filesystem" {
 		return errors.New("kata: workspace PVC identity, type or phase mismatch")
+	}
+	annotations, _ := meta["annotations"].(object)
+	encoded, _ := annotations["circulusd.io/workspace-binding"].(string)
+	var actual sandboxrpc.WorkspaceScope
+	if annotations["circulusd.io/workspace-protection-expires-at-unix-ms"] != strconv.FormatInt(c.p.ProtectionExpiresAtUnixMS, 10) ||
+		len(encoded) == 0 || len(encoded) > 16<<10 || strictjson.Decode([]byte(encoded), &actual) != nil || actual != c.p.Binding {
+		return errors.New("kata: PVC binding differs from the authorized projection")
 	}
 	modes, _ := spec["accessModes"].([]any)
 	if !c.p.ReadOnly && (len(modes) != 1 || modes[0] != "ReadWriteOncePod") {
@@ -298,7 +308,12 @@ func Run(ctx context.Context, p Profile, r Request, ready func()) (returnErr err
 		return err
 	}
 	c := cluster{p}
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(p.MaxSeconds)*time.Second)
+	protectionEnd := time.UnixMilli(p.ProtectionExpiresAtUnixMS)
+	durationEnd := time.Now().Add(time.Duration(p.MaxSeconds) * time.Second)
+	if durationEnd.Before(protectionEnd) {
+		protectionEnd = durationEnd
+	}
+	ctx, cancel := context.WithDeadline(ctx, protectionEnd)
 	defer cancel()
 	if err = c.verifyWorkspace(ctx); err != nil {
 		return err
@@ -309,6 +324,13 @@ func Run(ctx context.Context, p Profile, r Request, ready func()) (returnErr err
 	if err = c.verifyNetwork(ctx); err != nil {
 		return err
 	}
+	deadline, _ := ctx.Deadline()
+	remaining := time.Until(deadline) / time.Second
+	if remaining < 1 {
+		return errors.New("kata: workspace protection does not cover a full second of Pod lifetime")
+	}
+	p.MaxSeconds = uint32(remaining)
+	guestGrant := GuestWorkspaceGrant{Scope: p.Binding, DeadlineUnixMS: deadline.UnixMilli()}
 	var token [16]byte
 	rand.Read(token[:])
 	owner := hex.EncodeToString(token[:])
@@ -351,6 +373,11 @@ func Run(ctx context.Context, p Profile, r Request, ready func()) (returnErr err
 	}
 	if err = c.verifyNetwork(startup); err != nil {
 		return err
+	}
+	binding := c.remote(startup, name, id, provisionWorkspaceBinding)
+	binding.Stdin = bytes.NewReader(asJSON(guestGrant))
+	if err = binding.Run(); err != nil {
+		return fmt.Errorf("kata: provision immutable workspace binding: %w", err)
 	}
 	init := c.remote(startup, name, id, initialize)
 	init.Stdin = bytes.NewReader(r.Nonce)

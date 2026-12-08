@@ -38,6 +38,8 @@ const (
 // supplied by a process RPC after the server begins listening.
 type ServerConfig struct {
 	WorkspaceScope             WorkspaceScope
+	WorkspaceDeadlineUnixMS    int64
+	StopGeneration             context.CancelFunc
 	SocketPath                 string
 	AllowedClientUIDs          []uint32
 	SandboxID                  []byte
@@ -63,7 +65,9 @@ type Server struct {
 }
 
 type rpcHandler struct {
-	workspaceScope WorkspaceScope
+	workspaceScope          WorkspaceScope
+	workspaceDeadlineUnixMS int64
+	stopGeneration          context.CancelFunc
 	v1connect.UnimplementedControlServiceHandler
 	v1connect.UnimplementedSandboxProcessServiceHandler
 
@@ -189,8 +193,11 @@ func ListenServer(config ServerConfig) (*Server, error) {
 		config.Backend != v1.ExecutionBackend_EXECUTION_BACKEND_KATA {
 		return nil, fmt.Errorf("sandboxrpc: launch backend is invalid")
 	}
-	if config.Backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR && !config.WorkspaceScope.Valid() {
-		return nil, fmt.Errorf("sandboxrpc: gvisor requires a materialized workspace binding")
+	if bindsWorkspace(config.Backend) && !config.WorkspaceScope.Valid() {
+		return nil, fmt.Errorf("sandboxrpc: backend requires a materialized workspace binding")
+	}
+	if config.Backend == v1.ExecutionBackend_EXECUTION_BACKEND_KATA && (config.WorkspaceDeadlineUnixMS <= time.Now().UnixMilli() || config.StopGeneration == nil) {
+		return nil, fmt.Errorf("sandboxrpc: Kata requires an unexpired generation deadline")
 	}
 	if len(config.ExecutionEnvironmentDigest) != sha256.Size {
 		return nil, fmt.Errorf("sandboxrpc: execution environment digest is invalid")
@@ -230,15 +237,17 @@ func ListenServer(config ServerConfig) (*Server, error) {
 	}
 
 	handler := &rpcHandler{
-		workspaceScope: config.WorkspaceScope,
-		sandboxID:      append([]byte(nil), config.SandboxID...),
-		generation:     config.SandboxGeneration,
-		backend:        config.Backend,
-		supervisor:     config.Supervisor,
-		now:            config.Supervisor.Now,
-		keyLimit:       maximumIdempotencyKeys,
-		processes:      make(map[string]*processBinding),
-		operations:     make(map[string]*operationCall),
+		workspaceScope:          config.WorkspaceScope,
+		workspaceDeadlineUnixMS: config.WorkspaceDeadlineUnixMS,
+		stopGeneration:          config.StopGeneration,
+		sandboxID:               append([]byte(nil), config.SandboxID...),
+		generation:              config.SandboxGeneration,
+		backend:                 config.Backend,
+		supervisor:              config.Supervisor,
+		now:                     config.Supervisor.Now,
+		keyLimit:                maximumIdempotencyKeys,
+		processes:               make(map[string]*processBinding),
+		operations:              make(map[string]*operationCall),
 	}
 	copy(handler.executionEnvironmentDigest[:], config.ExecutionEnvironmentDigest)
 	copy(handler.nonce[:], config.OneTimeNonce)
@@ -566,7 +575,7 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 		dispatch.GetSandboxGeneration() == message.GetSandbox().GetGeneration() &&
 		workspace.GetSandboxGeneration() == message.GetSandbox().GetGeneration() &&
 		dispatch.GetAuthorizationGeneration() == workspace.GetAuthorizationGeneration()
-	if !bindingsMatch || (handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR && !handler.workspaceScope.matches(workspace)) {
+	if !bindingsMatch || (bindsWorkspace(handler.backend) && !handler.workspaceScope.matches(workspace)) {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("execution authority bindings mismatch"))
 	}
 	if !validOpaqueID(message.GetInvocationId().GetValue(), 128) || !isSHA256Digest(message.GetRequestDigest()) {
@@ -586,6 +595,15 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 	if message.GetTimeoutMs() == 0 || message.GetTimeoutMs() > uint64(maximumTimeout/time.Millisecond) ||
 		message.GetOutputLimitBytes() == 0 || message.GetOutputLimitBytes() > maximumOutputBytes {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("process resource limits are invalid"))
+	}
+	// A process group can leave detached descendants. Each grant and command
+	// timeout must cover the entire remaining Kata generation, whose PID 1
+	// independently terminates at this absolute deadline.
+	if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_KATA {
+		cutoff := uint64(handler.workspaceDeadlineUnixMS)
+		if nowUnixMS >= cutoff || dispatch.GetDeadlineUnixMs() < cutoff || workspace.GetExpiresAtUnixMs() < cutoff || message.GetTimeoutMs() < cutoff-nowUnixMS {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("authority or command timeout cannot cover the Kata generation"))
+		}
 	}
 	stdinMode := sandboxd.StdinMode("")
 	switch message.GetStdinMode() {
@@ -609,7 +627,10 @@ func (handler *rpcHandler) Spawn(ctx context.Context, request *connect.Request[v
 	stored, err := handler.runOnce(requestContext, "spawn", message.GetMeta(), logicalDigest, spawnReceipt, func() (proto.Message, error) {
 		processID := deriveProcessID(handler.processKey, message.GetMeta().GetIdempotencyKey(), logicalDigest)
 		deadline := time.Now().Add(time.Duration(message.GetTimeoutMs()) * time.Millisecond)
-		if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR && spawnReceipt.until.Before(deadline) {
+		if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_KATA {
+			deadline = time.UnixMilli(handler.workspaceDeadlineUnixMS)
+		}
+		if bindsWorkspace(handler.backend) && spawnReceipt.until.Before(deadline) {
 			deadline = spawnReceipt.until
 		}
 		result, spawnError := handler.supervisor.Spawn(requestContext, sandboxd.SpawnRequest{
@@ -860,7 +881,11 @@ func (handler *rpcHandler) Signal(ctx context.Context, request *connect.Request[
 		return nil, connect.NewError(connect.CodeInternal, errors.New("cannot bind idempotent request"))
 	}
 	stored, err := handler.runOnce(requestContext, "signal", request.Msg.GetMeta(), logicalDigest, keepReceipt, func() (proto.Message, error) {
-		if err := handler.supervisor.Signal(requestContext, binding.handle, signal); err != nil {
+		err := handler.supervisor.Signal(requestContext, binding.handle, signal)
+		if signal == sandboxd.SignalKill && handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_KATA && (err == nil || errors.Is(err, sandboxd.ErrProcessExited)) {
+			handler.stopGeneration()
+		}
+		if err != nil {
 			return nil, redactedError(err)
 		}
 		return &v1.SignalProcessResponse{Delivered: true}, nil
@@ -897,7 +922,11 @@ func (handler *rpcHandler) Cancel(ctx context.Context, request *connect.Request[
 		return nil, connect.NewError(connect.CodeInternal, errors.New("cannot bind idempotent request"))
 	}
 	stored, err := handler.runOnce(requestContext, "cancel", request.Msg.GetMeta(), logicalDigest, keepReceipt, func() (proto.Message, error) {
-		if err := handler.supervisor.Signal(requestContext, binding.handle, sandboxd.SignalCancel); err != nil {
+		err := handler.supervisor.Signal(requestContext, binding.handle, sandboxd.SignalCancel)
+		if handler.backend == v1.ExecutionBackend_EXECUTION_BACKEND_KATA && (err == nil || errors.Is(err, sandboxd.ErrProcessExited)) {
+			handler.stopGeneration()
+		}
+		if err != nil {
 			return nil, redactedError(err)
 		}
 		return &v1.CancelProcessResponse{

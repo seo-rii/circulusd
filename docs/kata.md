@@ -12,7 +12,7 @@
 
 ## Run a sandbox generation
 
-Build `go build ./cmd/kata-launch` on the trusted Linux launcher host and `go build ./cmd/sandboxd` for the image architecture. Provide an absolute path to a compatible `kubectl`, an explicit kubeconfig and context. Store the launch profile as a private file owned by the launcher account. This example describes an empty, disposable workspace. Replace each digest and identifier with its provisioned value.
+Build `go build ./cmd/kata-launch` on the trusted Linux launcher host and `go build ./cmd/sandboxd` for the image architecture. Provide an absolute path to a compatible `kubectl`, an explicit kubeconfig and context. Store the launch profile as a private file owned by the launcher account. This example describes an empty, disposable workspace. Replace each digest and identifier with its provisioned value and the zero expiry placeholder with the absolute Unix millisecond deadline granted by the protection authority.
 
 ```json
 {
@@ -31,7 +31,20 @@ Build `go build ./cmd/kata-launch` on the trusted Linux launcher host and `go bu
   "networkDigest": "sha256:<64-lowercase-hex>",
   "effectivePolicyDigest": "sha256:<64-lowercase-hex>",
   "maxSeconds": 300,
-  "readOnly": false
+  "readOnly": true,
+  "protectionExpiresAtUnixMs": 0,
+  "binding": {
+    "tenantId": "<tenant-id>",
+    "userId": "<user-id>",
+    "sessionId": "<session-id>",
+    "workspaceId": "<workspace-id>",
+    "access": "read-only",
+    "pinnedRevision": 0,
+    "projectionGeneration": 1,
+    "authorizationGeneration": 1,
+    "leaseId": "",
+    "leaseGeneration": 0
+  }
 }
 ```
 
@@ -45,17 +58,19 @@ kata-launch --profile /etc/circulusd/kata/private-profile.json \
 
 Alternatively, pass `--config /etc/circulusd/platform.yaml` and enable `executors.kata.enabled`, set `executors.kata.profilePath`, and include `kata` in `execution.allowedBackends`. A dedicated `kata` installation sets the default backend to `kata`. The standalone platformd production session graph still requires its own workload composition. In-process executors can call `kata.RunPlan` with a compiled session plan to check the signed OCI image and environment, workspace identity, access mode and policy digests before launch.
 
-After `READY`, use `sandboxrpc.NewClient` with the local socket, the launcher user's UID and the same sandbox ID, generation and nonce. `Ready` authenticates the guest. `Spawn` uses the normal broker dispatch and Workspace protection permits, backend `KATA` and the pinned environment digest. `WriteStdin`, `CloseStdin`, `Attach`, `Wait` and `Cancel` use the existing sandboxd protocol. Up to 16 concurrent relay connections are accepted. Per-process cancellation signals the command's process group. A detached descendant can survive until the Pod terminates. Destroy the generation before accepting a workspace commit or releasing its lease.
+The launcher sends the host-authorized workspace binding over a separate private exec connection before supplying the nonce. The guest loads it from a root-owned mode-0600 file under the protected control directory. Every Spawn must match its tenant, user, session, workspace, pinned revision, authorization and projection generations, access mode and lease. The generation ends by the earliest of its protection expiry, caller deadline and configured maximum lifetime. The Pod's active deadline rounds the time remaining at submission down to whole seconds. The launcher rejects a subsecond window. The in-guest supervisor also arms its own absolute deadline. Each dispatch grant, workspace permit, and requested tool timeout must cover the remaining generation lifetime, including when the leader exits ahead of detached descendants. A new binding requires a fresh sandbox generation.
+
+After `READY`, use `sandboxrpc.NewClient` with the local socket, the launcher user's UID and the same sandbox ID, generation and nonce. `Ready` authenticates the guest. `Spawn` uses the normal broker dispatch and Workspace protection permits, backend `KATA` and the pinned environment digest. `WriteStdin`, `CloseStdin`, `Attach`, `Wait` and `Cancel` use the existing sandboxd protocol. Up to 16 concurrent relay connections are accepted. Kill and cancellation terminate the whole Kata generation, including detached descendants. The control connection can close before the caller receives a cancellation acknowledgment. Destroy the generation before accepting a workspace commit or releasing its lease.
 
 ## Workspace and teardown
 
-An empty workspace is a per-Pod 64 MiB memory-backed emptyDir. To use a materialized workspace, the Workspace controller first acquires its lease and prepares a bound filesystem PVC in the dedicated namespace. Set `workspaceClaim`, `workspaceClaimUid` and `workspaceId` in the private profile. Set the PVC label `circulusd.io/workspace` to the same canonical workspace ID. Writable PVCs require ReadWriteOncePod. The launcher verifies the claim before creation and again before delivering the nonce, and requests a read-only mount when configured. Maintain the PVC identity and lease throughout the session. [Kubernetes volume access modes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes)
+An empty workspace is a per-Pod 64 MiB memory-backed emptyDir. To use a materialized workspace, the Workspace controller first acquires its lease and prepares a bound filesystem PVC in the dedicated namespace. Set `workspaceClaim`, `workspaceClaimUid` and `workspaceId` in the private profile. Set `binding.workspaceId` to the same workspace. A writer uses `readOnly: false`, `binding.access: read-write` and the authoritative positive lease generation and ID. A reader sets `readOnly: true`, `binding.access: read-only` and an empty lease ID and zero lease generation. Populate the remaining binding fields from the admitted session and protected revision. Set the PVC label `circulusd.io/workspace` to the same canonical workspace ID. The Workspace controller sets the PVC annotation `circulusd.io/workspace-binding` to the same JSON binding and `circulusd.io/workspace-protection-expires-at-unix-ms` to the granted decimal millisecond expiry. It prepares its filesystem ownership for guest UID/GID 1000. The launcher checks that annotation twice. The Pod applies `fsGroup` only to disposable emptyDir workspaces, preserving materialized PVC file modes. Writable PVCs require ReadWriteOncePod. The launcher verifies the claim before creation and again before delivering the nonce, and requests a read-only mount when configured. Maintain the PVC identity and lease throughout the session. [Kubernetes volume access modes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes)
 
-Stop the launcher and wait for successful Pod teardown before scanning or committing a writable PVC. Cleanup verifies the random launch ownership label and deletes with a Pod UID precondition. The launcher never deletes the PVC. On an ambiguous API error, including cleanup failure, keep the workspace fenced until the owning operator verifies termination. If the launcher is killed abruptly, Pod activeDeadlineSeconds bounds a scheduled VM's lifetime. Configure namespace cleanup for abandoned Pending or terminal Pods. The launcher's local integration test exercises a simulated Kubernetes API and an authenticated sandboxd connection. A real host acceptance run must verify that the configured runtime actually boots a VM, UID 1000 cannot modify or rename the control directory, the CNI denies unwanted traffic, resource limits hold, and stopping the generation releases its workspace.
+Stop the launcher and wait for successful Pod teardown before scanning or committing a writable PVC. Cleanup verifies the random launch ownership label and deletes with a Pod UID precondition. The launcher never deletes the PVC. Keep the workspace fenced until UID-verified Pod termination, even after a protection timeout or an ambiguous API or cleanup error. Kubernetes teardown can continue beyond the protection deadline. If the launcher is killed abruptly, Pod activeDeadlineSeconds bounds a scheduled VM's lifetime. Configure namespace cleanup for abandoned Pending or terminal Pods. The launcher's local integration test exercises a simulated Kubernetes API and an authenticated sandboxd connection. A real host acceptance run must verify that the configured runtime actually boots a VM, UID 1000 cannot modify or rename the control directory, the CNI denies unwanted traffic, resource limits hold, and stopping the generation releases its workspace.
 
 ## Live guest qualification
 
-Prepare a private test profile with `readOnly: true`, an emptyDir workspace and the approved `sh` command mapped to the image's POSIX shell. The shell needs the `id` utility. Run the following command on the executor host with access to the dedicated test namespace. It creates one Pod, authenticates sandboxd, exercises a manifest command, checks the guest's UID/GID, protected control directory, read-only workspace, stdout, stderr and exit status, and waits for UID-conditional Pod deletion.
+Prepare a private test profile with `readOnly: true`, an explicit read-only test session binding, an emptyDir workspace and the approved `sh` command mapped to the image's POSIX shell. The shell needs the `id` utility. Run the following command on the executor host with access to the dedicated test namespace. It creates one Pod, authenticates sandboxd, exercises a manifest command, checks the guest's UID/GID, protected control directory, read-only workspace, stdout, stderr and exit status, and waits for UID-conditional Pod deletion.
 
 ```sh
 CIRCULUSD_KATA_TEST_PROFILE=/absolute/path/to/qualification.json \

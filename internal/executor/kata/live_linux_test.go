@@ -88,7 +88,7 @@ if ( : > /workspace/kata-qualification ) 2>/dev/null; then exit 1; fi
 printf 'kata-stdout'
 printf 'kata-stderr' >&2
 exit 7`
-	request := qualificationSpawn(r, digest)
+	request := qualificationSpawn(r, p.Binding, digest, uint64(p.ProtectionExpiresAtUnixMS))
 	request.Executable = "sh"
 	request.Arguments = []string{"-c", check}
 	request.StdinMode = v1.StdinMode_STDIN_MODE_CLOSED
