@@ -143,6 +143,7 @@ export interface EngineClock {
 }
 
 export interface LowLevelPiAgentEngineOptions {
+  readonly extensions?: readonly ExtensionRegistration[];
   readonly budgets?: Partial<EngineBudgets>;
   readonly clock?: EngineClock;
 }
@@ -241,6 +242,12 @@ export interface PiPlatformExtension {
 export interface ExtensionRegistration {
   readonly manifest: ExtensionManifest;
   readonly create: () => PiPlatformExtension;
+}
+
+/** Metadata and instance factory for a statically imported runtime extension. */
+export interface ExtensionDefinition extends Partial<Omit<ExtensionManifest, "id">> {
+  readonly id: ExtensionManifest["id"];
+  readonly create: ExtensionRegistration["create"];
 }
 
 export interface AgentEngine {

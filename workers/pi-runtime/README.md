@@ -5,6 +5,62 @@ This is the Pi agent runtime that runs inside a disposable Pi Worker. It wraps
 checkpoints and engine step results. Those formats are defined in
 `@circulusd/protocol-types`.
 
+## Import a Pi runtime extension
+
+For an application embedding `LowLevelPiAgentEngine`, export a registration from
+a trusted local module. Declare `"@circulusd/pi-runtime": "workspace:*"` in
+the importing workspace package's dependencies and run `pnpm install` at the
+repository root.
+
+`turn-log.ts`
+
+```ts
+import { defineExtension } from "@circulusd/pi-runtime";
+
+export default defineExtension({
+  id: "local/turn-log",
+  create() {
+    return {
+      async beforeTurn({ sessionId, turnId }) {
+        console.info("Starting turn", sessionId, turnId);
+      },
+    };
+  },
+});
+```
+
+`session-engine.ts`
+
+```ts
+import {
+  LowLevelPiAgentEngine,
+  type AgentCoreFactory,
+  type EngineIdentity,
+} from "@circulusd/pi-runtime";
+import turnLog from "./turn-log.ts";
+
+export function createSessionEngine(identity: EngineIdentity, core: AgentCoreFactory) {
+  return new LowLevelPiAgentEngine(identity, core, { extensions: [turnLog] });
+}
+```
+
+The engine calls each factory once when it initializes. Keep instance state
+inside `create()` so each new engine starts fresh. Extensions default to
+priority `0`, an empty tool list, and no permission to patch request or result
+fields. Set `priority`, `tools`, `configuration`, or `patchableFields` on the
+definition as needed. Constructor registrations and calls to
+`engine.registerExtension(registration)` share the same lifecycle. Register
+before initialization or the first step. Hooks run in ascending priority,
+then extension ID order.
+
+The example uses circulusd's lifecycle hooks. To run a Pi coding-agent plugin
+that registers text tools with `pi.registerTool(...)`, use the [local harness
+adapter](../../harness/README.md#pi-tool-plugins). Plugins that subscribe through
+`pi.on(...)` need to map their event handlers to the corresponding runtime hooks.
+For an offline registry bundle, use the [extension manifest compiler](../../packages/extension-manifest/README.md).
+The embedding application supplies the runtime revision digest and must bind it
+to the selected extension code and configuration when reconstructing an engine.
+
 ## Contents
 
 - **`LowLevelPiAgentEngine`** (`src/engine.ts`) drives one session's turns
