@@ -85,6 +85,18 @@ jobs:
             scripts/tests/prepare-native-storage.test.mjs \
             scripts/tests/private-io.test.mjs \
             scripts/tests/update-rpc-digests.test.mjs
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Qualify unkernel with an ARM64 guest
+        env:
+          UNKERNEL_RELEASE: v0.3.0-261202-b033dc7
+        run: |
+          go mod download
+          image="$RUNNER_TEMP/unkernel-alpine.erofs"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            -o "$image" "https://github.com/pithings/unkernel/releases/download/$UNKERNEL_RELEASE/alpine.erofs"
+          python3 scripts/tests/qualify_unkernel.py "$image"
       - name: Working tree is clean
         run: |
           if [ -n "$(git status --porcelain)" ]; then
