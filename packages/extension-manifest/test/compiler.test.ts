@@ -49,7 +49,7 @@ function manifest(overrides: Record<string, unknown> = {}): Record<string, unkno
       secrets: [],
     },
     state: { scope: "workspace", schemaVersion: 3, migrationsFrom: [2] },
-    execution: { supportedBackends: ["nsjail", "docker", "firecracker"] },
+    execution: { supportedBackends: ["nsjail", "docker", "firecracker", "gvisor"] },
     security: {
       requestedMinimumAgentIsolation: { processScope: "shared", outerIsolation: "none" },
     },

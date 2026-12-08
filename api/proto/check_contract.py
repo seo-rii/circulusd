@@ -858,6 +858,14 @@ def validate_json_schemas() -> None:
                     "hostKernelShared": True,
                     "features": [],
                 },
+                "gvisor": {
+                    "status": {
+                        "availability": "unavailable",
+                        "reason": "No pinned runsc installation and rootfs configured",
+                    },
+                    "hostKernelShared": True,
+                    "features": [],
+                },
                 "firecracker": {
                     "status": {
                         "availability": "unavailable",

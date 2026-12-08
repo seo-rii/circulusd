@@ -147,7 +147,8 @@ function validatedAuditEvent(
     executionBackend !== null &&
     executionBackend !== "nsjail" &&
     executionBackend !== "docker" &&
-    executionBackend !== "firecracker"
+    executionBackend !== "firecracker" &&
+    executionBackend !== "gvisor"
   ) {
     controlError(
       "INVALID_ARGUMENT",
