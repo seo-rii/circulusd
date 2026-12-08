@@ -140,6 +140,7 @@ func TestPlatformdServesHonestCapabilitiesAndRemovesItsSocket(t *testing.T) {
 		"execution.docker",
 		"execution.environments",
 		"execution.firecracker",
+		"execution.kata",
 		"execution.nsjail",
 		"extension.registry",
 		"mcp.gateway",

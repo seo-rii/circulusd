@@ -35,7 +35,7 @@ const (
 
 	MaximumProbeTimeout = 30 * time.Second
 
-	expectedDescriptorSHA256 = "c1cba7a6b81ec11a2ad328884012853f96ab658c69bb1be7b6244556faa97ebc"
+	expectedDescriptorSHA256 = "7ab6a9cbbb59aca4b8ce054f0746d6a8999b55b7b4bb8649e3f8578b4924812f"
 	maximumSocketPathBytes   = 107
 )
 

@@ -45,6 +45,14 @@ func TestConformanceProfileSelectsOnlyTheConfiguredBackendGates(t *testing.T) {
 			excluded:   []string{"nsjail.namespace", "docker.creation", "host.nftables-tool"},
 		},
 		{
+			name:       "kata",
+			profile:    config.InstallProfileKata,
+			backends:   []config.Backend{config.BackendKata},
+			production: true,
+			included:   []string{"kata.execution"},
+			excluded:   []string{"nsjail.namespace", "docker.creation", "firecracker.boot", "host.kvm-access"},
+		},
+		{
 			name:       "full",
 			profile:    config.InstallProfileFull,
 			backends:   []config.Backend{config.BackendNsJail, config.BackendDocker, config.BackendFirecracker},
@@ -125,6 +133,7 @@ func TestConformanceProfileRejectsAmbiguousBackendMatrices(t *testing.T) {
 		{profile: config.InstallProfileDocker, backends: []config.Backend{config.BackendDocker, config.BackendDocker}},
 		{profile: config.InstallProfileFirecracker, backends: []config.Backend{config.BackendFirecracker, config.BackendNsJail}},
 		{profile: config.InstallProfileDevelopment, backends: []config.Backend{config.BackendFirecracker}},
+		{profile: config.InstallProfileDevelopment, backends: []config.Backend{config.BackendNsJail, config.BackendKata}},
 		{profile: config.InstallProfile("future"), backends: []config.Backend{config.BackendNsJail}},
 	}
 	for index, test := range tests {
