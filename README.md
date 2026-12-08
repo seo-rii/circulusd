@@ -8,7 +8,7 @@ The implementation follows [SPEC.md](SPEC.md), Draft v0.3.2. The non-negotiable 
 - an external call requires a state-issued dispatch permit after a durable commit;
 - a Workspace durable object owns revisions, the single mutable lease, and its invocation ledger;
 - Pi Workers, workerd shards, sandboxes, containers, and microVMs are disposable caches;
-- NsJail, Docker, and Firecracker never silently fall back to another backend;
+- NsJail, Docker, Firecracker, and unkernel never silently fall back to another backend;
 - mock components are development-only and never count as real conformance.
 
 ## Quick start
@@ -39,6 +39,7 @@ the sessions.
 - [Try a local Pi tool plugin in the harness](harness/README.md#pi-tool-plugins).
 - [Import a lifecycle hook into an embedded Pi engine](workers/pi-runtime/README.md#import-a-pi-runtime-extension) or [validate an offline extension bundle](packages/extension-manifest/README.md).
 - [Configure a model provider or enable the Python tool](harness/README.md).
+- [Configure and verify the unkernel ARM64 execution provider](docs/unkernel.md).
 
 ## Development
 
@@ -140,7 +141,7 @@ one-use 32-byte nonce pipe. A complete invocation has this shape:
   3<"$CIRCULUSD_LAUNCH_NONCE_PIPE"
 ```
 
-The backend must be `nsjail`, `docker`, or `firecracker`, and the environment
+The backend must be `nsjail`, `docker`, `firecracker`, or `unkernel`, and the environment
 digest must be `sha256:` followed by 64 lowercase hexadecimal digits. The
 manifest owner must be a canonical non-root UID and the sandbox generation must
 be positive. These values are fixed before the control socket opens; they are
