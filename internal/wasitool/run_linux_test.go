@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -51,7 +52,7 @@ func TestPinUsesVerifiedImmutableModule(t *testing.T) {
 	data := []byte("\x00asm\x01\x00\x00\x00")
 	save(t, path, data)
 	a := describe(t, path)
-	file, err := pinned(a, 1024, true)
+	file, err := pinned(t.Context(), a, 1024, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,10 +65,10 @@ func TestPinUsesVerifiedImmutableModule(t *testing.T) {
 	if _, err = file.WriteAt([]byte{0}, 0); err == nil {
 		t.Fatal("sealed module accepted a write")
 	}
-	if _, err = pinned(a, 1024, true); err == nil {
+	if _, err = pinned(t.Context(), a, 1024, true); err == nil {
 		t.Fatal("accepted changed module digest")
 	}
-	if _, err = pinned(describe(t, path), 1024, true); err == nil {
+	if _, err = pinned(t.Context(), describe(t, path), 1024, true); err == nil {
 		t.Fatal("accepted non-Wasm module")
 	}
 }
@@ -80,22 +81,22 @@ func TestRegistryAndWorkspaceAuthority(t *testing.T) {
 	one := tool{Name: "format", Module: a, InputFile: "input", OutputFile: "result"}
 	reg := registry{1, a, []tool{one}}
 	registryPath := writeRegistry(t, reg)
-	if _, _, err := loadRegistry(registryPath, "another", false); err == nil {
+	if _, _, err := loadRegistry(t.Context(), registryPath, "another", false); err == nil {
 		t.Fatal("accepted unregistered command")
 	}
 	reg.Tools = append(reg.Tools, one)
-	if _, _, err := loadRegistry(writeRegistry(t, reg), "format", false); err == nil {
+	if _, _, err := loadRegistry(t.Context(), writeRegistry(t, reg), "format", false); err == nil {
 		t.Fatal("accepted duplicate registration")
 	}
 	reg.Tools = reg.Tools[:1]
 	reg.Tools[0].InputFile = "../input"
-	if _, _, err := loadRegistry(writeRegistry(t, reg), "format", false); err == nil {
+	if _, _, err := loadRegistry(t.Context(), writeRegistry(t, reg), "format", false); err == nil {
 		t.Fatal("accepted traversal")
 	}
 	if err := os.Chmod(registryPath, 0666); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := loadRegistry(registryPath, "format", false); err == nil {
+	if _, _, err := loadRegistry(t.Context(), registryPath, "format", false); err == nil {
 		t.Fatal("accepted writable registry")
 	}
 	root, err := openWorkspace(d)
@@ -106,21 +107,64 @@ func TestRegistryAndWorkspaceAuthority(t *testing.T) {
 	if err = os.Symlink(p, filepath.Join(d, "sym")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = workspaceInput(root, "sym"); err == nil {
+	if _, err = workspaceInput(t.Context(), root, "sym"); err == nil {
 		t.Fatal("followed input symlink")
 	}
 	if err = os.Link(p, filepath.Join(d, "hard")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = workspaceInput(root, "hard"); err == nil {
+	if _, err = workspaceInput(t.Context(), root, "hard"); err == nil {
 		t.Fatal("accepted hardlinked input")
 	}
-	if err = publish(context.Background(), root, "sym", []byte("new")); err != nil {
+	if err = publish(context.Background(), root, "sym", strings.NewReader("new")); err != nil {
 		t.Fatal(err)
 	}
 	untouched, err := os.ReadFile(p)
 	if err != nil || string(untouched) != "original" {
 		t.Fatalf("output followed symlink: %q %v", untouched, err)
+	}
+}
+
+// readFunc controls the point at which cancellation meets an in-flight read.
+type readFunc func([]byte) (int, error)
+
+func (f readFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestCancellationDuringFileCopyKeepsExistingWorkspaceOutput(t *testing.T) {
+	dir := t.TempDir()
+	save(t, filepath.Join(dir, "result"), []byte("previous"))
+	root, err := openWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	cause := errors.New("workspace lease revoked")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	reads := 0
+	input := readFunc(func(p []byte) (int, error) {
+		reads++
+		switch reads {
+		case 1:
+			return copy(p, "staged"), nil
+		case 2:
+			cancel(cause)
+			return copy(p, "discard"), nil
+		default:
+			t.Fatal("copy continued after cancellation")
+			return 0, io.EOF
+		}
+	})
+	if err := publish(ctx, root, "result", input); !errors.Is(err, cause) {
+		t.Fatalf("publish error = %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "result"))
+	if err != nil || string(got) != "previous" {
+		t.Fatalf("workspace output = %q, %v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || reads != 2 {
+		t.Fatalf("staging state after cancellation: %v, %v (reads=%d)", entries, err, reads)
 	}
 }
 

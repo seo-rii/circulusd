@@ -22,6 +22,28 @@ import (
 
 const Failure = 125
 
+// File I/O on a mounted filesystem may sleep inside a kernel call. Check on
+// both sides so cancellation stops copying as soon as that call returns.
+type cancelableReader struct {
+	ctx    context.Context
+	source io.Reader
+}
+
+func (r cancelableReader) Read(p []byte) (int, error) {
+	if err := context.Cause(r.ctx); err != nil {
+		return 0, err
+	}
+	const chunk = 32 << 10
+	if len(p) > chunk {
+		p = p[:chunk]
+	}
+	n, err := r.source.Read(p)
+	if cause := context.Cause(r.ctx); cause != nil {
+		return 0, cause
+	}
+	return n, err
+}
+
 // Both streams spend a single budget. Stop the runtime as soon as it exceeds
 // it; never publish a partial workspace result, including on a nonzero exit.
 type capture struct {
@@ -69,16 +91,16 @@ func Run(ctx context.Context, registryPath, toolName, workspace string, installe
 	defer stop()
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	runtimeSpec, t, err := loadRegistry(registryPath, toolName, installed)
+	runtimeSpec, t, err := loadRegistry(ctx, registryPath, toolName, installed)
 	if err != nil {
 		return Failure, err
 	}
-	runtime, err := pinned(runtimeSpec, 128<<20, false)
+	runtime, err := pinned(ctx, runtimeSpec, 128<<20, false)
 	if err != nil {
 		return Failure, fmt.Errorf("pin wasmtime: %w", err)
 	}
 	defer runtime.Close()
-	module, err := pinned(t.Module, 16<<20, true)
+	module, err := pinned(ctx, t.Module, 16<<20, true)
 	if err != nil {
 		return Failure, fmt.Errorf("pin WASI module: %w", err)
 	}
@@ -100,7 +122,7 @@ func Run(ctx context.Context, registryPath, toolName, workspace string, installe
 		defer outDir.Close()
 	}
 	if t.InputFile != "" {
-		input, err = workspaceInput(root, t.InputFile)
+		input, err = workspaceInput(ctx, root, t.InputFile)
 		if err != nil {
 			return Failure, err
 		}
@@ -113,7 +135,7 @@ func Run(ctx context.Context, registryPath, toolName, workspace string, installe
 		}
 		inputDone := make(chan readResult, 1)
 		go func() {
-			data, readErr := readInput(stdin)
+			data, readErr := readInput(ctx, stdin)
 			inputDone <- readResult{data, readErr}
 		}()
 		select {
@@ -160,7 +182,7 @@ func Run(ctx context.Context, registryPath, toolName, workspace string, installe
 			return Failure, err
 		}
 	} else if runErr == nil {
-		if err = publish(ctx, outDir, filepath.Base(t.OutputFile), out.buf.Bytes()); err != nil {
+		if err = publish(ctx, outDir, filepath.Base(t.OutputFile), &out.buf); err != nil {
 			return Failure, err
 		}
 	}

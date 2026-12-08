@@ -38,7 +38,10 @@ func below(root *os.File, name string, flags uint64) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-func workspaceInput(root *os.File, name string) ([]byte, error) {
+func workspaceInput(ctx context.Context, root *os.File, name string) ([]byte, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
 	f, err := below(root, name, unix.O_RDONLY)
 	if err != nil {
 		return nil, err
@@ -51,20 +54,23 @@ func workspaceInput(root *os.File, name string) ([]byte, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || st.Size > maxIO {
 		return nil, errors.New("invalid WASI workspace input")
 	}
-	return readInput(f)
+	return readInput(ctx, f)
 }
 
-func readInput(r io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, maxIO+1))
+func readInput(ctx context.Context, r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(cancelableReader{ctx, r}, maxIO+1))
 	if len(data) > maxIO {
 		return nil, errors.New("WASI input limit exceeded")
 	}
 	return data, err
 }
 
-func publish(ctx context.Context, dir *os.File, basename string, data []byte) error {
+func publish(ctx context.Context, dir *os.File, basename string, data io.Reader) error {
 	// The reviewed parent remains pinned across execution. Rename replaces only
 	// this single directory entry; it never follows an existing target symlink.
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	temp := ".circulusd-wasi-" + rand.Text()
 	fd, err := unix.Openat(int(dir.Fd()), temp, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_CLOEXEC, 0600)
 	if err != nil {
@@ -72,7 +78,7 @@ func publish(ctx context.Context, dir *os.File, basename string, data []byte) er
 	}
 	defer unix.Unlinkat(int(dir.Fd()), temp, 0)
 	f := os.NewFile(uintptr(fd), temp)
-	_, err = f.Write(data)
+	_, err = io.Copy(f, cancelableReader{ctx, data})
 	closeErr := f.Close()
 	if err != nil {
 		return err

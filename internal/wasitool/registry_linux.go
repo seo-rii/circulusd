@@ -5,6 +5,7 @@ package wasitool
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -66,8 +67,11 @@ func validArtifact(a artifact) bool {
 	return ok && err == nil && len(hash) == sha256.Size && hex.EncodeToString(hash) == d && filepath.IsAbs(a.Path) && filepath.Clean(a.Path) == a.Path
 }
 
-func loadRegistry(path, name string, installed bool) (artifact, tool, error) {
+func loadRegistry(ctx context.Context, path, name string, installed bool) (artifact, tool, error) {
 	fail := func(err error) (artifact, tool, error) { return artifact{}, tool{}, err }
+	if err := context.Cause(ctx); err != nil {
+		return fail(err)
+	}
 	f, st, err := openRegular(path, 1<<20)
 	if err != nil {
 		return fail(err)
@@ -76,8 +80,11 @@ func loadRegistry(path, name string, installed bool) (artifact, tool, error) {
 	if st.Nlink != 1 || st.Mode&0022 != 0 || (st.Uid != 0 && (installed || st.Uid != uint32(os.Geteuid()))) {
 		return fail(errors.New("unsafe registry ownership or permissions"))
 	}
-	b, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
-	if err != nil || len(b) > 1<<20 {
+	b, err := io.ReadAll(io.LimitReader(cancelableReader{ctx, f}, (1<<20)+1))
+	if err != nil {
+		return fail(err)
+	}
+	if len(b) > 1<<20 {
 		return fail(errors.New("could not read bounded registry"))
 	}
 	var reg registry
@@ -106,7 +113,10 @@ func loadRegistry(path, name string, installed bool) (artifact, tool, error) {
 
 // Copy to an anonymous sealed file while hashing. The path can be replaced or
 // modified after verification without changing the code we actually execute.
-func pinned(a artifact, limit int64, module bool) (*os.File, error) {
+func pinned(ctx context.Context, a artifact, limit int64, module bool) (*os.File, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
 	source, _, err := openRegular(a.Path, limit)
 	if err != nil {
 		return nil, err
@@ -124,7 +134,7 @@ func pinned(a artifact, limit int64, module bool) (*os.File, error) {
 		}
 	}()
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(source, limit+1))
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(cancelableReader{ctx, source}, limit+1))
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +155,9 @@ func pinned(a artifact, limit int64, module bool) (*os.File, error) {
 		return nil, err
 	}
 	if _, err = unix.FcntlInt(f.Fd(), unix.F_ADD_SEALS, unix.F_SEAL_SEAL|unix.F_SEAL_SHRINK|unix.F_SEAL_GROW|unix.F_SEAL_WRITE); err != nil {
+		return nil, err
+	}
+	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
 	ok = true
