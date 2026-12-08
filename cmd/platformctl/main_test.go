@@ -553,7 +553,7 @@ func TestCapabilitiesCommandQueriesPlatformdAndEmitsStableJSON(t *testing.T) {
 		t.Fatalf("capabilities JSON: %v; output=%q", err, stdout.String())
 	}
 	if document.APIVersion != "v1alpha" || document.Protocol.Major != 1 || document.Protocol.Minor != 0 ||
-		document.Protocol.DescriptorDigest != "sha256:c1cba7a6b81ec11a2ad328884012853f96ab658c69bb1be7b6244556faa97ebc" ||
+		document.Protocol.DescriptorDigest != "sha256:da262727b91e8f53040e7b8efd2c42dc18440f4c20380e76782a4ff573e8eac9" ||
 		document.ServerSequence != "1" {
 		t.Fatalf("capabilities envelope = %+v", document)
 	}

@@ -38,7 +38,7 @@ func (registry *Registry) CompileRuntime(request CompileRequest) (RuntimeRevisio
 		return RuntimeRevision{}, fmt.Errorf("%w: unsupported architecture %q", ErrInvalidRequest, request.Architecture)
 	}
 	switch request.Backend {
-	case environment.BackendNsJail, environment.BackendDocker, environment.BackendFirecracker:
+	case environment.BackendNsJail, environment.BackendDocker, environment.BackendFirecracker, environment.BackendUnkernel:
 	default:
 		return RuntimeRevision{}, fmt.Errorf("%w: unsupported backend %q", ErrInvalidRequest, request.Backend)
 	}

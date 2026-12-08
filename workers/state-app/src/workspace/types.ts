@@ -122,7 +122,7 @@ export interface WorkspaceArchivedInvocation {
   readonly committedAt: number | null;
 }
 
-export type WorkspaceBackend = "nsjail" | "docker" | "firecracker";
+export type WorkspaceBackend = "nsjail" | "docker" | "firecracker" | "unkernel";
 export type WorkspaceAccessMode = "read_only" | "read_write";
 export type WorkspaceLeaseWaitPolicy = "queue" | "fail";
 export type WorkspacePermission = "workspace.read" | "workspace.write";

@@ -35,6 +35,7 @@ const (
 	BackendNsJail      Backend = "nsjail"
 	BackendDocker      Backend = "docker"
 	BackendFirecracker Backend = "firecracker"
+	BackendUnkernel    Backend = "unkernel"
 )
 
 type InstallProfile string
@@ -42,6 +43,7 @@ type InstallProfile string
 const (
 	InstallProfileLightweight InstallProfile = "lightweight"
 	InstallProfileDocker      InstallProfile = "docker"
+	InstallProfileUnkernel    InstallProfile = "unkernel"
 	InstallProfileFull        InstallProfile = "full"
 	InstallProfileFirecracker InstallProfile = "firecracker"
 	InstallProfileDevelopment InstallProfile = "development"
@@ -297,7 +299,20 @@ type FirecrackerConfiguration struct {
 	RootfsDirectory   string `yaml:"rootfsDirectory"`
 }
 
+type UnkernelConfiguration struct {
+	Enabled             bool   `yaml:"enabled"`
+	NodeBinary          string `yaml:"nodeBinary"`
+	LauncherPath        string `yaml:"launcherPath"`
+	RuntimeDirectory    string `yaml:"runtimeDirectory"`
+	KernelPath          string `yaml:"kernelPath"`
+	RootfsPath          string `yaml:"rootfsPath"`
+	SandboxdPath        string `yaml:"sandboxdPath"`
+	CommandManifestPath string `yaml:"commandManifestPath"`
+	MemoryMiB           uint32 `yaml:"memoryMiB"`
+}
+
 type ExecutorsConfiguration struct {
+	Unkernel    UnkernelConfiguration    `yaml:"unkernel"`
 	NsJail      NsJailConfiguration      `yaml:"nsjail"`
 	Docker      DockerConfiguration      `yaml:"docker"`
 	Firecracker FirecrackerConfiguration `yaml:"firecracker"`

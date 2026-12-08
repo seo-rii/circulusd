@@ -70,7 +70,7 @@ func (resolver *Resolver) Resolve(request Request) (Revision, error) {
 	requiredBackends := make(map[Backend]struct{}, len(request.RequiredBackends))
 	for _, backend := range request.RequiredBackends {
 		switch backend {
-		case BackendNsJail, BackendDocker, BackendFirecracker:
+		case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel:
 			requiredBackends[backend] = struct{}{}
 		default:
 			return Revision{}, fmt.Errorf("%w: unsupported backend %q", ErrInvalidRequest, backend)
@@ -186,6 +186,8 @@ func (resolver *Resolver) Resolve(request Request) (Revision, error) {
 				artifactsAvailable = artifactsAvailable && revision.Artifacts.Docker != nil
 			case BackendFirecracker:
 				artifactsAvailable = artifactsAvailable && revision.Artifacts.Firecracker != nil
+			case BackendUnkernel:
+				artifactsAvailable = artifactsAvailable && revision.Artifacts.Unkernel != nil
 			}
 		}
 		if !artifactsAvailable {
@@ -280,6 +282,11 @@ func DigestRevision(revision Revision) (string, error) {
 			"rootfsDigest": revision.Artifacts.Firecracker.RootfsDigest,
 		}
 	}
+	if a := revision.Artifacts.Unkernel; a != nil {
+		artifacts[string(BackendUnkernel)] = canonical.Map{
+			"kernelDigest": a.KernelDigest, "rootfsDigest": a.RootfsDigest, "commandManifestDigest": a.CommandManifestDigest,
+		}
+	}
 	return canonical.StructuredDigest("circulusd.execution-environment-revision", 1, canonical.Map{
 		"architecture":           string(revision.Architecture),
 		"artifacts":              artifacts,
@@ -330,6 +337,15 @@ func validateRevisionContent(revision Revision) error {
 		artifactCount++
 		if !digestPattern.MatchString(revision.Artifacts.Firecracker.KernelDigest) || !digestPattern.MatchString(revision.Artifacts.Firecracker.RootfsDigest) {
 			return fmt.Errorf("Firecracker artifact digest is not canonical SHA-256")
+		}
+	}
+	if a := revision.Artifacts.Unkernel; a != nil {
+		artifactCount++
+		if revision.Architecture != ArchitectureAArch64 {
+			return fmt.Errorf("unkernel requires an aarch64 guest")
+		}
+		if !digestPattern.MatchString(a.KernelDigest) || !digestPattern.MatchString(a.RootfsDigest) || !digestPattern.MatchString(a.CommandManifestDigest) {
+			return fmt.Errorf("unkernel artifact digest is not canonical SHA-256")
 		}
 	}
 	if artifactCount == 0 {
@@ -394,6 +410,10 @@ func cloneRevision(revision Revision) Revision {
 	if revision.Artifacts.Firecracker != nil {
 		artifact := *revision.Artifacts.Firecracker
 		copy.Artifacts.Firecracker = &artifact
+	}
+	if revision.Artifacts.Unkernel != nil {
+		artifact := *revision.Artifacts.Unkernel
+		copy.Artifacts.Unkernel = &artifact
 	}
 	return copy
 }

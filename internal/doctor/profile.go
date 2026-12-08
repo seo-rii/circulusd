@@ -16,7 +16,7 @@ func ConformanceProfile(
 	for _, backend := range enabledBackends {
 		if backend != config.BackendNsJail &&
 			backend != config.BackendDocker &&
-			backend != config.BackendFirecracker {
+			backend != config.BackendFirecracker && backend != config.BackendUnkernel {
 			return conformance.Profile{}, fmt.Errorf("doctor: backend %q is unsupported", backend)
 		}
 		if _, duplicate := backendSet[backend]; duplicate {
@@ -28,18 +28,21 @@ func ConformanceProfile(
 	_, nsJailEnabled := backendSet[config.BackendNsJail]
 	_, dockerEnabled := backendSet[config.BackendDocker]
 	_, firecrackerEnabled := backendSet[config.BackendFirecracker]
+	_, unkernelEnabled := backendSet[config.BackendUnkernel]
 	validMatrix := false
 	switch installProfile {
 	case config.InstallProfileLightweight:
-		validMatrix = nsJailEnabled && !dockerEnabled && !firecrackerEnabled
+		validMatrix = nsJailEnabled && len(backendSet) == 1
 	case config.InstallProfileDocker:
-		validMatrix = !nsJailEnabled && dockerEnabled && !firecrackerEnabled
+		validMatrix = dockerEnabled && len(backendSet) == 1
 	case config.InstallProfileFirecracker:
-		validMatrix = !nsJailEnabled && !dockerEnabled && firecrackerEnabled
+		validMatrix = firecrackerEnabled && len(backendSet) == 1
+	case config.InstallProfileUnkernel:
+		validMatrix = unkernelEnabled && len(backendSet) == 1
 	case config.InstallProfileFull:
 		validMatrix = nsJailEnabled || dockerEnabled
 	case config.InstallProfileDevelopment:
-		validMatrix = (nsJailEnabled || dockerEnabled) && !firecrackerEnabled
+		validMatrix = (nsJailEnabled || dockerEnabled || unkernelEnabled) && !firecrackerEnabled
 	default:
 		return conformance.Profile{}, fmt.Errorf(
 			"doctor: install profile %q is unsupported",
@@ -130,6 +133,9 @@ func ConformanceProfile(
 		} {
 			required[component] = struct{}{}
 		}
+	}
+	if unkernelEnabled {
+		required["unkernel.execution"] = struct{}{}
 	}
 	if firecrackerEnabled {
 		for _, component := range []string{

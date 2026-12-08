@@ -36,7 +36,7 @@ import (
 )
 
 const (
-	descriptorSHA256       = "c1cba7a6b81ec11a2ad328884012853f96ab658c69bb1be7b6244556faa97ebc"
+	descriptorSHA256       = "da262727b91e8f53040e7b8efd2c42dc18440f4c20380e76782a4ff573e8eac9"
 	maximumMessageBytes    = 1 << 20
 	maximumStdinChunkBytes = 64 << 10
 	maximumOutputBytes     = 64 << 20

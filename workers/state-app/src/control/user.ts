@@ -50,7 +50,7 @@ const USER_STATE_FIELDS = [
 ] as const;
 
 function validatedBackend(value: unknown, field: string): ExecutionBackend {
-  if (value !== "nsjail" && value !== "docker" && value !== "firecracker") {
+  if (value !== "nsjail" && value !== "docker" && value !== "firecracker" && value !== "unkernel") {
     controlError("INVALID_ARGUMENT", `${field} must name a supported execution backend`);
   }
   return value;

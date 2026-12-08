@@ -45,7 +45,7 @@ export interface ControlAuthoritySnapshot {
   readonly expiresAt: number;
 }
 
-export type ExecutionBackend = "nsjail" | "docker" | "firecracker";
+export type ExecutionBackend = "nsjail" | "docker" | "firecracker" | "unkernel";
 
 export interface AgentIsolationPolicy {
   readonly processScope: "shared" | "tenant" | "session";
