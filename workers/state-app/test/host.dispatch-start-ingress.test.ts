@@ -34,7 +34,7 @@ const INGRESS_SCHEMA_DIGEST =
   "sha256:a86295cc9ad723e50c8729318e4ec4994faa7b4c64c30a718696de8fa6edc724";
 const HOST_PROTOCOL = "circulus.v1alpha1";
 const HOST_SCHEMA_DIGEST =
-  "sha256:e731eac4e50bdc34446ed5b74c3f45a6e29ffb125b90553ae4732fabb702f599";
+  "sha256:aae6e81288eaacf4ea93ae0265b66c5c016367a3f34b29d4fb5317d86f6b6b89";
 const CLAIM_KEY_ID = "dispatch-start-current-1";
 const CLAIM_KEY = new Uint8Array(32).fill(0x51);
 const READ_KEY_ID = "state-current-1";

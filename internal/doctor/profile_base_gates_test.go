@@ -82,11 +82,12 @@ func TestBaseGatesProduceExactlyTheDoctorRequiredComponents(t *testing.T) {
 }
 
 // requiredComponentsWithoutProducer are doctor requirements that no code in
-// this repository produces. Every production profile requires them, so
+// this repository produces. For profiles that require them,
 // `platformctl doctor` reports them NOT_RUN and cannot qualify a host until
 // producers exist. A new producer must remove its components from this list.
 var requiredComponentsWithoutProducer = []string{
 	"effect-recovery.boundary-matrix",
+	"gvisor.execution",
 	"object-store.bucket-access",
 	"object-store.concurrent-cas",
 	"object-store.conditional-write",
@@ -134,6 +135,7 @@ func TestEveryDoctorRequiredComponentHasAProducerOrIsKnownMissing(t *testing.T) 
 		{config.InstallProfileLightweight, []config.Backend{config.BackendNsJail}},
 		{config.InstallProfileDocker, []config.Backend{config.BackendDocker}},
 		{config.InstallProfileFirecracker, []config.Backend{config.BackendFirecracker}},
+		{config.InstallProfileGVisor, []config.Backend{config.BackendGVisor}},
 		{config.InstallProfileFull, []config.Backend{config.BackendNsJail, config.BackendDocker, config.BackendFirecracker}},
 		{config.InstallProfileDevelopment, []config.Backend{config.BackendNsJail, config.BackendDocker}},
 	} {

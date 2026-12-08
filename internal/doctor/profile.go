@@ -16,7 +16,7 @@ func ConformanceProfile(
 	for _, backend := range enabledBackends {
 		if backend != config.BackendNsJail &&
 			backend != config.BackendDocker &&
-			backend != config.BackendFirecracker && backend != config.BackendUnkernel {
+			backend != config.BackendFirecracker && backend != config.BackendUnkernel && backend != config.BackendGVisor {
 			return conformance.Profile{}, fmt.Errorf("doctor: backend %q is unsupported", backend)
 		}
 		if _, duplicate := backendSet[backend]; duplicate {
@@ -29,6 +29,7 @@ func ConformanceProfile(
 	_, dockerEnabled := backendSet[config.BackendDocker]
 	_, firecrackerEnabled := backendSet[config.BackendFirecracker]
 	_, unkernelEnabled := backendSet[config.BackendUnkernel]
+	_, gvisorEnabled := backendSet[config.BackendGVisor]
 	validMatrix := false
 	switch installProfile {
 	case config.InstallProfileLightweight:
@@ -39,10 +40,12 @@ func ConformanceProfile(
 		validMatrix = firecrackerEnabled && len(backendSet) == 1
 	case config.InstallProfileUnkernel:
 		validMatrix = unkernelEnabled && len(backendSet) == 1
+	case config.InstallProfileGVisor:
+		validMatrix = gvisorEnabled && len(backendSet) == 1
 	case config.InstallProfileFull:
 		validMatrix = nsJailEnabled || dockerEnabled
 	case config.InstallProfileDevelopment:
-		validMatrix = (nsJailEnabled || dockerEnabled || unkernelEnabled) && !firecrackerEnabled
+		validMatrix = (nsJailEnabled || dockerEnabled || unkernelEnabled || gvisorEnabled) && !firecrackerEnabled
 	default:
 		return conformance.Profile{}, fmt.Errorf(
 			"doctor: install profile %q is unsupported",
@@ -136,6 +139,9 @@ func ConformanceProfile(
 	}
 	if unkernelEnabled {
 		required["unkernel.execution"] = struct{}{}
+	}
+	if gvisorEnabled {
+		required["gvisor.execution"] = struct{}{}
 	}
 	if firecrackerEnabled {
 		for _, component := range []string{
