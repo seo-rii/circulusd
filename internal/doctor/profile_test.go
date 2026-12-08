@@ -45,6 +45,14 @@ func TestConformanceProfileSelectsOnlyTheConfiguredBackendGates(t *testing.T) {
 			excluded:   []string{"nsjail.namespace", "docker.creation", "host.nftables-tool"},
 		},
 		{
+			name:       "gvisor",
+			profile:    config.InstallProfileGVisor,
+			backends:   []config.Backend{config.BackendGVisor},
+			production: true,
+			included:   []string{"gvisor.execution"},
+			excluded:   []string{"nsjail.namespace", "docker.creation", "firecracker.boot", "host.kvm-access"},
+		},
+		{
 			name:       "full",
 			profile:    config.InstallProfileFull,
 			backends:   []config.Backend{config.BackendNsJail, config.BackendDocker, config.BackendFirecracker},

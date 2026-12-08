@@ -81,7 +81,7 @@ func TestProfilesExposeOnlyDiagnosticControlAndHonestRoleCapabilities(t *testing
 			peer: v1.ProtocolPeer_PROTOCOL_PEER_EXECUTORD, defaultPath: "/run/pi-platform/executord.sock",
 			roleName: "daemon.executord",
 			unavailable: []string{
-				"execution.docker", "execution.environments", "execution.firecracker", "execution.nsjail",
+				"execution.docker", "execution.environments", "execution.firecracker", "execution.gvisor", "execution.nsjail",
 			},
 		},
 	}

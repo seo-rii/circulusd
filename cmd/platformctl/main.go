@@ -386,6 +386,7 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 		config.InstallProfileDocker,
 		config.InstallProfileFull,
 		config.InstallProfileFirecracker,
+		config.InstallProfileGVisor,
 		config.InstallProfileDevelopment:
 	default:
 		if dependencies.stderr != nil {
