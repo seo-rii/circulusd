@@ -68,6 +68,12 @@ importers:
 
   packages/protocol-types: {}
 
+  packages/unkernel-runtime:
+    dependencies:
+      unkernel:
+        specifier: 0.3.0-261202-b033dc7
+        version: 0.3.0-261202-b033dc7
+
   workers/pi-runtime:
     dependencies:
       '@circulusd/protocol-types':
@@ -1640,6 +1646,11 @@ packages:
   unenv@2.0.0-rc.24:
     resolution: {integrity: sha512-i7qRCmY42zmCwnYlh9H2SvLEypEFGye5iRmEMKjcGi7zk9UquigRjFtTLz0TYqr0ZGLZhaMHl/foy1bZR+Cwlw==}
 
+  unkernel@0.3.0-261202-b033dc7:
+    resolution: {integrity: sha512-j09cYr6iNkv9sNRKbfXKmZx1JFe2E8VY4rOPB8pMw1zOg/vAIl6Mm51CRRfqr+xyhFYkZ8x6CuEvJQmzO9kfaw==}
+    engines: {node: '>=24'}
+    hasBin: true
+
   vite@8.4.1:
     resolution: {integrity: sha512-2bl8n3+GkKBKQQR8CZC+t+3NvjWCBNh9S0Dbfu7hr7+Jjeg71jcZk7uKF6mo8GZXjIws+Nl6jhvAfHUO320VuQ==}
     engines: {node: ^20.19.0 || >=22.12.0}
@@ -3145,6 +3156,8 @@ snapshots:
   unenv@2.0.0-rc.24:
     dependencies:
       pathe: 2.0.3
+
+  unkernel@0.3.0-261202-b033dc7: {}
 
   vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(yaml@2.9.0):
     dependencies:
