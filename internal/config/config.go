@@ -199,7 +199,7 @@ func (configuration Configuration) Validate() error {
 	}
 	seenBackends := make(map[Backend]struct{}, len(configuration.Execution.AllowedBackends))
 	for _, backend := range configuration.Execution.AllowedBackends {
-		if backend != BackendNsJail && backend != BackendDocker && backend != BackendFirecracker {
+		if backend != BackendNsJail && backend != BackendDocker && backend != BackendFirecracker && backend != BackendGVisor {
 			return fmt.Errorf("%w: unknown execution backend", ErrInvalidConfiguration)
 		}
 		if _, duplicate := seenBackends[backend]; duplicate {
@@ -212,6 +212,8 @@ func (configuration Configuration) Validate() error {
 			enabled = configuration.Executors.NsJail.Enabled
 		case BackendDocker:
 			enabled = configuration.Executors.Docker.Enabled
+		case BackendGVisor:
+			enabled = configuration.Executors.GVisor.Enabled
 		case BackendFirecracker:
 			enabled = configuration.Executors.Firecracker.Enabled
 		}
@@ -219,10 +221,11 @@ func (configuration Configuration) Validate() error {
 			return fmt.Errorf("%w: allowed execution backend is disabled", ErrInvalidConfiguration)
 		}
 	}
+	_, gVisorAllowed := seenBackends[BackendGVisor]
 	_, nsJailAllowed := seenBackends[BackendNsJail]
 	_, dockerAllowed := seenBackends[BackendDocker]
 	_, firecrackerAllowed := seenBackends[BackendFirecracker]
-	if configuration.Executors.NsJail.Enabled != nsJailAllowed ||
+	if configuration.Executors.GVisor.Enabled != gVisorAllowed || configuration.Executors.NsJail.Enabled != nsJailAllowed ||
 		configuration.Executors.Docker.Enabled != dockerAllowed ||
 		configuration.Executors.Firecracker.Enabled != firecrackerAllowed {
 		return fmt.Errorf("%w: execution backend enablement", ErrInvalidConfiguration)
@@ -381,20 +384,23 @@ func (configuration Configuration) ValidateForProfile(profile InstallProfile) er
 	dockerEnabled := configuration.Executors.Docker.Enabled
 	firecrackerEnabled := configuration.Executors.Firecracker.Enabled
 	defaultBackend := configuration.Execution.DefaultBackend
+	gVisorEnabled := configuration.Executors.GVisor.Enabled
 	valid := false
 	switch profile {
+	case InstallProfileGVisor:
+		valid = gVisorEnabled && !nsJailEnabled && !dockerEnabled && !firecrackerEnabled && defaultBackend == BackendGVisor
 	case InstallProfileLightweight:
-		valid = nsJailEnabled && !dockerEnabled && !firecrackerEnabled && defaultBackend == BackendNsJail
+		valid = !gVisorEnabled && nsJailEnabled && !dockerEnabled && !firecrackerEnabled && defaultBackend == BackendNsJail
 	case InstallProfileDocker:
-		valid = !nsJailEnabled && dockerEnabled && !firecrackerEnabled && defaultBackend == BackendDocker
+		valid = !gVisorEnabled && !nsJailEnabled && dockerEnabled && !firecrackerEnabled && defaultBackend == BackendDocker
 	case InstallProfileFirecracker:
-		valid = !nsJailEnabled && !dockerEnabled && firecrackerEnabled && defaultBackend == BackendFirecracker
+		valid = !gVisorEnabled && !nsJailEnabled && !dockerEnabled && firecrackerEnabled && defaultBackend == BackendFirecracker
 	case InstallProfileFull:
 		validDefault := defaultBackend == BackendDocker || defaultBackend == BackendNsJail
 		valid = validDefault && (!configuration.StrictInstall ||
 			(nsJailEnabled && dockerEnabled && firecrackerEnabled))
 	case InstallProfileDevelopment:
-		valid = (nsJailEnabled || dockerEnabled) && !firecrackerEnabled
+		valid = (nsJailEnabled || dockerEnabled || gVisorEnabled) && !firecrackerEnabled
 	}
 	if !valid {
 		return fmt.Errorf("%w: %s", ErrInstallProfileMismatch, profile)

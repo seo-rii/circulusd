@@ -30,6 +30,7 @@ const (
 	BackendNsJail      Backend = "nsjail"
 	BackendDocker      Backend = "docker"
 	BackendFirecracker Backend = "firecracker"
+	BackendGVisor      Backend = "gvisor"
 	BackendMock        Backend = "mock"
 )
 

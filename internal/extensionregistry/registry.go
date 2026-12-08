@@ -250,7 +250,7 @@ func validateCompiledRevision(revision CompiledRevision) error {
 	if err := validateIsolation(revision.RequestedMinimumIsolation); err != nil {
 		return fmt.Errorf("requested isolation: %w", err)
 	}
-	if len(revision.Tools) > 4096 || len(revision.NativeRequirements) > 4096 || len(revision.SupportedBackends) == 0 || len(revision.SupportedBackends) > 3 {
+	if len(revision.Tools) > 4096 || len(revision.NativeRequirements) > 4096 || len(revision.SupportedBackends) == 0 || len(revision.SupportedBackends) > 4 {
 		return fmt.Errorf("extension collection size is outside supported bounds")
 	}
 	seenTools := make(map[string]struct{}, len(revision.Tools))
@@ -298,7 +298,7 @@ func validateAssessmentShape(assessment SecurityAssessment) error {
 	if err := validateIsolation(assessment.MinimumIsolation); err != nil {
 		return fmt.Errorf("assessment isolation: %w", err)
 	}
-	if len(assessment.AllowedExecutionBackends) == 0 || len(assessment.AllowedExecutionBackends) > 3 {
+	if len(assessment.AllowedExecutionBackends) == 0 || len(assessment.AllowedExecutionBackends) > 4 {
 		return fmt.Errorf("assessment must allow one through three execution backends")
 	}
 	if _, err := normalizedBackends(assessment.AllowedExecutionBackends); err != nil {
@@ -326,7 +326,7 @@ func normalizedBackends(backends []environment.Backend) ([]environment.Backend, 
 	sort.Slice(normalized, func(left, right int) bool { return normalized[left] < normalized[right] })
 	for index, backend := range normalized {
 		switch backend {
-		case environment.BackendNsJail, environment.BackendDocker, environment.BackendFirecracker:
+		case environment.BackendNsJail, environment.BackendDocker, environment.BackendFirecracker, environment.BackendGVisor:
 		default:
 			return nil, fmt.Errorf("unsupported execution backend %q", backend)
 		}

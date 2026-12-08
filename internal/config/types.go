@@ -35,6 +35,7 @@ const (
 	BackendNsJail      Backend = "nsjail"
 	BackendDocker      Backend = "docker"
 	BackendFirecracker Backend = "firecracker"
+	BackendGVisor      Backend = "gvisor"
 )
 
 type InstallProfile string
@@ -44,6 +45,7 @@ const (
 	InstallProfileDocker      InstallProfile = "docker"
 	InstallProfileFull        InstallProfile = "full"
 	InstallProfileFirecracker InstallProfile = "firecracker"
+	InstallProfileGVisor      InstallProfile = "gvisor"
 	InstallProfileDevelopment InstallProfile = "development"
 )
 
@@ -297,7 +299,12 @@ type FirecrackerConfiguration struct {
 	RootfsDirectory   string `yaml:"rootfsDirectory"`
 }
 
+type GVisorConfiguration struct {
+	Enabled bool `yaml:"enabled"`
+}
+
 type ExecutorsConfiguration struct {
+	GVisor      GVisorConfiguration      `yaml:"gvisor"`
 	NsJail      NsJailConfiguration      `yaml:"nsjail"`
 	Docker      DockerConfiguration      `yaml:"docker"`
 	Firecracker FirecrackerConfiguration `yaml:"firecracker"`
