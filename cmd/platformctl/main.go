@@ -391,6 +391,7 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 		config.InstallProfileFirecracker,
 		config.InstallProfileUnkernel,
 		config.InstallProfileGVisor,
+		config.InstallProfileKata,
 		config.InstallProfileDevelopment:
 	default:
 		if dependencies.stderr != nil {

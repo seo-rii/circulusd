@@ -16,7 +16,7 @@ func ConformanceProfile(
 	for _, backend := range enabledBackends {
 		if backend != config.BackendNsJail &&
 			backend != config.BackendDocker &&
-			backend != config.BackendFirecracker && backend != config.BackendUnkernel && backend != config.BackendGVisor {
+			backend != config.BackendFirecracker && backend != config.BackendUnkernel && backend != config.BackendGVisor && backend != config.BackendKata {
 			return conformance.Profile{}, fmt.Errorf("doctor: backend %q is unsupported", backend)
 		}
 		if _, duplicate := backendSet[backend]; duplicate {
@@ -30,6 +30,7 @@ func ConformanceProfile(
 	_, firecrackerEnabled := backendSet[config.BackendFirecracker]
 	_, unkernelEnabled := backendSet[config.BackendUnkernel]
 	_, gvisorEnabled := backendSet[config.BackendGVisor]
+	_, kataEnabled := backendSet[config.BackendKata]
 	validMatrix := false
 	switch installProfile {
 	case config.InstallProfileLightweight:
@@ -38,6 +39,8 @@ func ConformanceProfile(
 		validMatrix = dockerEnabled && len(backendSet) == 1
 	case config.InstallProfileFirecracker:
 		validMatrix = firecrackerEnabled && len(backendSet) == 1
+	case config.InstallProfileKata:
+		validMatrix = kataEnabled && len(backendSet) == 1
 	case config.InstallProfileUnkernel:
 		validMatrix = unkernelEnabled && len(backendSet) == 1
 	case config.InstallProfileGVisor:
@@ -45,7 +48,7 @@ func ConformanceProfile(
 	case config.InstallProfileFull:
 		validMatrix = nsJailEnabled || dockerEnabled
 	case config.InstallProfileDevelopment:
-		validMatrix = (nsJailEnabled || dockerEnabled || unkernelEnabled || gvisorEnabled) && !firecrackerEnabled
+		validMatrix = (nsJailEnabled || dockerEnabled || unkernelEnabled || gvisorEnabled) && !firecrackerEnabled && !kataEnabled
 	default:
 		return conformance.Profile{}, fmt.Errorf(
 			"doctor: install profile %q is unsupported",
@@ -142,6 +145,9 @@ func ConformanceProfile(
 	}
 	if gvisorEnabled {
 		required["gvisor.execution"] = struct{}{}
+	}
+	if kataEnabled {
+		required["kata.execution"] = struct{}{}
 	}
 	if firecrackerEnabled {
 		for _, component := range []string{

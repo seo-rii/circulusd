@@ -26,47 +26,47 @@ const MEBIBYTE = 1_048_576;
 
 const GOLDEN_SCHEMA_DIGESTS = {
   "session.initialize":
-    "sha256:dcef9ded05afc6bc8407f02528cc20b02c34ca0c82e69915bee8b2e6dbe7e1fb",
+    "sha256:2df910d72601d2bbbbecce2c8304f7b6f6ec8773216e53d3712c8954b5214c33",
   "session.execute":
-    "sha256:aae6e81288eaacf4ea93ae0265b66c5c016367a3f34b29d4fb5317d86f6b6b89",
+    "sha256:50af3537f460be7b32efbe1dded205ba306280c6c27dec36bebf5d8b9eea391f",
   "session.read":
-    "sha256:fe1e0108e8f8388b00bb74d96bfd72e1b3cd8e4b343ff7ccca67450a59b6d9ae",
+    "sha256:1afef87fd30fd8f628b264d43c234d39789b48b73411b2d01fc458a822b19f2d",
   "session.read-blob":
-    "sha256:955d57e4849af836bda17a720d56efb0f2fe72b044deaf56141e3cba1b7b771e",
+    "sha256:f5bbd01ecd14c18e2ebf2155c7b4df81b104061d56883dec0cab1f7864d31eea",
   "session.read-events":
-    "sha256:dfb32f6d3edd0305ad1c088707575ee3576782ab9288172327324764dcc9efda",
+    "sha256:fbaecb32ea373b19beeeba86b5b2cde5ad34f9dc3203abaa84eff5776da8b154",
   "workspace.initialize":
-    "sha256:b3a88c694cb6f031de562fda20194850fc79abed199c62cdd1707c69b413287d",
+    "sha256:b44de27f97aa9e712a1949f7cddd2b731678c6d0675b2b7ffb4ec15c13ff0683",
   "workspace.execute":
-    "sha256:73cdaacb87d6bd13b613c05a85e0d3f21a9150bcb743eb604b0844b1364c2c9b",
+    "sha256:fca9c605352791c5e159c27066c3a1578826672831e05d6f0869b3382463cdd9",
   "workspace.lookup-invocation":
-    "sha256:201d9fc8bb660df74aaeb4ca2e1ed8fa53edeb473fea99c6844504ee3d056e4f",
+    "sha256:351fc8053739e9be5bc51216f1a6a7ace9945c0878e754ecfb3de767439a4b99",
   "user.initialize":
-    "sha256:95157bc10fadacf30c8309b18ca644f93732502beeafe1547d6e7396cafb32f4",
+    "sha256:e5426b904180c710c11499da17fba4157f08f57965f0e92e1e43d07c4cfc0e61",
   "user.execute":
-    "sha256:27965a12f7d81505d5871e5f046797b15b19c1f6975db90bee18c1f674663538",
+    "sha256:23101aa85d8ca82c6358d6318627f96db35010b34f80be0c14fc162b5ace43a5",
   "user.read":
-    "sha256:1fcbb3552442d2de16ddbc53d540b49e0f0a87b60e7645a635b5b348ad4fc934",
+    "sha256:676868190494ddcd76948b0087dc8de83ae95432c64655f2588523f5548ae526",
   "extension-state.initialize":
-    "sha256:8b3f664e29cf92ce4287004d015aaf32f67a842dc2431738ac1f23fbbb21c859",
+    "sha256:bbb437f74050da49697b5a7df09e42210ac23624d73380fd45939717456d9513",
   "extension-state.execute":
-    "sha256:48b3a5e12ceef2bd6ba7971df2f42bd73284640015b5626b079cdcc17117545b",
+    "sha256:1ab5092f8460871cc30c0bba0603c7a69b9b3604e9b77ad5aebc0aabc3dbfef9",
   "extension-state.read":
-    "sha256:e948c950ba7147f4968722e246a304b183477e479cf74c68e741a979982a9e7d",
+    "sha256:9c9bfab9fe49e9c4dfe1dd05324c1418e80e942a645399c04fff2c951da2c81b",
   "capability-generation.initialize":
-    "sha256:665fa764b4058185c9d96b58fb3a922ec59741c26ca8846546818f3da389d399",
+    "sha256:cc5723967a9911c820257dc40b101bce756bc1129fba3f4fb9bba44ec2550c44",
   "capability-generation.execute":
-    "sha256:9b8e49fcbf9ecbce691c480c61a0bb49a33fd9b402c62e7d933a535e802e01ef",
+    "sha256:126a30b6823affe702d89e82fdc2d326a7cd45ba16fb87885fdac808e1613fbb",
   "capability-generation.assert-current":
-    "sha256:277e39ea5b8ecd6a6ff1cb1308f381b36dfa6fef98b73271c60e2593602bd35d",
+    "sha256:d4be108aae0685a629e521232300baef54942c1d18a4bda22907a6afcc70bf93",
   "audit.initialize":
-    "sha256:82fa0e64fd2acfd6af795e2a09937819bff6c5d558a9eebea8b2322f4ab76468",
+    "sha256:62423affd6a0a10cf52445482551a3bcb84dc69ed3b1d525f4aefe5337beb22f",
   "audit.execute":
-    "sha256:80eae16023edd60d0047d4acb4e068bd468fad32814cc33800739f30112644ba",
+    "sha256:9ea8ef423cdc47539a5fb0ce74576d8b9a0c96524ad9d044ac8518bbe8bd64df",
   "audit.read":
-    "sha256:544d72e6370e1005733c41e54d15a6dd4840b9bc8b3c548a8a2a1ba223d4e418",
+    "sha256:c6193db9509022686775bc71d8a869727d4bb9f00ca71e94c265de1cb4a176e7",
   "audit.status":
-    "sha256:c8c542658c90bd1baf6975ed2ffd51f047b3188f9cc2af98e73cc9a4c5c6794c",
+    "sha256:0701d85903d0696a5eae4db720393467c9948934d7507f516fe816d1d60c869e",
 } as const satisfies Record<HostRpcOperation, `sha256:${string}`>;
 
 function requestEnvelope(

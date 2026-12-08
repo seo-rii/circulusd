@@ -326,7 +326,7 @@ func normalizedBackends(backends []environment.Backend) ([]environment.Backend, 
 	sort.Slice(normalized, func(left, right int) bool { return normalized[left] < normalized[right] })
 	for index, backend := range normalized {
 		switch backend {
-		case environment.BackendNsJail, environment.BackendDocker, environment.BackendFirecracker, environment.BackendUnkernel, environment.BackendGVisor:
+		case environment.BackendNsJail, environment.BackendDocker, environment.BackendFirecracker, environment.BackendUnkernel, environment.BackendGVisor, environment.BackendKata:
 		default:
 			return nil, fmt.Errorf("unsupported execution backend %q", backend)
 		}

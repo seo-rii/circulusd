@@ -33,6 +33,7 @@ type Backend string
 
 const (
 	BackendNsJail      Backend = "nsjail"
+	BackendKata        Backend = "kata"
 	BackendDocker      Backend = "docker"
 	BackendFirecracker Backend = "firecracker"
 	BackendUnkernel    Backend = "unkernel"
@@ -48,6 +49,7 @@ const (
 	InstallProfileFull        InstallProfile = "full"
 	InstallProfileFirecracker InstallProfile = "firecracker"
 	InstallProfileGVisor      InstallProfile = "gvisor"
+	InstallProfileKata        InstallProfile = "kata"
 	InstallProfileDevelopment InstallProfile = "development"
 )
 
@@ -301,6 +303,11 @@ type FirecrackerConfiguration struct {
 	RootfsDirectory   string `yaml:"rootfsDirectory"`
 }
 
+type KataConfiguration struct {
+	Enabled     bool   `yaml:"enabled"`
+	ProfilePath string `yaml:"profilePath"`
+}
+
 type UnkernelConfiguration struct {
 	MaxSandboxes        uint32 `yaml:"maxSandboxes"`
 	Enabled             bool   `yaml:"enabled"`
@@ -321,6 +328,7 @@ type GVisorConfiguration struct {
 type ExecutorsConfiguration struct {
 	Unkernel    UnkernelConfiguration    `yaml:"unkernel"`
 	GVisor      GVisorConfiguration      `yaml:"gvisor"`
+	Kata        KataConfiguration        `yaml:"kata"`
 	NsJail      NsJailConfiguration      `yaml:"nsjail"`
 	Docker      DockerConfiguration      `yaml:"docker"`
 	Firecracker FirecrackerConfiguration `yaml:"firecracker"`

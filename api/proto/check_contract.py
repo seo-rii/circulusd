@@ -866,6 +866,14 @@ def validate_json_schemas() -> None:
                     "hostKernelShared": False,
                     "features": [],
                 },
+                "kata": {
+                    "status": {
+                        "availability": "unavailable",
+                        "reason": "No qualified Kata RuntimeClass configured",
+                    },
+                    "hostKernelShared": False,
+                    "features": [],
+                },
                 "gvisor": {
                     "status": {
                         "availability": "unavailable",

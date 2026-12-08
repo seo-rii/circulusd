@@ -26,6 +26,7 @@ type Backend string
 
 const (
 	BackendNsJail      Backend = "nsjail"
+	BackendKata        Backend = "kata"
 	BackendDocker      Backend = "docker"
 	BackendFirecracker Backend = "firecracker"
 	BackendUnkernel    Backend = "unkernel"
@@ -58,6 +59,7 @@ type UnkernelArtifact struct {
 	RootfsDigest          string
 	CommandManifestDigest string
 }
+type KataArtifact struct{ ImageDigest string }
 
 // GVisorArtifact pins the runsc installation, guest rootfs and command manifest.
 type GVisorArtifact struct {
@@ -67,6 +69,7 @@ type GVisorArtifact struct {
 }
 
 type BackendArtifacts struct {
+	Kata        *KataArtifact
 	NsJail      *NsJailArtifact
 	Docker      *DockerArtifact
 	Firecracker *FirecrackerArtifact

@@ -404,6 +404,33 @@ func TestUnkernelSelectionHonorsIsolationAndExplicitFallback(t *testing.T) {
 	}
 }
 
+func TestKataRequiresOptInAndPreservesFirecrackerMinimum(t *testing.T) {
+	kata := executor.BackendKata
+	s := backendSelection(func(s *executor.BackendSelection) {
+		s.ToolOrSession = kata
+		s.ServerAllowed = append(s.ServerAllowed, kata)
+		s.RegistryAllowed = append(s.RegistryAllowed, kata)
+		s.ExtensionSupported = append(s.ExtensionSupported, kata)
+		s.EnvironmentArtifacts = append(s.EnvironmentArtifacts, kata)
+		s.HostCapabilities = append(s.HostCapabilities, executor.Capability{Backend: kata, Available: true})
+	})
+	result, err := executor.ResolveBackend(s)
+	if err != nil || result.Resolved != kata || result.FallbackUsed {
+		t.Fatalf("exact Kata selection = %+v,%v", result, err)
+	}
+	s.MinimumIsolation = executor.IsolationMicroVM
+	if _, err = executor.ResolveBackend(s); !errors.Is(err, executor.ErrSecurityDowngrade) {
+		t.Fatalf("unqualified Kata supplied Firecracker-only boundary: %v", err)
+	}
+	s.MinimumIsolation = executor.IsolationSharedKernel
+	s.ToolOrSession = executor.BackendFirecracker
+	s.HostCapabilities = []executor.Capability{{Backend: kata, Available: true}}
+	s.Fallback = executor.BackendFallbackPolicy{Mode: executor.FallbackExplicit, Order: []executor.Backend{kata}}
+	if _, err = executor.ResolveBackend(s); !errors.Is(err, executor.ErrSecurityDowngrade) {
+		t.Fatalf("Firecracker fallback: %v", err)
+	}
+}
+
 func TestGVisorSelectionHonorsIsolationAndExplicitFallback(t *testing.T) {
 	selection := backendSelection(func(s *executor.BackendSelection) {
 		s.ToolOrSession = executor.BackendGVisor

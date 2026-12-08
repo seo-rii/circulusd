@@ -307,6 +307,7 @@ func defaultDependencies() daemonDependencies {
 				"execution.environments",
 				"execution.firecracker",
 				"execution.gvisor",
+				"execution.kata",
 				"execution.nsjail",
 				"execution.unkernel",
 				"extension.registry",

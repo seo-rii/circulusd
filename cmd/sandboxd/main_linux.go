@@ -28,6 +28,7 @@ import (
 
 	v1 "github.com/hancomac/circulusd/api/generated/circulus/v1alpha"
 	"github.com/hancomac/circulusd/internal/executor/gvisor"
+	"github.com/hancomac/circulusd/internal/executor/kata"
 	"github.com/hancomac/circulusd/internal/identity"
 	"github.com/hancomac/circulusd/internal/sandboxd"
 	"github.com/hancomac/circulusd/internal/sandboxrpc"
@@ -182,7 +183,7 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 	flags.Var(&manifestOwnerUID, "command-manifest-owner-uid", "expected owner UID of the sealed command manifest")
 	flags.Var(&sandboxID, "sandbox-id", "launch-time sandbox identity")
 	flags.Var(&generationValue, "generation", "positive launch-time sandbox generation")
-	flags.Var(&backendValue, "backend", "launch-time execution backend: nsjail, docker, firecracker, unkernel, or gvisor")
+	flags.Var(&backendValue, "backend", "launch-time execution backend: nsjail, docker, firecracker, unkernel, gvisor, or kata")
 	flags.Var(&gvisorProfile, "gvisor-profile", "private per-generation rootless runsc launch profile")
 	flags.Var(&executionEnvironmentDigestValue, "execution-environment-digest", "canonical launch-time SHA-256 environment digest")
 	flags.Var(&protocolVersion, "protocol-version", "sandbox protocol major version")
@@ -202,6 +203,8 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		backend = v1.ExecutionBackend_EXECUTION_BACKEND_DOCKER
 	case "gvisor":
 		backend = v1.ExecutionBackend_EXECUTION_BACKEND_GVISOR
+	case "kata":
+		backend = v1.ExecutionBackend_EXECUTION_BACKEND_KATA
 	case "firecracker":
 		backend = v1.ExecutionBackend_EXECUTION_BACKEND_FIRECRACKER
 	case "unkernel":
@@ -266,6 +269,12 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		}
 		runner = unkernelToolRunner{runner}
 	}
+	if backend == v1.ExecutionBackend_EXECUTION_BACKEND_KATA {
+		if os.Getpid() != 1 || os.Geteuid() != 0 || parsedManifestOwnerUID != 1001 || len(allowedClientUIDs.values) != 1 || allowedClientUIDs.values[0] != 0 {
+			fmt.Fprintln(dependencies.stderr, "sandboxd: invalid Kata control or manifest credentials")
+			return 1
+		}
+	}
 
 	commands, err := dependencies.loadCommands(manifestPath.value, uint32(parsedManifestOwnerUID))
 	if err != nil {
@@ -273,6 +282,19 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 		return 1
 	}
 	var workspaceScope sandboxrpc.WorkspaceScope
+	var workspaceDeadlineUnixMS int64
+	var stopGeneration context.CancelFunc
+	if backend == v1.ExecutionBackend_EXECUTION_BACKEND_KATA {
+		grant, err := readKataWorkspaceGrant(kata.GuestWorkspaceBindingPath)
+		if err != nil {
+			fmt.Fprintf(dependencies.stderr, "sandboxd: load Kata workspace binding: %v\n", err)
+			return 1
+		}
+		workspaceScope, workspaceDeadlineUnixMS = grant.Scope, grant.DeadlineUnixMS
+		ctx, stopGeneration = context.WithDeadline(ctx, time.UnixMilli(workspaceDeadlineUnixMS))
+		defer stopGeneration()
+		runner = kataRunner{runner, stopGeneration}
+	}
 	if gvisorProfile.set {
 		config, err := gvisor.LoadConfig(gvisorProfile.value)
 		if err == nil {
@@ -326,6 +348,8 @@ func execute(ctx context.Context, arguments []string, dependencies daemonDepende
 
 	server, err := dependencies.listen(sandboxrpc.ServerConfig{
 		WorkspaceScope:             workspaceScope,
+		WorkspaceDeadlineUnixMS:    workspaceDeadlineUnixMS,
+		StopGeneration:             stopGeneration,
 		SocketPath:                 socketPath.value,
 		AllowedClientUIDs:          append([]uint32(nil), allowedClientUIDs.values...),
 		SandboxID:                  []byte(parsedSandboxID.String()),

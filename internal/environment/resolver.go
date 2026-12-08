@@ -70,7 +70,7 @@ func (resolver *Resolver) Resolve(request Request) (Revision, error) {
 	requiredBackends := make(map[Backend]struct{}, len(request.RequiredBackends))
 	for _, backend := range request.RequiredBackends {
 		switch backend {
-		case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendGVisor:
+		case BackendNsJail, BackendDocker, BackendFirecracker, BackendUnkernel, BackendGVisor, BackendKata:
 			requiredBackends[backend] = struct{}{}
 		default:
 			return Revision{}, fmt.Errorf("%w: unsupported backend %q", ErrInvalidRequest, backend)
@@ -184,6 +184,8 @@ func (resolver *Resolver) Resolve(request Request) (Revision, error) {
 				artifactsAvailable = artifactsAvailable && revision.Artifacts.NsJail != nil
 			case BackendDocker:
 				artifactsAvailable = artifactsAvailable && revision.Artifacts.Docker != nil
+			case BackendKata:
+				artifactsAvailable = artifactsAvailable && revision.Artifacts.Kata != nil
 			case BackendFirecracker:
 				artifactsAvailable = artifactsAvailable && revision.Artifacts.Firecracker != nil
 			case BackendUnkernel:
@@ -275,6 +277,9 @@ func DigestRevision(revision Revision) (string, error) {
 	if revision.Artifacts.NsJail != nil {
 		artifacts[string(BackendNsJail)] = canonical.Map{"rootfsDigest": revision.Artifacts.NsJail.RootfsDigest}
 	}
+	if revision.Artifacts.Kata != nil {
+		artifacts[string(BackendKata)] = canonical.Map{"imageDigest": revision.Artifacts.Kata.ImageDigest}
+	}
 	if revision.Artifacts.Docker != nil {
 		artifacts[string(BackendDocker)] = canonical.Map{"imageDigest": revision.Artifacts.Docker.ImageDigest}
 	}
@@ -332,6 +337,12 @@ func validateRevisionContent(revision Revision) error {
 		artifactCount++
 		if !digestPattern.MatchString(revision.Artifacts.NsJail.RootfsDigest) {
 			return fmt.Errorf("NsJail rootfs digest is not canonical SHA-256")
+		}
+	}
+	if revision.Artifacts.Kata != nil {
+		artifactCount++
+		if !digestPattern.MatchString(revision.Artifacts.Kata.ImageDigest) {
+			return fmt.Errorf("Kata image digest is not canonical SHA-256")
 		}
 	}
 	if revision.Artifacts.Docker != nil {
@@ -415,6 +426,10 @@ func cloneRevision(revision Revision) Revision {
 	if revision.Artifacts.NsJail != nil {
 		artifact := *revision.Artifacts.NsJail
 		copy.Artifacts.NsJail = &artifact
+	}
+	if revision.Artifacts.Kata != nil {
+		artifact := *revision.Artifacts.Kata
+		copy.Artifacts.Kata = &artifact
 	}
 	if revision.Artifacts.Docker != nil {
 		artifact := *revision.Artifacts.Docker
