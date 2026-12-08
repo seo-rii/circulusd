@@ -11,6 +11,35 @@ The implementation follows [SPEC.md](SPEC.md), Draft v0.3.2. The non-negotiable 
 - NsJail, Docker, and Firecracker never silently fall back to another backend;
 - mock components are development-only and never count as real conformance.
 
+## Quick start
+
+Run your first Pi turn in the local development harness. It uses the real Pi
+runtime, keeps sessions in memory, and includes a deterministic model that
+works without an API key. From the repository root, use the Node and pnpm
+versions in [`.tool-versions`](.tool-versions).
+
+```sh
+corepack pnpm install --frozen-lockfile
+CIRCULUSD_TEST_MODEL=mock CIRCULUSD_TEST_SANDBOX=off corepack pnpm harness:start
+```
+
+Open [the local chat](http://127.0.0.1:8090/) and send `12*(3+4)`. The
+calculator returns `84`. To watch the same turn go through the HTTP API, run
+this from a second terminal at the repository root.
+
+```sh
+node harness/backend/scripts/smoke-turn.mjs http://127.0.0.1:8090 '12*(3+4)'
+```
+
+Look for `tool.completed calculator -> "84"` followed by `turn.completed`.
+Press Ctrl+C in the server terminal to stop the harness. Restarting it clears
+the sessions.
+
+- [Create a session, submit a turn and read its events with curl](api/README.md#run-a-turn-over-http).
+- [Try a local Pi tool plugin in the harness](harness/README.md#pi-tool-plugins).
+- [Import a lifecycle hook into an embedded Pi engine](workers/pi-runtime/README.md#import-a-pi-runtime-extension) or [validate an offline extension bundle](packages/extension-manifest/README.md).
+- [Configure a model provider or enable the Python tool](harness/README.md).
+
 ## Development
 
 Prerequisites are pinned in `.tool-versions`. The root uses one Go module and a pnpm workspace.
@@ -29,13 +58,9 @@ cut, including the accepted Unit 10 Phase 0A resource-qualification plan, is in
 [`docs/implementation-plan.md`](docs/implementation-plan.md). Planned work does
 not change the evidence in [`docs/acceptance.md`](docs/acceptance.md).
 
-[`harness/`](harness/README.md) is a small, non-production test harness that
-drives the real `@circulusd/pi-runtime` engine end to end with in-memory
-stand-ins for the platform pieces that are not finished yet (session host,
-model gateway, executord). It runs the `python` tool inside the real
-`sandboxd`. It is part of the pnpm workspace and the Go module (`pnpm
-harness:dev`, `pnpm harness:sandbox:build`) but promotes no acceptance
-status.
+The harness uses Pyodide by default for Python. The quick start disables
+Python because the calculator runs inside the harness. To run Python inside
+circulusd's `sandboxd`, follow the [harness setup](harness/README.md).
 
 The development daemon is a separate, non-production executable:
 
