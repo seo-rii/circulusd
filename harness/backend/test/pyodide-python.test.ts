@@ -434,6 +434,55 @@ test("isolation: the interpreter's memory and the workspace's size are capped", 
 
 // --------------------------------------------------------- session limits
 
+test("closing an executor before the queue starts never launches an interpreter", async () => {
+  const local = new PyodideExecutor();
+  const session = newSession();
+  const pending = local.run({ code: "print('late')", stdin: "", timeoutMs: 30_000, context: context(session) });
+  await local.close();
+  assert.match((await pending).text, /^the process was cancelled/);
+  assert.equal(local.describe().launches, 0);
+  assert.equal(local.liveSessions, 0);
+  assert.equal(existsSync(sessionWorkspace(session)), false);
+});
+
+test("closing a session during startup drains its queue before removing the workspace", async () => {
+  const local = new PyodideExecutor();
+  const session = newSession();
+  const request = { code: "print('late')", stdin: "", timeoutMs: 30_000, context: context(session) };
+  try {
+    const first = local.run(request);
+    const queued = local.run(request);
+    await Promise.resolve(); // Admit the first call and let it wait for child.ready().
+    assert.equal(local.liveSessions, 1);
+    const closing = local.closeSession(session);
+    await assert.rejects(local.run(request), /session is closing/);
+    await closing;
+    for (const result of await Promise.all([first, queued])) assert.match(result.text, /^the process was cancelled/);
+    assert.equal(local.describe().launches, 1);
+    assert.equal(local.liveSessions, 0);
+    assert.equal(existsSync(sessionWorkspace(session)), false);
+  } finally {
+    await local.close();
+  }
+});
+
+test("an interpreter loading for a call is busy when a second session arrives", async () => {
+  const local = new PyodideExecutor({ maxSessions: 1 });
+  const first = newSession();
+  const second = newSession();
+  const call = (session: string) =>
+    local.run({ code: "print('ready')", stdin: "", timeoutMs: 30_000, context: context(session) });
+  try {
+    const [result] = await Promise.all([call(first), assert.rejects(call(second), /interpreters are busy/)]);
+    assert.deepEqual(result, { text: "ready", isError: false });
+    assert.equal(local.describe().launches, 1);
+  } finally {
+    await local.closeSession(first);
+    await local.closeSession(second);
+    await local.close();
+  }
+});
+
 test("pyodide stops idle interpreters and keeps at most maxSessions warm", async () => {
   const limited = new PyodideExecutor({ maxSessions: 1, sessionIdleMs: 400, heartbeatTimeoutMs: 60_000 });
   const first = `limited_${randomUUID()}`;
