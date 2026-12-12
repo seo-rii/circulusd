@@ -486,6 +486,10 @@ func (e *executor) collect(ctx context.Context, handle *v1.ProcessHandle, timeou
 		_ = stream.Close()
 		cancel()
 		if exit != nil {
+			if exit.GetState() == v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_FAILED &&
+				exit.GetFailure() != v1.ProcessResult_FAILURE_OUTPUT_LIMIT {
+				return nil, fmt.Errorf("sandbox process failed: %s", exit.GetFailure())
+			}
 			signal := ""
 			switch exit.GetTerminatingSignal() {
 			case v1.ProcessSignal_PROCESS_SIGNAL_INTERRUPT:

@@ -91,7 +91,10 @@ func (s *orderedEvents) Err() error            { return nil }
 func TestCaptureVerifiedProcessOutputAndBudget(t *testing.T) {
 	stdout := &v1.ProcessEvent{Event: &v1.ProcessEvent_Stdout{Stdout: &v1.ProcessOutput{Data: []byte("written")}}}
 	stderr := &v1.ProcessEvent{Event: &v1.ProcessEvent_Stderr{Stderr: &v1.ProcessOutput{Data: []byte("error")}}}
-	done := &v1.ProcessEvent{Event: &v1.ProcessEvent_Exit{Exit: &v1.ProcessResult{ExitCode: 17, OutputTruncated: true}}}
+	done := &v1.ProcessEvent{Event: &v1.ProcessEvent_Exit{Exit: &v1.ProcessResult{
+		State: v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_FAILED, Failure: v1.ProcessResult_FAILURE_OUTPUT_LIMIT,
+		ExitCode: 17, OutputTruncated: true,
+	}}}
 	output, err := readOutput(&orderedEvents{events: []*v1.ProcessEvent{stdout, stderr, done}}, 12)
 	if err != nil || string(output.Stdout) != "written" || string(output.Stderr) != "error" || output.Exit.GetExitCode() != 17 || !output.Exit.GetOutputTruncated() {
 		t.Fatalf("invalid observation: %s", err)
@@ -101,6 +104,14 @@ func TestCaptureVerifiedProcessOutputAndBudget(t *testing.T) {
 	}
 	if _, err := readOutput(&orderedEvents{events: []*v1.ProcessEvent{stdout}}, 7); err == nil {
 		t.Fatal("incomplete stream settled")
+	}
+	for _, failure := range []v1.ProcessResult_Failure{v1.ProcessResult_FAILURE_RUNNER, v1.ProcessResult_FAILURE_FENCED} {
+		exit := &v1.ProcessResult{State: v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_FAILED, Failure: failure}
+		event := &v1.ProcessEvent{Event: &v1.ProcessEvent_Exit{Exit: exit}}
+		got, err := readOutput(&orderedEvents{events: []*v1.ProcessEvent{event}}, 7)
+		if err == nil || got.Exit != exit {
+			t.Fatalf("lost terminal failure %v or allowed settlement: %v", failure, err)
+		}
 	}
 	now := time.Now()
 	ctx, cancel := context.WithDeadline(context.Background(), now.Add(11*time.Second))

@@ -192,7 +192,7 @@ func checkCommand(ctx context.Context, s *uk.ControlSession, marker string, acce
 			return errors.New("guest probe output exceeded limit")
 		}
 		if exit := event.GetExit(); exit != nil {
-			if exit.GetExitCode() != 7 || exit.GetTimedOut() || exit.GetOutputTruncated() || exit.GetCancelled() || stdout.String() != marker || stderr.String() != "diagnostic\n" {
+			if exit.GetState() != v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED || exit.GetExitCode() != 7 || exit.GetTimedOut() || exit.GetOutputTruncated() || exit.GetCancelled() || stdout.String() != marker || stderr.String() != "diagnostic\n" {
 				return fmt.Errorf("guest identity, network, workspace or process output check failed (exit %d)", exit.GetExitCode())
 			}
 			return nil

@@ -227,7 +227,7 @@ func evaluateEnforcementExperiments(run string, experiments []experimentObservat
 		if o.Ready != (fixture.ExperimentRecord{SchemaVersion: 1, RunID: run, Kind: o.Kind, Phase: "ready"}) {
 			return false, false
 		}
-		successful := validExperimentDone(o.Done) && o.Done.SchemaVersion == 1 && o.Done.RunID == run && o.Done.Kind == o.Kind && o.Done.Phase == "done" && o.Exit != nil && o.Exit.GetExitCode() == 0 && !o.Exit.GetCancelled() && !o.Exit.GetTimedOut() && !o.Exit.GetOutputTruncated() && o.Exit.GetTerminatingSignal() == v1.ProcessSignal_PROCESS_SIGNAL_UNSPECIFIED && !o.TransportEnded
+		successful := validExperimentDone(o.Done) && o.Done.SchemaVersion == 1 && o.Done.RunID == run && o.Done.Kind == o.Kind && o.Done.Phase == "done" && o.Exit.GetState() == v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED && o.Exit.GetExitCode() == 0 && !o.Exit.GetCancelled() && !o.Exit.GetTimedOut() && !o.Exit.GetOutputTruncated() && o.Exit.GetTerminatingSignal() == v1.ProcessSignal_PROCESS_SIGNAL_UNSPECIFIED && !o.TransportEnded
 		switch o.Kind {
 		case "seccomp":
 			seccomp = successful && o.HostSyscallResult > 0 && o.HostSyscallErrno == 0 && o.Done.Attempts == 1 && o.Done.SyscallResult == -1 && o.Done.Errno == int(unix.EPERM)
@@ -242,7 +242,7 @@ func evaluateEnforcementExperiments(run string, experiments []experimentObservat
 			// A normal helper completion must include its bounded raw record.
 			// The exceptional OOM path is exactly SIGKILL or a lost transport;
 			// a helper error, cancellation or clean truncated stream cannot pass.
-			completed := successful || o.Exit == nil && o.TransportEnded || o.Exit != nil && o.Exit.GetTerminatingSignal() == v1.ProcessSignal_PROCESS_SIGNAL_KILL
+			completed := successful || o.Exit == nil && o.TransportEnded || o.Exit.GetState() == v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED && o.Exit.GetTerminatingSignal() == v1.ProcessSignal_PROCESS_SIGNAL_KILL
 			cgroups = cgroups && kok && ook && kills > 0 && ooms > 0 && completed && (o.Exit == nil || !o.Exit.GetCancelled() && !o.Exit.GetTimedOut() && !o.Exit.GetOutputTruncated())
 		case "pids":
 			limit, lok := counterDelta(o.Before, o.After, "pids.events", "max")

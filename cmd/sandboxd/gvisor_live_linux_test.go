@@ -135,7 +135,7 @@ func TestLiveGVisorAuthenticatedSpawn(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := client.Wait(ctx, &v1.WaitProcessRequest{Meta: &v1.RpcRequestMeta{IdempotencyKey: key[16:]}, Process: spawned.GetProcess()})
-	if err != nil || got.GetResult().GetExitCode() != 17 {
+	if err != nil || got.GetResult().GetState() != v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED || got.GetResult().GetExitCode() != 17 {
 		t.Fatalf("wait=%v err=%v", got, err)
 	}
 	result, err := os.ReadFile(filepath.Join(config.Workspace, "output"))
