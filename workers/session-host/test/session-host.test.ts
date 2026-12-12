@@ -8,6 +8,7 @@ import {
   type AgentEngine,
   type AgentEvent,
   type BrokerBindings,
+  type DurableCommitAttempt,
   type DurableEventCommitter,
   type EphemeralEventSink,
   type RuntimeRevision,
@@ -1325,13 +1326,135 @@ describe("SessionHost durable event driving", () => {
     ).resolves.toMatchObject({ boundary: { type: "turn_complete", result: { retried: true } } });
   });
 
-  it("rejects invalid engine wait and abort deadlines", () => {
+  it("releases admission on an unconfirmed commit without consuming later events", async () => {
+    const engine = new SequenceEngine([
+      { type: "checkpoint", checkpoint: { sequence: 1 } },
+      { type: "turn_complete", checkpoint: { sequence: 2 }, result: {} },
+    ]);
+    const host = new SessionHost({
+      loader: new FakeLoader(), verifier: new FakeVerifier(), bindings: bindings("lost-commit"),
+      limits: { maximumCommitWaitMs: 100 },
+    });
+    const options = {
+      turnId: "turn-lost", authority: new Uint8Array([1]), checkpoint: { sessionId: "session-a" },
+      ephemeralSink: new RecordingSink(), maximumEvents: 2,
+    };
+    const late = Promise.withResolvers<void>();
+    const commit = vi.fn(() => late.promise);
+    vi.useFakeTimers();
+    try {
+      const drive = host.startTurn(engine, { ...options, committer: { commit } });
+      const failed = expect(drive).rejects.toMatchObject({
+        code: "DURABLE_COMMIT_UNKNOWN",
+        attempt: { turnId: options.turnId, executionId: expect.any(String), eventIndex: 1 },
+      });
+      await vi.advanceTimersByTimeAsync(99);
+      await expect(host.startTurn(engine, { ...options, committer: { commit } }))
+        .rejects.toMatchObject({ code: "INVALID_TURN" });
+      await vi.advanceTimersByTimeAsync(1);
+      await failed;
+      expect(engine.aborts).toEqual([options.turnId]);
+      expect(engine.returns).toBe(1);
+      const fresh = new SequenceEngine([engine.events[1]!]);
+      await expect(host.startTurn(fresh, { ...options, committer: { commit: async () => {} } }))
+        .resolves.toMatchObject({ boundary: { type: "turn_complete" } });
+      late.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(engine.pulls).toBe(1);
+      expect(commit).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("continues only after a receipt confirms the exact timed-out checkpoint", async () => {
+    const engine = new SequenceEngine([
+      { type: "checkpoint", checkpoint: { sequence: 1 } },
+      { type: "turn_complete", checkpoint: { sequence: 2 }, result: "ok" },
+    ]);
+    const host = new SessionHost({
+      loader: new FakeLoader(), verifier: new FakeVerifier(), bindings: bindings("receipt"),
+      limits: { maximumCommitWaitMs: 100, maximumCommitLookupWaitMs: 25 },
+    });
+    const late = Promise.withResolvers<void>();
+    const attempts: DurableCommitAttempt[] = [];
+    const lookupCommit = vi.fn(async () => attempts[0] ?? null);
+    vi.useFakeTimers();
+    try {
+      const drive = host.resumeTurn(engine, {
+        turnId: "turn-receipt", authority: new Uint8Array([1]), checkpoint: {}, settlement: {},
+        ephemeralSink: new RecordingSink(), maximumEvents: 2,
+        committer: {
+          async commit(event, attempt) {
+            attempts.push(attempt);
+            if (event.type === "checkpoint") {
+              Object.assign(event.checkpoint as object, { sequence: 999 });
+              return late.promise;
+            }
+          },
+          lookupCommit,
+        },
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(drive).resolves.toMatchObject({ boundary: { result: "ok" } });
+      expect(lookupCommit).toHaveBeenCalledExactlyOnceWith(attempts[0], engine.events[0]);
+      expect(attempts).toEqual([expect.objectContaining({ eventIndex: 1 }), { ...attempts[0], eventIndex: 2 }]);
+      late.reject(new Error("lost reply"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(engine.aborts).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["absent", "other execution", "other event", "unavailable", "silent"])(
+    "fails closed when the commit lookup is %s", async (mode) => {
+      const engine = new SequenceEngine([{ type: "turn_complete", checkpoint: {}, result: {} }]);
+      const host = new SessionHost({
+        loader: new FakeLoader(), verifier: new FakeVerifier(), bindings: bindings("unconfirmed"),
+        limits: { maximumCommitWaitMs: 100, maximumCommitLookupWaitMs: 25 },
+      });
+      vi.useFakeTimers();
+      try {
+        const drive = host.startTurn(engine, {
+          turnId: "turn-no-receipt", authority: new Uint8Array([1]), checkpoint: {},
+          ephemeralSink: new RecordingSink(), maximumEvents: 1,
+          committer: {
+            commit: () => new Promise<never>(() => {}),
+            async lookupCommit(attempt) {
+              switch (mode) {
+                case "other execution": return { ...attempt, executionId: "old" };
+                case "other event": return { ...attempt, eventIndex: 2 };
+                case "unavailable": throw new Error("receipt unavailable");
+                case "silent": return new Promise<never>(() => {});
+                default: return null;
+              }
+            },
+          },
+        });
+        const failed = expect(drive).rejects.toMatchObject({ code: "DURABLE_COMMIT_UNKNOWN" });
+        await vi.advanceTimersByTimeAsync(125);
+        await failed;
+        expect(engine.aborts).toEqual(["turn-no-receipt"]);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("rejects invalid drive deadlines", () => {
     for (const limits of [
       { maximumEngineEventWaitMs: 0 },
       { maximumEngineEventWaitMs: 2_147_483_648 },
       { maximumEngineEventWaitMs: 1.5 },
       { maximumAbortWaitMs: -1 },
       { maximumAbortWaitMs: Number.POSITIVE_INFINITY },
+      { maximumCheckpointReadWaitMs: -1 },
+      { maximumCommitWaitMs: 2_147_483_648 },
+      { maximumCommitLookupWaitMs: 0.5 },
     ]) {
       expect(() => new SessionHost({
         loader: new FakeLoader(),

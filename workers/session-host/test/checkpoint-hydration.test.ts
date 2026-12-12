@@ -316,6 +316,36 @@ describe("SessionHost externalized checkpoint consumer", () => {
     await expect(driving).resolves.toMatchObject({ boundary: { type: "model_request" } });
   });
 
+  it("releases ownership when a blob read stalls and ignores a late payload", async () => {
+    const stored = await storedTurn();
+    const checkpoint = (await stored.snapshot()).activeTurn!.checkpoint;
+    const late = Promise.withResolvers<Awaited<ReturnType<CheckpointBlobReader["readBlob"]>>>();
+    const readBlob = vi.fn(stored.reader.readBlob).mockReturnValueOnce(late.promise);
+    const host = makeHost({ readBlob });
+    const adapter = new LowLevelPiSessionHostAdapter(new LowLevelPiAgentEngine(engineIdentity, core));
+    const starts = vi.spyOn(adapter, "startTurn");
+    vi.useFakeTimers();
+    try {
+      const failed = expect(host.startTurn(adapter, options(checkpoint)))
+        .rejects.toMatchObject({ code: "CHECKPOINT_UNAVAILABLE" });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await failed;
+      late.resolve({
+        digest: stored.genesis.payloadDigest,
+        encodedBytes: stored.genesis.payloadBytes.byteLength,
+        bytes: stored.genesis.payloadBytes,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(starts).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    await expect(host.startTurn(adapter, options(checkpoint)))
+      .resolves.toMatchObject({ boundary: { type: "model_request" } });
+    expect(starts).toHaveBeenCalledTimes(1);
+  });
+
   it("validates turn identity before reading a blob and releases ownership after rejected reads", async () => {
     const stored = await storedTurn();
     const checkpoint = (await stored.snapshot()).activeTurn!.checkpoint;
