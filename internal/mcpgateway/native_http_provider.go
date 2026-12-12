@@ -77,6 +77,11 @@ func validNativeWireInvocation(row nativeWireInvocation) bool {
 	if row.Receipt != (StartNegotiationReceipt{}) && (row.Receipt.Scope != row.Scope || row.Receipt.Server != row.Server || row.Receipt.RequestDigest != row.RequestDigest || row.Receipt.Attempt != row.Attempt || row.Receipt.ConnectionGeneration != row.ConnectionGeneration) {
 		return false
 	}
+	if row.TerminalStatus == LedgerAbsent {
+		// Capacity timed out before any caller won the wire start.
+		return row.Receipt != (StartNegotiationReceipt{}) && !row.StartClaimed &&
+			row.Start == (ProviderStartPermit{}) && row.ProviderRequestID == "" && len(row.TerminalJSON) == 0
+	}
 	if row.TerminalStatus != "" {
 		rpc, err := decodeMCPMessage(row.TerminalJSON)
 		if !row.StartClaimed || row.ProviderRequestID == "" || (row.TerminalStatus != LedgerCommitted && row.TerminalStatus != LedgerUnknown) || err != nil || validMCPResponseMessage(rpc, row.ProviderRequestID) != nil {
@@ -293,10 +298,17 @@ type nativeWireStartCheck struct {
 	Failure  *ProviderDispatchError
 }
 
-// checkWireStart runs the same authority and ownership checks before queueing
-// and after admission. Only the latter may persist a wire start. A negative
-// fact is returned to the caller only after crossing the native read barrier.
-func (provider *nativeHTTPProvider) checkWireStart(ctx context.Context, command ProviderCommand, key string, message []byte, persist bool) (nativeWireStartCheck, error) {
+type nativeWireStartAction uint8
+
+const (
+	inspectWireStart nativeWireStartAction = iota
+	claimWireStart
+	rejectQueuedWireStart
+)
+
+// Admission and capacity timeout compete for the same unclaimed row. Neither
+// outcome can be reported until it has crossed the native durability barrier.
+func (provider *nativeHTTPProvider) checkWireStart(ctx context.Context, command ProviderCommand, key string, message []byte, action nativeWireStartAction) (nativeWireStartCheck, error) {
 	claimed, err := nativeStateOperation(ctx, provider.factory.repository, func(state *nativeRepositoryState) (nativeWireStartCheck, error) {
 		session, err := provider.authorize(state, nativeNegotiation(command))
 		if err != nil {
@@ -327,6 +339,17 @@ func (provider *nativeHTTPProvider) checkWireStart(ctx context.Context, command 
 		} else if start.Proof != OpaqueProviderStartPermit(command.Session.Proof) || start.EffectRevision != session.StartEventSequence || start.ClaimGeneration != 1 || session.ReplayPolicy != broker.ReplayPolicy(command.ReplayPolicy) {
 			return nativeWireStartCheck{}, ErrDispatchNotDurable
 		}
+		// The HTTP wait can expire before the start lease. Close this attempt
+		// so a delayed duplicate with a valid permit cannot send after we
+		// report definite non-dispatch. A caller cancellation leaves it open.
+		if action == rejectQueuedWireStart {
+			row.TerminalStatus = LedgerAbsent
+			state.WireInvocations[key] = row
+		}
+		if row.TerminalStatus == LedgerAbsent {
+			failure, _ := NewProviderDispatchError(DispatchDefinitelyNotSent, "MCP start timed out waiting for HTTP capacity", context.DeadlineExceeded)
+			return nativeWireStartCheck{Failure: failure}, nil
+		}
 		deadline := start.LeaseExpiresAtUnixNano
 		if session != (nativeWireSession{}) {
 			deadline = min(deadline, session.DeadlineUnixNano)
@@ -344,7 +367,7 @@ func (provider *nativeHTTPProvider) checkWireStart(ctx context.Context, command 
 			failure, _ := NewProviderDispatchError(DispatchDefinitelyNotSent, "MCP request cannot be encoded within HTTP wire bounds before dispatch", ErrInvalidRequest)
 			return nativeWireStartCheck{Failure: failure}, nil
 		}
-		if persist {
+		if action == claimWireStart {
 			row.Start = start
 			row.StartClaimed = true
 			state.WireInvocations[key] = row
@@ -384,7 +407,7 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 			message = nil
 		}
 	}
-	preflight, err := provider.checkWireStart(ctx, command, key, message, false)
+	preflight, err := provider.checkWireStart(ctx, command, key, message, inspectWireStart)
 	if err != nil {
 		return ProviderStartResult{}, err
 	}
@@ -404,20 +427,18 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 		if ctx.Err() != nil {
 			return ProviderStartResult{}, ctx.Err()
 		}
-		// A concurrent caller may own this exact wire start by now. Only
-		// report non-dispatch after verifying it is still unclaimed.
-		observed, checkErr := provider.checkWireStart(ctx, command, key, message, false)
+		// A concurrent caller may already own this exact wire start.
+		observed, checkErr := provider.checkWireStart(ctx, command, key, message, rejectQueuedWireStart)
 		if checkErr != nil {
 			return ProviderStartResult{}, checkErr
 		}
 		if observed.Retained {
 			return provider.retainedCall(observed.Row)
 		}
-		failure, _ := NewProviderDispatchError(DispatchDefinitelyNotSent, "MCP start timed out waiting for HTTP capacity", err)
-		return ProviderStartResult{}, failure
+		return ProviderStartResult{}, ErrDispatchNotDurable
 	}
 	defer func() { <-provider.transport.slots }()
-	claimed, err := provider.checkWireStart(startCtx, command, key, message, true)
+	claimed, err := provider.checkWireStart(startCtx, command, key, message, claimWireStart)
 	if err != nil {
 		return ProviderStartResult{}, err
 	}

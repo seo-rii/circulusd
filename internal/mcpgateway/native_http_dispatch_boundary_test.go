@@ -402,3 +402,107 @@ func TestNativeHTTPProviderBoundsCapacityWaitBeforeLeaseExpiry(t *testing.T) {
 		t.Fatalf("capacity timeout claimed a wire start: status=%s, error=%v, calls=%d", record.Status, err, calls.Load())
 	}
 }
+
+// Delay one caller after it has observed the unclaimed row, outside the
+// transaction lock. A second caller can finish its entire capacity wait.
+type heldNativeHTTPPreflight struct {
+	*nativeRepositoryFixtureSource
+	held    atomic.Bool
+	ready   chan struct{}
+	release chan struct{}
+}
+
+func (source *heldNativeHTTPPreflight) DurabilityBarrier(ctx context.Context, commit celld.CommitToken) error {
+	if err := source.nativeRepositoryFixtureSource.DurabilityBarrier(ctx, commit); err != nil {
+		return err
+	}
+	if source.held.CompareAndSwap(false, true) {
+		close(source.ready)
+		select {
+		case <-source.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func TestNativeHTTPCapacityTimeoutFencesDelayedDuplicate(t *testing.T) {
+	var calls atomic.Int32
+	server := nativeHTTPTestServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); nativeHTTPResult(w, r) })
+	fixture := newNativeHTTPBoundedFixture(t, server.URL, 200*time.Millisecond, time.Second)
+	_, command, _ := prepareNativeHTTPCommand(t, fixture)
+	provider := fixture.factory.providers[fixture.effect.ProviderID].(*nativeHTTPProvider)
+	source := &heldNativeHTTPPreflight{nativeRepositoryFixtureSource: fixture.source, ready: make(chan struct{}), release: make(chan struct{})}
+	fixture.factory.repository.source = source
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	delayed := make(chan error, 1)
+	go func() {
+		_, err := provider.Start(ctx, command)
+		delayed <- err
+	}()
+	select {
+	case <-source.ready:
+	case <-ctx.Done():
+		t.Fatal("duplicate did not reach preflight")
+	}
+
+	provider.transport.slots <- struct{}{}
+	_, timeoutErr := provider.Start(ctx, command)
+	<-provider.transport.slots
+	close(source.release)
+	delayedErr := <-delayed
+	for _, err := range []error{timeoutErr, delayedErr} {
+		var failure *ProviderDispatchError
+		if !errors.As(err, &failure) || failure.Classification() != DispatchDefinitelyNotSent || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("conflicting outcomes after queue timeout: first=%v delayed=%v calls=%d", timeoutErr, delayedErr, calls.Load())
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("delayed duplicate dispatched after definite non-dispatch: %d calls", calls.Load())
+	}
+}
+
+func TestNativeHTTPCapacityTimeoutRequiresDurableAbsence(t *testing.T) {
+	var calls atomic.Int32
+	server := nativeHTTPTestServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); nativeHTTPResult(w, r) })
+	fixture := newNativeHTTPBoundedFixture(t, server.URL, 200*time.Millisecond, time.Second)
+	_, command, _ := prepareNativeHTTPCommand(t, fixture)
+	provider := fixture.factory.providers[fixture.effect.ProviderID].(*nativeHTTPProvider)
+	// Let the preflight read through, then lose the acknowledgement for the
+	// transaction that closes the attempt. No definite result is safe yet.
+	fixture.source.afterBarrier = func() {
+		fixture.source.afterBarrier = func() {
+			fixture.source.barrierError = errors.New("lost capacity timeout barrier")
+		}
+	}
+	provider.transport.slots <- struct{}{}
+	_, err := provider.Start(context.Background(), command)
+	<-provider.transport.slots
+	var failure *ProviderDispatchError
+	if !errors.Is(err, ErrStoreUnavailable) || errors.As(err, &failure) {
+		t.Fatalf("reported definite non-dispatch without a barrier: %v", err)
+	}
+	fixture.source.afterBarrier = nil
+	fixture.source.barrierError = nil
+
+	repository, err := newNativeRepository(fixture.source, fixture.factory.repository.binding, fixture.factory.repository.check, "native-http-fixture", 128, 1<<20, fixture.factory.repository.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := provider.transport.config
+	reopened, err := newNativeFactory(repository, fixture.configuration, map[string]NativeProviderConfig{fixture.effect.ProviderID: {StreamableHTTP: &wire}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := reopened.providers[fixture.effect.ProviderID]
+	_, err = retry.Start(context.Background(), command)
+	if !errors.As(err, &failure) || failure.Classification() != DispatchDefinitelyNotSent || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("restarted provider lost the unacknowledged rejection: %v", err)
+	}
+	record, err := retry.Lookup(context.Background(), LedgerQuery{Scope: command.Scope, Server: command.Server, ToolName: command.ToolName, InvocationID: command.InvocationID, RequestDigest: command.RequestDigest, Negotiation: command.Negotiation, Start: command.Start})
+	if err != nil || record.Status != LedgerAbsent || record.ProviderRequestID != "" || calls.Load() != 0 {
+		t.Fatalf("restarted timeout was not absent: status=%s error=%v calls=%d", record.Status, err, calls.Load())
+	}
+}
