@@ -582,10 +582,11 @@ export async function applySessionBrokerCommand(state: SessionAggregateState, co
       if (request.body.nowUnixMs > now || request.body.deadlineUnixMs <= now || request.body.deadlineUnixMs > next.activeTurn!.leaseExpiresAt) sessionError("FAILED_PRECONDITION", "effect preparation deadline is invalid");
       const initial = effect.phase === "prepared";
       if (initial) {
-        // Renew only an expired, never-dispatched reservation. Receipt replay
-        // remains the original proof; a fresh operation requires this exact CAS.
-        if (request.body.userConfirmed || broker.preparation === null || broker.preparation.retry ||
-          broker.preparation.permit.deadline > now || !same(broker.preparation.permit.fence, fence(next))) sessionError("FAILED_PRECONDITION", "initial preparation is absent, live or stale");
+        // Rotation clears the prior owner's reservation. The exact snapshot
+        // above lets the new owner reissue it only before the first dispatch.
+        if (request.body.userConfirmed || state.broker === undefined || effect.dispatchAttempt !== 0 || effect.lastDispatch !== null ||
+          (broker.preparation !== null && (broker.preparation.retry || broker.preparation.permit.deadline > now ||
+            !same(broker.preparation.permit.fence, fence(next))))) sessionError("FAILED_PRECONDITION", "initial preparation is live or stale");
       } else if ((effect.phase !== "dispatched" && effect.phase !== "blocked") ||
         (effect.replayPolicy !== "safe" && effect.replayPolicy !== "idempotency-key" &&
           !(effect.replayPolicy === "confirm" && effect.phase === "blocked" && request.body.userConfirmed))) sessionError("FAILED_PRECONDITION", "effect cannot reserve this retry");

@@ -672,10 +672,12 @@ func TestRecoveryRejectsEveryInvalidEffectSnapshotShape(t *testing.T) {
 	}{
 		{name: "prepared with attempt", mutate: func(effect *EffectSnapshot) { effect.State = EffectPrepared; effect.DispatchAttempt = 1 }},
 		{name: "prepared without durable permit", mutate: func(effect *EffectSnapshot) {
-			effect.State = EffectPrepared
-			effect.DispatchAttempt = 0
-			effect.LastDispatch = nil
-			effect.PreparationPermit = nil
+			*effect = *baseEffect(EffectPrepared)
+			effect.PreparationPermit.Durable = false
+		}},
+		{name: "prepared with stale permit", mutate: func(effect *EffectSnapshot) {
+			*effect = *baseEffect(EffectPrepared)
+			effect.PreparationPermit.Generations.TurnLease--
 		}},
 		{name: "dispatched without attempt", mutate: func(effect *EffectSnapshot) {
 			effect.State = EffectDispatched

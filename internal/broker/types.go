@@ -105,11 +105,13 @@ type EffectSnapshot struct {
 	ParentOperationID identity.ID
 	// ParentOperation preserves a non-op-ID Pi parent identifier; it is empty
 	// when ParentOperationID is set. Store adapters validate the original text.
-	ParentOperation   string
-	Ordinal           uint64
-	ReplayPolicy      ReplayPolicy
-	State             EffectState
-	DispatchAttempt   uint64
+	ParentOperation string
+	Ordinal         uint64
+	ReplayPolicy    ReplayPolicy
+	State           EffectState
+	DispatchAttempt uint64
+	// Generations follows the current turn until dispatch, then identifies
+	// the recorded attempt even when the current turn owner changes.
 	Generations       Generations
 	ExternalCommitID  identity.ID
 	ResultRef         identity.ID
@@ -670,11 +672,12 @@ type BlockReceipt struct {
 }
 
 // PrepareRetryCommand reserves a replay of a dispatched effect, or renews an
-// expired initial preparation without dispatching it. Initial renewal requires
-// a live turn, current snapshot/fences, no abort/start, and an expired persisted
-// permit. It retains effect/invocation identity and attempt 1. The owner may cap
-// the requested Deadline by its trusted preparation TTL, persists a new opaque
-// proof and receipt atomically, and rejects replacement of a live preparation.
+// initial preparation after expiry or invalidation by a generation change.
+// Initial renewal requires a live turn, current snapshot/fences, no abort and
+// no prior dispatch. It retains effect/invocation identity and attempt 1.
+// The owner may cap the requested Deadline by its trusted preparation TTL.
+// It persists a new opaque proof and receipt atomically and rejects replacement
+// of a live preparation.
 // Exact operation replays return the original receipt, including after expiry;
 // each subsequent renewal therefore needs a distinct operation key.
 type PrepareRetryCommand struct {

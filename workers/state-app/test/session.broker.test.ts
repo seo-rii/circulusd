@@ -37,6 +37,7 @@ class ObservedStorage implements TransactionalStoragePort {
 async function fixture() {
   const storage = new ObservedStorage();
   let now = 1_000;
+  let authorizationGeneration = authority.expectedAuthorizationGeneration;
   const id = (name: string) => ({ toString: () => name, equals: (other: unknown) => String(other) === name });
   const create = (configured = true) => new SessionCell({ storage, id: id(sessionCellName("tenant", "session")) } as never,
     { SESSION_CELL: { idFromName: id }, ...(configured ? { CIRCULUSD_STATE_BROKER_POLICY: policy } : {}) } as never, () => now);
@@ -47,11 +48,11 @@ async function fixture() {
     if (!response.payload.ok) throw Object.assign(new Error(response.payload.error.message), { code: response.payload.error.code });
     return response.payload.result as Result;
   }
-  const call = <Result>(request: SessionBrokerRequest, overrides = {}) => rpc("session.execute", { authority: { ...authority, ...overrides }, ...request }, (value) => cell.brokerSession(value)) as Promise<Result>;
+  const call = <Result>(request: SessionBrokerRequest, overrides = {}) => rpc("session.execute", { authority: { ...authority, expectedAuthorizationGeneration: authorizationGeneration, ...overrides }, ...request }, (value) => cell.brokerSession(value)) as Promise<Result>;
   const read = () => call<SessionBrokerTurn>({ operation: "read-turn", body: {} });
   const control = { serviceBinding: "state", tenantId: "tenant", actorUserId: "user", subjectKind: "session", subjectId: "session",
     roles: ["user"], permissions: ["session.read"], authorizationGeneration: 6, currentAuthorizationGeneration: 6, issuedAt: 0, expiresAt: 1_000_000 };
-  const state = () => rpc("session.read", { authority: control, now }, (request) => cell.readSession(request));
+  const state = () => rpc("session.read", { authority: { ...control, authorizationGeneration, currentAuthorizationGeneration: authorizationGeneration }, now }, (request) => cell.readSession(request));
   const executeRaw = (command: unknown) => rpc("session.execute", command, (request) => cell.executeSessionCommand(request));
   const blob = (digest: Digest) => rpc("session.read-blob", { authority: control, now, digest }, (request) => cell.readSessionBlob(request));
   function snapshot(turn: SessionBrokerTurn): SessionBrokerSnapshot {
@@ -98,6 +99,7 @@ async function fixture() {
     return { body, permit: await call<SessionBrokerDispatchPermit>({ operation: "dispatch", body }) };
   }
   return { storage, call, read, state, blob, snapshot, checkpoint, acquireBody, acquire, commit, prepare, dispatch, executeRaw,
+    setAuthorizationGeneration: (value: number) => { authorizationGeneration = value; },
     restart: (configured = true) => { cell = create(configured); }, advance: (elapsed: number) => { now += elapsed; }, now: () => now };
 }
 
@@ -407,6 +409,109 @@ describe("Session broker authoritative transaction", () => {
     expect((await f.state()).terminalTurns[0]!.status).toBe("aborted");
   });
 
+  it.each(["turn lease", "placement", "sandbox", "authorization", "all"])("reissues a never-dispatched preparation after %s takeover and cold restart", async (rotation) => {
+    const f = await fixture();
+    const first = await f.prepare("never");
+    const original = await f.read();
+    const originalSnapshot = f.snapshot(original);
+    if (rotation === "turn lease" || rotation === "all") {
+      await f.executeRaw({ kind: "rotate_turn_lease", commandId: "replace-lease", expectedEventSequence: original.eventSequence,
+        turnId: original.turnId, fence: original.fence, transactionTime: 1_000,
+        nextTurnLeaseGeneration: original.fence.turnLeaseGeneration + 1, nextLeaseExpiresAt: 1_000_000 });
+    }
+    if (rotation !== "turn lease") {
+      const current = await f.read();
+      const nextAuthorizationGeneration = current.fence.authorizationGeneration + (rotation === "authorization" || rotation === "all" ? 1 : 0);
+      await f.executeRaw({ kind: "rotate_generations", commandId: "replace-generations", expectedEventSequence: current.eventSequence,
+        nextPlacementGeneration: current.fence.placementGeneration + (rotation === "placement" || rotation === "all" ? 1 : 0),
+        nextSandboxGeneration: current.fence.sandboxGeneration + (rotation === "sandbox" || rotation === "all" ? 1 : 0),
+        nextAuthorizationGeneration, nextEmergencyOverlayDigest: d("3") });
+      f.setAuthorizationGeneration(nextAuthorizationGeneration);
+    }
+    f.restart();
+    const current = await f.read();
+    expect(current.preparation).toBeNull();
+    const effect = current.activeEffect!;
+    const body = { snapshot: f.snapshot(current), key: { turnId: effect.turnId, effectId: effect.effectId,
+      invocationId: effect.invocationId, requestDigest: effect.requestDigest }, operationKey: "takeover-prepare", operationDigest: d("a"),
+      nowUnixMs: 1_000, deadlineUnixMs: 100_000, userConfirmed: false };
+    await expect(f.call({ operation: "prepare-retry", body: { ...body, snapshot: originalSnapshot, operationKey: "stale-executor" } }))
+      .rejects.toMatchObject({ code: "STALE_GENERATION" });
+    if (rotation === "authorization" || rotation === "all") {
+      await expect(f.call({ operation: "prepare-retry", body }, { expectedAuthorizationGeneration: 6 }))
+        .rejects.toMatchObject({ code: "STALE_GENERATION" });
+    }
+
+    const replacement = await f.call<SessionBrokerPreparationPermit>({ operation: "prepare-retry", body });
+    expect(replacement.opaque).not.toEqual(first.preparation!.opaque);
+    expect(replacement.fence).toEqual(current.fence);
+    expect(replacement.dispatchAttempt).toBe(1);
+    expect(replacement.eventSequence).toBe(current.eventSequence + 1);
+    expect(replacement.deadline).toBe(21_000);
+    const replaced = await f.read();
+    expect(replaced.activeEffect).toEqual(original.activeEffect);
+    expect(replaced.checkpointDigest).toBe(original.checkpointDigest);
+    expect(replaced.engineStepLimits).toEqual(original.engineStepLimits);
+    expect((await f.state()).broker!.engineGrant).toBeNull();
+    await expect(f.dispatch(first.preparation!, undefined, "stale-proof-dispatch"))
+      .rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    expect((await f.dispatch(replacement, undefined, "takeover-dispatch")).permit.dispatchAttempt).toBe(1);
+  });
+
+  it("commits one takeover preparation CAS despite response loss and competing new executors", async () => {
+    const f = await fixture();
+    const first = await f.prepare();
+    const original = await f.read();
+    await f.executeRaw({ kind: "rotate_generations", commandId: "takeover", expectedEventSequence: original.eventSequence,
+      nextPlacementGeneration: original.fence.placementGeneration + 1, nextSandboxGeneration: original.fence.sandboxGeneration,
+      nextAuthorizationGeneration: original.fence.authorizationGeneration, nextEmergencyOverlayDigest: d("3") });
+    f.advance(20_001);
+    f.restart();
+    const before = await f.read();
+    const effect = before.activeEffect!;
+    const body = { snapshot: f.snapshot(before), key: { turnId: effect.turnId, effectId: effect.effectId,
+      invocationId: effect.invocationId, requestDigest: effect.requestDigest }, operationKey: "takeover-prepare", operationDigest: d("a"),
+      nowUnixMs: 21_001, deadlineUnixMs: 100_000, userConfirmed: false };
+    f.storage.backing.injectCrashOnce("after-commit-before-result");
+    await expect(f.call({ operation: "prepare-retry", body })).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    f.restart();
+    const durableRevision = f.storage.backing.durableRevision;
+    const replacement = await f.call<SessionBrokerPreparationPermit>({ operation: "prepare-retry", body });
+    expect(replacement.opaque).not.toEqual(first.preparation!.opaque);
+    expect(f.storage.backing.durableRevision).toBe(durableRevision);
+    await expect(f.call({ operation: "prepare-retry", body: { ...body, operationKey: "competing-takeover" } }))
+      .rejects.toMatchObject({ code: "CONFLICT" });
+    const current = await f.read();
+    const sameSnapshot = { ...body, snapshot: f.snapshot(current) };
+    await expect(f.call({ operation: "prepare-retry", body: { ...sameSnapshot, operationKey: "live-duplicate" } }))
+      .rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    expect(current.activeEffect).toEqual(before.activeEffect);
+    expect(current.checkpointDigest).toBe(before.checkpointDigest);
+    expect(current.eventSequence).toBe(before.eventSequence + 1);
+  });
+
+  it("settles a historical dispatch after takeover without accepting its unclaimed start proof", async () => {
+    const f = await fixture();
+    const first = await f.prepare("never");
+    const { body: { key }, permit } = await f.dispatch(first.preparation!);
+    const original = await f.read();
+    await f.executeRaw({ kind: "rotate_turn_lease", commandId: "replace-lease", expectedEventSequence: original.eventSequence,
+      turnId: original.turnId, fence: original.fence, transactionTime: 1_000,
+      nextTurnLeaseGeneration: original.fence.turnLeaseGeneration + 1, nextLeaseExpiresAt: 1_000_000 });
+    f.restart();
+    const current = await f.read();
+    expect(current.activeEffect!.lastDispatch).toEqual(original.activeEffect!.lastDispatch);
+    await expect(f.call({ operation: "claim-start", body: { snapshot: f.snapshot(current), key,
+      dispatchOpaque: permit.opaque, commandDigest: d("a"), nowUnixMs: f.now() } })).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    const terminal = { key, dispatchAttempt: 1, externalCommitId: "external-commit", resultRef: "result" };
+    await f.call({ operation: "confirm", body: { ...terminal, snapshot: f.snapshot(current), operationKey: "confirm",
+      operationDigest: d("b"), providerRequestId: permit.providerRequestId, providerRouteDigest: permit.providerRouteDigest } });
+    const settled = await f.call<SessionBrokerSettlementReceipt>({ operation: "settle", body: {
+      ...terminal, snapshot: f.snapshot(await f.read()), operationKey: "settle", operationDigest: d("c"),
+      error: null, settlement: { kind: "success", result: { resultRef: "result" } } } });
+    expect(settled.dispatchAttempt).toBe(1);
+    expect(settled.resultRef).toBe("result");
+  });
 
   it("durably renews an expired initial preparation after response loss without changing its effect", async () => {
     const f = await fixture();

@@ -1295,6 +1295,7 @@ func (store *fakeStore) MarkDispatched(ctx context.Context, command MarkDispatch
 	store.eventSequence++
 	store.snapshot.ActiveEffect.State = EffectDispatched
 	store.snapshot.ActiveEffect.DispatchAttempt++
+	store.snapshot.ActiveEffect.Generations = command.Snapshot.Generations
 	store.snapshot.ActiveEffect.LastDispatch = &DispatchMetadata{DispatchAttempt: store.snapshot.ActiveEffect.DispatchAttempt, Generations: command.Snapshot.Generations, ProviderRequestID: command.ProviderRequestID, ProviderRouteDigest: command.ProviderRouteDigest, Deadline: command.Deadline}
 	store.retryPreparedAttempt = 0
 	store.snapshot.EventSequence = store.eventSequence
@@ -1415,8 +1416,8 @@ func (store *fakeStore) PrepareRetry(ctx context.Context, command PrepareRetryCo
 		return EffectPreparationPermit{}, ErrEffectInFlight
 	}
 	initial := store.snapshot.ActiveEffect.State == EffectPrepared
-	if initial && (store.snapshot.AbortRequested || store.snapshot.ActiveEffect.PreparationPermit == nil ||
-		command.Now.Before(store.snapshot.ActiveEffect.PreparationPermit.Deadline)) {
+	previous := store.snapshot.ActiveEffect.PreparationPermit
+	if initial && (store.snapshot.AbortRequested || previous != nil && command.Now.Before(previous.Deadline)) {
 		return EffectPreparationPermit{}, ErrInvalidEffectState
 	}
 	store.prepareRetryTransitions++
