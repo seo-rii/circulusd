@@ -33,6 +33,7 @@ import {
   type WorkspaceLeaseQueueEntry,
   type WorkspaceMaterializationTicket,
   type WorkspacePermission,
+  type WorkspacePinnedSnapshot,
   type WorkspaceProtectionProof,
   type WorkspaceRevision,
   type WorkspaceWriteLeaseConflictOutcome,
@@ -894,6 +895,61 @@ async function archivedInvocation(
   return validatedArchivedInvocation(entry.value, state, invocationId);
 }
 
+async function pinnedClosure(
+  state: WorkspaceAggregateState,
+  port: WorkspaceArchivePort | undefined,
+  pin: WorkspacePinnedSnapshot,
+): Promise<readonly Digest[]> {
+  if (pin.invocationId === null) return [pin.rootDigest];
+  const committed = (await archivedInvocation(state, port, pin.invocationId))?.ledger;
+  if (
+    !committed ||
+    committed.result.revision !== pin.revision ||
+    committed.result.rootDigest !== pin.rootDigest
+  ) {
+    workspaceError("FAILED_PRECONDITION", "pinned snapshot lacks its archived commit");
+  }
+  return committed.referencedObjectDigests;
+}
+
+/**
+ * Collect the tenant's complete retained object set for this Workspace at
+ * one archive anchor. A missing or inconsistent pin must abort the mark
+ * pass, so no caller can sweep with a partially collected set.
+ */
+export async function retainedWorkspaceObjectDigests(
+  state: WorkspaceAggregateState,
+  archive: WorkspaceArchivePort,
+): Promise<ReadonlySet<Digest>> {
+  assertWorkspaceInvariants(state);
+  if (!archiveAnchorsEqual(archive.anchor(), state.archive)) {
+    workspaceError("FAILED_PRECONDITION", "the Workspace archive does not match the state anchor");
+  }
+  const objects = new Set(state.revisions.flatMap((revision) => revision.referencedObjectDigests));
+  for (const pin of state.pinnedSnapshots) {
+    for (const digest of await pinnedClosure(state, archive, pin)) objects.add(digest);
+  }
+  return objects;
+}
+
+/** A new reader can share a detached snapshot only while another ticket still holds it. */
+async function retainedReadSnapshot(
+  state: WorkspaceAggregateState,
+  port: WorkspaceArchivePort | undefined,
+  revision: number,
+  now: number,
+): Promise<WorkspacePinnedSnapshot | undefined> {
+  const hot = hotRevision(state, revision);
+  if (hot !== undefined) return hot;
+  const pin = state.pinnedSnapshots.find((entry) => entry.revision === revision);
+  if (!pin || !state.materializationTickets.some((ticket) =>
+    ticket.accessMode === "read_only" && ticket.revision === revision && now < ticket.expiresAt)) {
+    return undefined;
+  }
+  await pinnedClosure(state, port, pin);
+  return pin;
+}
+
 /**
  * Reads the archived facts about an invocation that is no longer hot. Pass the
  * result to `lookupWorkspaceInvocation` or `projectWorkspaceInvocationForRecovery`.
@@ -1055,9 +1111,7 @@ function revisionWeight(
 }
 
 /**
- * Revokes the read-only tickets of revisions outside
- * `WORKSPACE_HOT_RETENTION.pinnedRevisions`, so that no reader keeps an old
- * revision, and every revision after it, hot.
+ * Revoke read-only tickets once their revision leaves the pinning window.
  */
 function revokeStaleReadOnlyTickets(state: WorkspaceAggregateState): void {
   const oldestPinnable = state.revision - WORKSPACE_HOT_RETENTION.pinnedRevisions + 1;
@@ -1068,19 +1122,22 @@ function revokeStaleReadOnlyTickets(state: WorkspaceAggregateState): void {
 
 /**
  * Moves the oldest records beyond WORKSPACE_HOT_RETENTION into the archive,
- * within the session's insertion budget. Anything the active lease, the queue or
- * a live ticket can still reference stays hot.
+ * within the session's insertion budget. Keep active leases and the queue
+ * hot, plus a compact reference for each older pinned snapshot.
  */
 async function compactHotState(
   state: WorkspaceAggregateState,
   session: ArchiveSession,
 ): Promise<void> {
+  revokeStaleReadOnlyTickets(state);
+  const pins = new Set(state.materializationTickets
+    .filter((ticket) => ticket.accessMode === "read_only")
+    .map((ticket) => ticket.revision));
+  state.pinnedSnapshots = state.pinnedSnapshots.filter((pin) => pins.has(pin.revision));
   const port = session.port;
   if (port === undefined) {
     return;
   }
-  revokeStaleReadOnlyTickets(state);
-  const pinnedRevisions = new Set(state.materializationTickets.map((ticket) => ticket.revision));
   const ledgerByRevision = new Map(
     state.invocationLedger.map((record) => [record.result.revision, record]),
   );
@@ -1101,7 +1158,7 @@ async function compactHotState(
   ) {
     const oldest = state.revisions[0];
     const weight = weights[0];
-    if (oldest === undefined || weight === undefined || pinnedRevisions.has(oldest.revision)) {
+    if (oldest === undefined || weight === undefined) {
       break;
     }
     if (oldest.revision !== 0) {
@@ -1118,6 +1175,10 @@ async function compactHotState(
       );
       await port.putMarker(archiveKey.commitId(oldest.workspaceCommitId));
       session.remaining -= 2;
+    }
+    if (pins.has(oldest.revision)) {
+      const { revision, rootDigest, invocationId } = oldest;
+      state.pinnedSnapshots.push({ revision, rootDigest, invocationId });
     }
     state.revisions.shift();
     weights.shift();
@@ -1579,6 +1640,7 @@ export function createWorkspaceState(
         committedAt: null,
       },
     ],
+    pinnedSnapshots: [],
     nextLeaseGeneration: 1,
     nextLeaseEnqueueSequence: 0,
     activeWriteLease: null,
@@ -1596,9 +1658,9 @@ export function createWorkspaceState(
 }
 
 /**
- * Upgrades a stored schema-3 Workspace state, which kept every record hot, to
- * schema 4. The records stay hot with an empty archive; later commands move
- * them into the archive within their per-command budget.
+ * Earlier schemas kept pinned revisions in the contiguous window. Retain
+ * that window and any v4 archive anchor. Mutations detach pins as they
+ * compact the window, within the usual per-command budget.
  */
 export function migrateWorkspaceState(value: unknown): {
   readonly state: WorkspaceAggregateState;
@@ -1610,13 +1672,18 @@ export function migrateWorkspaceState(value: unknown): {
     assertWorkspaceInvariants(state);
     return { state, migrated: false };
   }
-  if (record.schemaVersion !== 3 || Object.prototype.hasOwnProperty.call(record, "archive")) {
+  if (
+    (record.schemaVersion !== 3 && record.schemaVersion !== 4) ||
+    Object.hasOwn(record, "pinnedSnapshots") ||
+    Object.hasOwn(record, "archive") !== (record.schemaVersion === 4)
+  ) {
     workspaceError("FAILED_PRECONDITION", "unsupported workspace state schemaVersion");
   }
   const state = {
     ...structuredClone(record),
     schemaVersion: WORKSPACE_STATE_SCHEMA_VERSION,
-    archive: emptyArchiveAnchor(),
+    ...(record.schemaVersion === 3 ? { archive: emptyArchiveAnchor() } : {}),
+    pinnedSnapshots: [],
   } as unknown as WorkspaceAggregateState;
   assertWorkspaceInvariants(state);
   return { state, migrated: true };
@@ -1761,7 +1828,7 @@ function validateLeaseConflictRecord(
 function validateInvocationLedgerRecord(
   record: WorkspaceInvocationRecord,
   state: WorkspaceAggregateState,
-): { readonly resultRevision: number; readonly commitAuthority: WorkspaceAuthoritySnapshot; readonly recordPermitIds: readonly string[] } {
+) {
   validatedExactKeys(
     record,
     [
@@ -1817,7 +1884,31 @@ function validateInvocationLedgerRecord(
   ) {
     workspaceError("FAILED_PRECONDITION", "invocation ledger authority is inconsistent");
   }
-  return { resultRevision, commitAuthority, recordPermitIds };
+  // The archive stores the ledger without a second copy of the revision.
+  // Verify the full closure and its proofs on both hot and archived reads.
+  if (record.status !== "committed" || record.baseRevision !== resultRevision - 1) {
+    workspaceError("FAILED_PRECONDITION", "invocation ledger ancestry is inconsistent");
+  }
+  const referencedObjectDigests = validatedReferencedObjectDigests(
+    record.referencedObjectDigests,
+    record.result.rootDigest,
+    "invocation ledger referencedObjectDigests",
+  );
+  const protectionProofs = validatedProtectionProofs(
+    record.protectionProofs,
+    state,
+    referencedObjectDigests,
+  );
+  if (
+    recordPermitIds.length !== protectionProofs.length ||
+    recordPermitIds.some(
+      (permitId, index) => permitId !== protectionProofs[index]?.permitId,
+    ) ||
+    !protectionProofsEqual(protectionProofs, record.protectionProofs)
+  ) {
+    workspaceError("FAILED_PRECONDITION", "invocation protection proof is inconsistent");
+  }
+  return { resultRevision, commitAuthority, recordPermitIds, referencedObjectDigests };
 }
 
 export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void {
@@ -1839,6 +1930,7 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
       "revision",
       "rootDigest",
       "revisions",
+      "pinnedSnapshots",
       "nextLeaseGeneration",
       "nextLeaseEnqueueSequence",
       "activeWriteLease",
@@ -1869,6 +1961,7 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
   );
   for (const [field, value] of [
     ["revisions", state.revisions],
+    ["pinnedSnapshots", state.pinnedSnapshots],
     ["writeQueue", state.writeQueue],
     ["leaseHistory", state.leaseHistory],
     ["leaseConflicts", state.leaseConflicts],
@@ -2280,6 +2373,29 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     }
     knownTicketIds.add(validated);
   }
+  const pins = new Map<number, WorkspacePinnedSnapshot>();
+  const pinnedInvocations = new Set<string>();
+  let previousPin = -1;
+  for (const pin of state.pinnedSnapshots) {
+    validatedExactKeys(pin, ["revision", "rootDigest", "invocationId"], "pinned snapshot");
+    validatedInteger(pin.revision, "pinned snapshot revision", 0);
+    parseDigest(pin.rootDigest, "pinned snapshot rootDigest");
+    if (pin.revision <= previousPin || pin.revision >= firstHotRevision ||
+      pin.revision <= state.revision - WORKSPACE_HOT_RETENTION.pinnedRevisions ||
+      (pin.revision === 0) !== (pin.invocationId === null)) {
+      workspaceError("FAILED_PRECONDITION", "pinned snapshot revision is inconsistent");
+    }
+    if (pin.invocationId !== null) {
+      validatedIdentifier(pin.invocationId, "pinned snapshot invocationId");
+      if (state.archive.size === 0 || invocationIsHot(state, pin.invocationId) || pinnedInvocations.has(pin.invocationId)) {
+        workspaceError("FAILED_PRECONDITION", "pinned snapshot invocation is inconsistent");
+      }
+      pinnedInvocations.add(pin.invocationId);
+    }
+    previousPin = pin.revision;
+    pins.set(pin.revision, pin);
+  }
+  const referencedPins = new Set<number>();
   const activeTicketIds = new Set<string>();
   for (const ticket of state.materializationTickets) {
     validatedExactKeys(
@@ -2362,7 +2478,9 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     if (ticket.workspaceId !== state.workspaceId || ticket.tenantId !== state.tenantId) {
       workspaceError("FAILED_PRECONDITION", "materialization ticket scope is invalid");
     }
-    const revision = hotRevision(state, ticket.revision);
+    const pin = ticket.accessMode === "read_only" ? pins.get(ticket.revision) : undefined;
+    if (pin !== undefined) referencedPins.add(pin.revision);
+    const revision = pin ?? hotRevision(state, ticket.revision);
     if (revision === undefined || revision.rootDigest !== ticket.rootDigest) {
       workspaceError("FAILED_PRECONDITION", "materialization ticket snapshot is not fixed");
     }
@@ -2400,11 +2518,15 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     }
   }
 
+  if (referencedPins.size !== pins.size) {
+    workspaceError("FAILED_PRECONDITION", "pinned snapshot has no read-only ticket");
+  }
+
   const invocationIds = new Set<string>();
   const commitIds = new Set<string>();
   const invocationLedgerByRevision = new Map<number, WorkspaceInvocationRecord>();
   for (const record of state.invocationLedger) {
-    const { resultRevision, commitAuthority, recordPermitIds } =
+    const { resultRevision, commitAuthority, recordPermitIds, referencedObjectDigests } =
       validateInvocationLedgerRecord(record, state);
     if (invocationIds.has(record.invocationId) || commitIds.has(record.result.workspaceCommitId)) {
       workspaceError("FAILED_PRECONDITION", "workspace invocation ledger identity was reused");
@@ -2419,7 +2541,6 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     }
     const revision = hotRevision(state, resultRevision);
     if (
-      record.status !== "committed" ||
       revision === undefined ||
       revision.invocationId !== record.invocationId ||
       revision.requestDigest !== record.requestDigest ||
@@ -2429,11 +2550,6 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     ) {
       workspaceError("FAILED_PRECONDITION", "invocation ledger result is not revision-backed");
     }
-    const referencedObjectDigests = validatedReferencedObjectDigests(
-      record.referencedObjectDigests,
-      record.result.rootDigest,
-      "invocation ledger referencedObjectDigests",
-    );
     if (
       referencedObjectDigests.length !== revision.referencedObjectDigests.length ||
       referencedObjectDigests.some(
@@ -2450,20 +2566,6 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
       )
     ) {
       workspaceError("FAILED_PRECONDITION", "invocation protection permits do not match revision");
-    }
-    const protectionProofs = validatedProtectionProofs(
-      record.protectionProofs,
-      state,
-      referencedObjectDigests,
-    );
-    if (
-      recordPermitIds.length !== protectionProofs.length ||
-      recordPermitIds.some(
-        (permitId, index) => permitId !== protectionProofs[index]?.permitId,
-      ) ||
-      !protectionProofsEqual(protectionProofs, record.protectionProofs)
-    ) {
-      workspaceError("FAILED_PRECONDITION", "invocation protection proof is inconsistent");
     }
     const committedHistory = leaseHistoryByInvocation.get(record.invocationId);
     if (
@@ -3023,6 +3125,10 @@ async function applyCommandToHotState(
           workspaceError("FAILED_PRECONDITION", "write materialization lease disappeared");
         }
       }
+      if (existing.accessMode === "read_only" &&
+        !(await retainedReadSnapshot(state, session.port, existing.revision, now))) {
+        workspaceError("FAILED_PRECONDITION", "read-only snapshot is no longer retained");
+      }
       return noMutationResult(
         state,
         { kind: "materialization_prepared", ticket: existing },
@@ -3542,11 +3648,12 @@ async function applyCommandToHotState(
         0,
       );
       const ticketTtlMs = validatedInteger(command.ticketTtlMs, "ticketTtlMs", 1);
-      const revision = hotRevision(next, requestedRevision);
+      const revision = command.accessMode === "read_only"
+        ? await retainedReadSnapshot(next, session.port, requestedRevision, now)
+        : hotRevision(next, requestedRevision);
       if (revision === undefined) {
         if (requestedRevision <= next.revision) {
-          // An archived revision is no longer a retained snapshot (GC mark root),
-          // so its objects may already be collected.
+          // An unpinned revision outside the window may already be collected.
           workspaceError(
             "FAILED_PRECONDITION",
             `workspace revision ${requestedRevision} is outside the retained snapshot window`,
