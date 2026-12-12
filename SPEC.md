@@ -2142,6 +2142,7 @@ interface WorkspaceWriteLease {
 - 같은 invocation ID와 request digest의 획득 요청은 멱등이다. 다른 request digest는 거부한다.
 - 대기열은 Workspace DO가 할당한 `enqueueSequence`의 strict FIFO다([ADR-009]). timestamp나 caller priority는 순서를 정하지 않는다. queue token을 가진 재시도는 원래 위치를 유지하며 새 순번을 할당하지 않는다. 취소되었거나 timeout된 head는 transaction 안에서 건너뛴다.
 - 대기 중인 동일 요청이 같은 turn lease generation에서 더 긴 `turnLeaseExpiresAt`을 제시하면, 현재 유효한 admission을 검증하고 같은 트랜잭션에서 대기자의 authority를 교체한다. 기존 `enqueueSequence`와 `acquireDeadline`을 유지한다. 같거나 더 짧은 기한을 제시한 재시도는 저장된 기한을 줄이지 않는다.
+- 대기열 선두에 쓰기 임대를 발급할 때 요청의 `turnLeaseExpiresAt`이 저장된 기한보다 이르면 `FAILED_PRECONDITION`으로 거부하고 순번을 유지한다. 요청자는 현재 기한으로 다시 시도한다.
 - read-only invocation은 writer queue에 들어가지 않는다(§18.6).
 - 대기열은 최대 64개 waiter를 담는다(아직 head에 이르지 않은 취소·timeout waiter 포함). 대기열이 가득 차면 새 `queue` admission은 상태를 바꾸지 않고 `RESOURCE_EXHAUSTED`로 거부한다. 이미 대기 중인 invocation의 재시도와 `fail` policy의 conflict receipt는 영향을 받지 않는다.
 

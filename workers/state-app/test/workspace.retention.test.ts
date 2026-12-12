@@ -916,6 +916,26 @@ describe("Workspace hot-state retention", () => {
       .toMatchObject({ kind: "write_lease_acquired", lease: { invocationId: "A", expiresAt: 4_000 } });
   });
 
+  it("does not promote a refreshed queued writer with a shorter turn lease", async () => {
+    const host = await workspaceHost();
+    const holder = await host.acquire("holder", "lease-holder");
+    const wait = (turnLeaseExpiresAt: number) => host.acquireCommand("A", "lease-A", {
+      overrides: { turnLeaseExpiresAt, expiresAt: turnLeaseExpiresAt },
+    });
+    await host.execute(wait(2_000));
+    await host.execute(wait(4_000));
+    await host.execute(host.acquireCommand("B", "lease-B"));
+    await host.release(holder);
+    host.restart();
+    const before = await host.readState();
+    await expectCode(host.execute(wait(2_000)), "FAILED_PRECONDITION");
+    expect(await host.readState()).toEqual(before);
+    expect((await host.execute(wait(4_000))).outcome).toMatchObject({
+      kind: "write_lease_acquired", lease: { invocationId: "A", expiresAt: 4_000 },
+    });
+    expect((await host.readState()).writeQueue.map((entry) => entry.authority.invocationId)).toEqual(["B"]);
+  });
+
   it("refreshes a later waiter after release while the earlier waiter retains the head", async () => {
     const host = await workspaceHost();
     const holder = await host.acquire("holder", "lease-holder");

@@ -3308,13 +3308,16 @@ async function applyCommandToHotState(
           next.activeWriteLease === null &&
           next.writeQueue[0]?.enqueueSequence === queued.enqueueSequence
         ) {
-          const refreshed: WorkspaceLeaseQueueEntry = { ...queued, authority };
-          next.writeQueue[0] = refreshed;
+          // A delayed retry cannot shorten the renewed lease or grant more
+          // time than its own admission permits. Preserve the head for retry.
+          if (authority.turnLeaseExpiresAt < queued.authority.turnLeaseExpiresAt) {
+            workspaceError("FAILED_PRECONDITION", "promotion requires the current turn lease expiry");
+          }
           const removed = next.writeQueue.shift();
-          if (removed?.enqueueSequence !== refreshed.enqueueSequence) {
+          if (removed?.enqueueSequence !== queued.enqueueSequence) {
             workspaceError("FAILED_PRECONDITION", "FIFO lease head changed during admission");
           }
-          const granted = grantQueueHead(next, refreshed, now);
+          const granted = grantQueueHead(next, { ...queued, authority }, now);
           return committedResult(
             state,
             next,
