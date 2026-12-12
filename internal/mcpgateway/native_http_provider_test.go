@@ -440,16 +440,18 @@ func TestNativeHTTPProviderRejectsLostBarrierStaleAuthorityAndForgedStart(t *tes
 	fixture.source.barrierError = errors.New("fixture barrier unavailable")
 	fixture.source.mu.Unlock()
 	if _, err := provider.Start(context.Background(), command); err == nil {
-		t.Fatal("lost claim barrier enabled I/O")
+		t.Fatal("lost preflight read barrier enabled I/O")
 	}
 	fixture.source.mu.Lock()
 	fixture.source.barrierError = nil
 	fixture.source.mu.Unlock()
-	if _, err := provider.Start(context.Background(), command); err == nil {
-		t.Fatal("a possibly persisted claim was restarted after barrier loss")
+	record, err := provider.Lookup(context.Background(), LedgerQuery{Scope: command.Scope, Server: command.Server, ToolName: command.ToolName, InvocationID: command.InvocationID, RequestDigest: command.RequestDigest, Negotiation: command.Negotiation, Start: command.Start})
+	if err != nil || record.Status != LedgerAbsent || calls.Load() != 0 {
+		t.Fatal("failed read-only preflight persisted an external start claim")
 	}
-	if calls.Load() != 0 {
-		t.Fatal("unauthorized or non-durable start reached actual HTTP")
+	result, err := provider.Start(context.Background(), command)
+	if err != nil || result.Call == nil || calls.Load() != 1 {
+		t.Fatal("an unclaimed invocation did not execute once after its read barrier recovered")
 	}
 }
 

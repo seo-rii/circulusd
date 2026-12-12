@@ -9,6 +9,7 @@ import (
 	"io"
 	"reflect"
 	"sync"
+	"time"
 
 	"github.com/hancomac/circulusd/internal/broker"
 	"github.com/hancomac/circulusd/internal/canonical"
@@ -75,6 +76,11 @@ func validNativeWireInvocation(row nativeWireInvocation) bool {
 	}
 	if row.Receipt != (StartNegotiationReceipt{}) && (row.Receipt.Scope != row.Scope || row.Receipt.Server != row.Server || row.Receipt.RequestDigest != row.RequestDigest || row.Receipt.Attempt != row.Attempt || row.Receipt.ConnectionGeneration != row.ConnectionGeneration) {
 		return false
+	}
+	if row.TerminalStatus == LedgerAbsent {
+		// Capacity timed out before any caller won the wire start.
+		return row.Receipt != (StartNegotiationReceipt{}) && !row.StartClaimed &&
+			row.Start == (ProviderStartPermit{}) && row.ProviderRequestID == "" && len(row.TerminalJSON) == 0
 	}
 	if row.TerminalStatus != "" {
 		rpc, err := decodeMCPMessage(row.TerminalJSON)
@@ -285,6 +291,98 @@ func nativeJSONArguments(inputCanonical []byte) (canonical.Value, error) {
 	return input, nil
 }
 
+type nativeWireStartCheck struct {
+	Row      nativeWireInvocation
+	Deadline int64
+	Retained bool
+	Failure  *ProviderDispatchError
+}
+
+type nativeWireStartAction uint8
+
+const (
+	inspectWireStart nativeWireStartAction = iota
+	claimWireStart
+	rejectQueuedWireStart
+)
+
+// Admission and capacity timeout compete for the same unclaimed row. Neither
+// outcome can be reported until it has crossed the native durability barrier.
+func (provider *nativeHTTPProvider) checkWireStart(ctx context.Context, command ProviderCommand, key string, message []byte, action nativeWireStartAction) (nativeWireStartCheck, error) {
+	claimed, err := nativeStateOperation(ctx, provider.factory.repository, func(state *nativeRepositoryState) (nativeWireStartCheck, error) {
+		session, err := provider.authorize(state, nativeNegotiation(command))
+		if err != nil {
+			return nativeWireStartCheck{}, err
+		}
+		row, found := state.WireInvocations[key]
+		if !found || row.Receipt == (StartNegotiationReceipt{}) || row.Receipt != command.Negotiation || row.Scope != command.Scope || row.Server != command.Server || row.ToolName != command.ToolName || row.RequestDigest != command.RequestDigest || row.Dispatch != command.Dispatch || row.Session != session {
+			return nativeWireStartCheck{}, ErrDispatchNotDurable
+		}
+		start := command.Start
+		if row.CancellationClaimed {
+			return nativeWireStartCheck{}, ErrConcurrentTransition
+		}
+		if row.StartClaimed {
+			if row.Start != start {
+				return nativeWireStartCheck{}, ErrDispatchNotDurable
+			}
+			return nativeWireStartCheck{Row: row, Retained: true}, nil
+		}
+		if !start.Durable || start.Proof == (OpaqueProviderStartPermit{}) || start.Scope != command.Scope || start.InvocationID != command.InvocationID || start.RequestDigest != command.RequestDigest || start.ProviderID != provider.id || start.Attempt != command.Attempt || start.ClaimGeneration == 0 || start.EffectRevision == 0 || start.Dispatch != command.Dispatch || start.Negotiation != command.Negotiation {
+			return nativeWireStartCheck{}, ErrDispatchNotDurable
+		}
+		if session == (nativeWireSession{}) {
+			native, found := state.Repository.providerStarts[dispatchClaimKey(command.InvocationID.String(), command.Attempt)]
+			if !found || native.Status != providerStartActive || native.Permit != start {
+				return nativeWireStartCheck{}, ErrDispatchNotDurable
+			}
+		} else if start.Proof != OpaqueProviderStartPermit(command.Session.Proof) || start.EffectRevision != session.StartEventSequence || start.ClaimGeneration != 1 || session.ReplayPolicy != broker.ReplayPolicy(command.ReplayPolicy) {
+			return nativeWireStartCheck{}, ErrDispatchNotDurable
+		}
+		// The HTTP wait can expire before the start lease. Close this attempt
+		// so a delayed duplicate with a valid permit cannot send after we
+		// report definite non-dispatch. A caller cancellation leaves it open.
+		if action == rejectQueuedWireStart {
+			row.TerminalStatus = LedgerAbsent
+			state.WireInvocations[key] = row
+		}
+		if row.TerminalStatus == LedgerAbsent {
+			failure, _ := NewProviderDispatchError(DispatchDefinitelyNotSent, "MCP start timed out waiting for HTTP capacity", context.DeadlineExceeded)
+			return nativeWireStartCheck{Failure: failure}, nil
+		}
+		deadline := start.LeaseExpiresAtUnixNano
+		if session != (nativeWireSession{}) {
+			deadline = min(deadline, session.DeadlineUnixNano)
+		}
+		if provider.factory.repository.now().UnixNano() >= deadline {
+			failure, _ := NewProviderDispatchError(DispatchDefinitelyNotSent, "MCP start authority expired before dispatch", ErrDispatchNotDurable)
+			return nativeWireStartCheck{Failure: failure}, nil
+		}
+		// Check the actual JSON envelope before claiming external dispatch.
+		// CBOR admission bounds do not include JSON escaping or RPC overhead,
+		// and admit values JSON cannot carry. Returning a fact instead of an
+		// error preserves the native read barrier before this invocation can
+		// be proven definitely not sent.
+		if len(message) == 0 || len(message) > provider.transport.config.MaximumRequestBytes {
+			failure, _ := NewProviderDispatchError(DispatchDefinitelyNotSent, "MCP request cannot be encoded within HTTP wire bounds before dispatch", ErrInvalidRequest)
+			return nativeWireStartCheck{Failure: failure}, nil
+		}
+		if action == claimWireStart {
+			row.Start = start
+			row.StartClaimed = true
+			state.WireInvocations[key] = row
+		}
+		return nativeWireStartCheck{Row: row, Deadline: deadline}, nil
+	})
+	if err != nil {
+		return nativeWireStartCheck{}, err
+	}
+	if claimed.Failure != nil {
+		return nativeWireStartCheck{}, claimed.Failure
+	}
+	return claimed, nil
+}
+
 func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderCommand) (ProviderStartResult, error) {
 	// Arguments that cannot be sent as JSON are a fact about the admitted
 	// command, not an unknown outcome. Like the wire bound below, the claim
@@ -304,70 +402,56 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 	id := nativeWireRequestID("tools/call", provider.factory.policyDigest, key)
 	var message []byte
 	if serializationErr == nil {
-		message, serializationErr = json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": command.ToolName, "arguments": input}})
-	}
-	type claim struct {
-		Row     nativeWireInvocation
-		Fresh   bool
-		NotSent bool
-	}
-	claimed, err := nativeStateOperation(ctx, provider.factory.repository, func(state *nativeRepositoryState) (claim, error) {
-		session, err := provider.authorize(state, nativeNegotiation(command))
+		message, err = json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": command.ToolName, "arguments": input}})
 		if err != nil {
-			return claim{}, err
+			message = nil
 		}
-		row, found := state.WireInvocations[key]
-		if !found || row.Receipt == (StartNegotiationReceipt{}) || row.Receipt != command.Negotiation || row.Scope != command.Scope || row.Server != command.Server || row.ToolName != command.ToolName || row.RequestDigest != command.RequestDigest || row.Dispatch != command.Dispatch || row.Session != session {
-			return claim{}, ErrDispatchNotDurable
-		}
-		start := command.Start
-		if row.CancellationClaimed {
-			return claim{}, ErrConcurrentTransition
-		}
-		if row.StartClaimed {
-			if row.Start != start {
-				return claim{}, ErrDispatchNotDurable
-			}
-			return claim{Row: row}, nil
-		}
-		if !start.Durable || start.Proof == (OpaqueProviderStartPermit{}) || start.Scope != command.Scope || start.InvocationID != command.InvocationID || start.RequestDigest != command.RequestDigest || start.ProviderID != provider.id || start.Attempt != command.Attempt || start.ClaimGeneration == 0 || start.EffectRevision == 0 || start.Dispatch != command.Dispatch || start.Negotiation != command.Negotiation || provider.factory.repository.now().UnixNano() >= start.LeaseExpiresAtUnixNano {
-			return claim{}, ErrDispatchNotDurable
-		}
-		if session == (nativeWireSession{}) {
-			native, found := state.Repository.providerStarts[dispatchClaimKey(command.InvocationID.String(), command.Attempt)]
-			if !found || native.Status != providerStartActive || native.Permit != start {
-				return claim{}, ErrDispatchNotDurable
-			}
-		} else if start.Proof != OpaqueProviderStartPermit(command.Session.Proof) || start.EffectRevision != session.StartEventSequence || start.ClaimGeneration != 1 || session.ReplayPolicy != broker.ReplayPolicy(command.ReplayPolicy) || provider.factory.repository.now().UnixNano() >= session.DeadlineUnixNano {
-			return claim{}, ErrDispatchNotDurable
-		}
-		// Check the actual JSON envelope before claiming external dispatch.
-		// CBOR admission bounds do not include JSON escaping or RPC overhead,
-		// and admit values JSON cannot carry. Returning a fact instead of an
-		// error preserves the native read barrier before this invocation can
-		// be proven definitely not sent.
-		if serializationErr != nil || len(message) > provider.transport.config.MaximumRequestBytes {
-			return claim{Row: row, NotSent: true}, nil
-		}
-		row.Start = start
-		row.StartClaimed = true
-		state.WireInvocations[key] = row
-		return claim{Row: row, Fresh: true}, nil
-	})
+	}
+	preflight, err := provider.checkWireStart(ctx, command, key, message, inspectWireStart)
 	if err != nil {
 		return ProviderStartResult{}, err
 	}
-	if claimed.NotSent {
-		failure, _ := NewProviderDispatchError(DispatchDefinitelyNotSent, "MCP request cannot be encoded within HTTP wire bounds before dispatch", ErrInvalidRequest)
-		return ProviderStartResult{}, failure
+	if preflight.Retained {
+		return provider.retainedCall(preflight.Row)
 	}
-	if !claimed.Fresh {
-		return provider.retainedCall(claimed.Row)
+	post, err := provider.transport.preparePost(ctx, MCPWireRequest{TargetRef: command.Server.TargetRef, ConnectionRef: preflight.Row.ConnectionRef, MessageJSON: message})
+	if err != nil {
+		return ProviderStartResult{}, err
 	}
-	if provider.factory.repository.now().UnixNano() >= claimed.Row.Start.LeaseExpiresAtUnixNano {
+	// The start lease bounds admission and its durable claim, never the
+	// completion of an admitted HTTP call. The POST keeps the caller's context.
+	remaining := time.Unix(0, preflight.Deadline).Sub(provider.factory.repository.now())
+	startCtx, cancelStart := context.WithTimeout(ctx, remaining)
+	defer cancelStart()
+	if err := provider.transport.acquireSlot(startCtx); err != nil {
+		if ctx.Err() != nil {
+			return ProviderStartResult{}, ctx.Err()
+		}
+		// A concurrent caller may already own this exact wire start.
+		observed, checkErr := provider.checkWireStart(ctx, command, key, message, rejectQueuedWireStart)
+		if checkErr != nil {
+			return ProviderStartResult{}, checkErr
+		}
+		if observed.Retained {
+			return provider.retainedCall(observed.Row)
+		}
 		return ProviderStartResult{}, ErrDispatchNotDurable
 	}
-	response, err := provider.transport.exchangeWithServerRequests(ctx, MCPWireRequest{TargetRef: command.Server.TargetRef, ConnectionRef: claimed.Row.ConnectionRef, MessageJSON: message}, provider.serverRequestHandler(claimed.Row))
+	defer func() { <-provider.transport.slots }()
+	claimed, err := provider.checkWireStart(startCtx, command, key, message, claimWireStart)
+	if err != nil {
+		return ProviderStartResult{}, err
+	}
+	if claimed.Retained {
+		return provider.retainedCall(claimed.Row)
+	}
+	// The barrier may have taken the remainder of the lease. A persisted
+	// claim stays conservative even when we stop here without issuing I/O.
+	if provider.factory.repository.now().UnixNano() >= claimed.Deadline || startCtx.Err() != nil {
+		return ProviderStartResult{}, ErrDispatchNotDurable
+	}
+	cancelStart()
+	response, err := provider.transport.sendPost(post, provider.serverRequestHandler(claimed.Row))
 	if err != nil {
 		return ProviderStartResult{}, ErrProviderUnavailable
 	}
@@ -582,7 +666,7 @@ func (provider *nativeHTTPProvider) Cancel(ctx context.Context, command CancelCo
 	}
 	id := nativeWireRequestID("tools/call", provider.factory.policyDigest, key)
 	message, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": map[string]any{"requestId": id, "reason": "Cancellation requested"}})
-	_, err = provider.transport.Exchange(ctx, MCPWireRequest{TargetRef: command.Server.TargetRef, ConnectionRef: claimed.Row.ConnectionRef, MessageJSON: message})
+	err = provider.transport.sendCancellation(ctx, MCPWireRequest{TargetRef: command.Server.TargetRef, ConnectionRef: claimed.Row.ConnectionRef, MessageJSON: message}, command.Cancellation.LeaseExpiresAtUnixNano, provider.factory.repository.now)
 	// HTTP 202 is notification receipt, never proof of stopping side effects.
 	return CancellationResult{Status: CancellationUnknown}, err
 }
