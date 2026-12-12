@@ -20,6 +20,7 @@ export type SessionHostErrorCode =
   | "CHECKPOINT_UNAVAILABLE"
   | "INVALID_AGENT_EVENT"
   | "DURABLE_COMMIT_FAILED"
+  | "DURABLE_COMMIT_UNKNOWN"
   | "EVENT_BUDGET_EXCEEDED"
   | "ENGINE_ENDED_WITHOUT_BOUNDARY"
   | "ENGINE_TIMEOUT";
@@ -102,6 +103,9 @@ export interface SessionHostLimits {
   // next event itself instead of relying on the isolate's own step timer. The
   // default leaves room for the engine to report its own STEP_TIMEOUT first.
   readonly maximumEngineEventWaitMs: number;
+  readonly maximumCheckpointReadWaitMs: number;
+  readonly maximumCommitWaitMs: number;
+  readonly maximumCommitLookupWaitMs: number;
   // abortTurn is a best-effort interrupt. A drive that already failed must
   // report its failure and release the turn even if the isolate never answers.
   readonly maximumAbortWaitMs: number;
@@ -157,8 +161,24 @@ export interface AgentEngine {
   abortTurn(turnId: string, executionId?: string): Promise<void>;
 }
 
+/** An event's one-based position in this execution, including ephemeral deltas. */
+export interface DurableCommitAttempt {
+  readonly turnId: string;
+  readonly executionId: string;
+  readonly eventIndex: number;
+}
+
+export class UnconfirmedCommitError extends SessionHostError {
+  constructor(readonly attempt: DurableCommitAttempt, cause?: unknown) {
+    super("DURABLE_COMMIT_UNKNOWN", "durable AgentEvent commit could not be confirmed", { cause });
+  }
+}
+
 export interface DurableEventCommitter {
-  commit(event: DurableAgentEvent): Promise<void>;
+  commit(event: DurableAgentEvent, attempt: DurableCommitAttempt): Promise<void>;
+  /** Read the authoritative receipt. Return its stored identity only when
+   * the admitted turn and the complete event match the committed operation. */
+  lookupCommit?(attempt: DurableCommitAttempt, event: DurableAgentEvent): Promise<DurableCommitAttempt | null>;
 }
 
 export interface EphemeralEventSink {
@@ -213,7 +233,8 @@ interface ValidatedDriveTurnOptions {
   readonly authority: Uint8Array;
   readonly checkpointChainDigest?: Digest;
   readonly maximumEvents: number;
-  readonly commit: (event: DurableAgentEvent) => Promise<void>;
+  readonly commit: DurableEventCommitter["commit"];
+  readonly lookupCommit: DurableEventCommitter["lookupCommit"];
   readonly emit: (event: EphemeralAgentEvent) => Promise<void>;
 }
 
@@ -228,6 +249,9 @@ const DEFAULT_LIMITS: SessionHostLimits = {
   maximumEventBytes: 2 << 20,
   maximumEphemeralDeliveryMs: 1_000,
   maximumEngineEventWaitMs: 60_000,
+  maximumCheckpointReadWaitMs: 30_000,
+  maximumCommitWaitMs: 30_000,
+  maximumCommitLookupWaitMs: 5_000,
   maximumAbortWaitMs: 5_000,
   maximumCheckpointPayloadBytes: 4 << 20,
 };
@@ -572,15 +596,14 @@ export class SessionHost {
       limits.maximumAuthorityBytes <= 0 ||
       !Number.isSafeInteger(limits.maximumEventBytes) ||
       limits.maximumEventBytes <= 0 ||
-      !Number.isSafeInteger(limits.maximumEphemeralDeliveryMs) ||
-      limits.maximumEphemeralDeliveryMs <= 0 ||
-      limits.maximumEphemeralDeliveryMs > MAXIMUM_TIMER_MS ||
-      !Number.isSafeInteger(limits.maximumEngineEventWaitMs) ||
-      limits.maximumEngineEventWaitMs <= 0 ||
-      limits.maximumEngineEventWaitMs > MAXIMUM_TIMER_MS ||
-      !Number.isSafeInteger(limits.maximumAbortWaitMs) ||
-      limits.maximumAbortWaitMs <= 0 ||
-      limits.maximumAbortWaitMs > MAXIMUM_TIMER_MS ||
+      [
+        limits.maximumEphemeralDeliveryMs,
+        limits.maximumEngineEventWaitMs,
+        limits.maximumCheckpointReadWaitMs,
+        limits.maximumCommitWaitMs,
+        limits.maximumCommitLookupWaitMs,
+        limits.maximumAbortWaitMs,
+      ].some((ms) => !Number.isSafeInteger(ms) || ms <= 0 || ms > MAXIMUM_TIMER_MS) ||
       !Number.isSafeInteger(limits.maximumCheckpointPayloadBytes) ||
       limits.maximumCheckpointPayloadBytes <= 0 ||
       limits.maximumCheckpointPayloadBytes > (4 << 20)
@@ -1045,6 +1068,7 @@ export class SessionHost {
     const turnId = validatedIdentifier(options.turnId, "turnId", "INVALID_TURN");
     const committer = options.committer;
     const commit = committer?.commit;
+    const lookupCommit = committer?.lookupCommit;
     const ephemeralSink = options.ephemeralSink;
     const emit = ephemeralSink?.emit;
     let authority: Uint8Array;
@@ -1091,6 +1115,7 @@ export class SessionHost {
       !Number.isSafeInteger(options.maximumEvents) ||
       options.maximumEvents <= 0 ||
       typeof commit !== "function" ||
+      (lookupCommit !== undefined && typeof lookupCommit !== "function") ||
       typeof emit !== "function"
     ) {
       throw new SessionHostError("INVALID_TURN", "turn authority, ports, or event budget is invalid");
@@ -1115,7 +1140,8 @@ export class SessionHost {
       authority,
       ...(checkpointChainDigest === undefined ? {} : { checkpointChainDigest }),
       maximumEvents,
-      commit: (event) => commit.call(committer, event),
+      commit: commit.bind(committer),
+      lookupCommit: lookupCommit?.bind(committer),
       emit: (event) => emit.call(ephemeralSink, event),
     };
   }
@@ -1152,11 +1178,16 @@ export class SessionHost {
       ) {
         throw new Error("checkpoint identity, payload budget, or blob reader is unavailable");
       }
-      const result = await this.#checkpointBlobs.readBlob({
+      const read = this.#checkpointBlobs.readBlob({
         turnId: options.turnId,
         authority: new Uint8Array(options.authority),
         checkpoint: structuredClone(checkpoint),
       });
+      const result = await withinDeadline(
+        () => read,
+        this.#limits.maximumCheckpointReadWaitMs,
+        () => { throw new Error("checkpoint blob read timed out"); },
+      );
       const blob = validatedExactKeys(
         result,
         ["digest", "encodedBytes", "bytes"],
@@ -1194,6 +1225,45 @@ export class SessionHost {
         { cause: error },
       );
     }
+  }
+
+  async #commitEvent(
+    event: DurableAgentEvent,
+    options: ValidatedDriveTurnOptions,
+    eventIndex: number,
+  ): Promise<void> {
+    const attempt = Object.freeze({ turnId: options.turnId, executionId: options.executionId, eventIndex });
+    try {
+      const confirmed = await withinDeadline(
+        async () => {
+          await options.commit(structuredClone(event), attempt);
+          return true;
+        },
+        this.#limits.maximumCommitWaitMs,
+        () => false,
+      );
+      if (confirmed) return;
+    } catch (cause) {
+      throw new SessionHostError("DURABLE_COMMIT_FAILED", "durable AgentEvent commit failed", { cause });
+    }
+
+    // A timed-out write may already be durable. Never issue it twice or
+    // pull another event based on a late acknowledgement from the adapter.
+    const lookup = options.lookupCommit;
+    if (lookup !== undefined) {
+      try {
+        const receipt = await withinDeadline(
+          () => lookup(attempt, structuredClone(event)),
+          this.#limits.maximumCommitLookupWaitMs,
+          () => null,
+        );
+        if (receipt?.executionId === attempt.executionId &&
+          receipt.turnId === attempt.turnId && receipt.eventIndex === attempt.eventIndex) return;
+      } catch (cause) {
+        throw new UnconfirmedCommitError(attempt, cause);
+      }
+    }
+    throw new UnconfirmedCommitError(attempt);
   }
 
   async #driveEvents(
@@ -1327,15 +1397,7 @@ export class SessionHost {
           }
           continue;
         }
-        try {
-          await options.commit(structuredClone(cloned) as DurableAgentEvent);
-        } catch (error) {
-          throw new SessionHostError(
-            "DURABLE_COMMIT_FAILED",
-            "durable AgentEvent commit failed",
-            { cause: error },
-          );
-        }
+        await this.#commitEvent(cloned, options, eventsObserved);
         if (
           cloned.type === "model_request" ||
           cloned.type === "tool_request" ||
