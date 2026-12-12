@@ -248,6 +248,8 @@ type GCCheckpoint struct {
 	SweepCursor    string
 	BlobEpoch      string
 	BlobCursor     string
+	// DiscoverNext reserves the next single-slot batch for the blob scan.
+	DiscoverNext bool
 }
 
 // GCLease is a fencing token for one collector. A production repository must
