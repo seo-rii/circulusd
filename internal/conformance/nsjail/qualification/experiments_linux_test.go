@@ -35,7 +35,7 @@ func testExperiments(run string) []experimentObservation {
 			return cgroupObservation{Device: 1, Inode: uint64(i + 1), Files: map[string]string{"memory.max": "536870912", "memory.swap.max": "0", "pids.max": "64", "cpu.max": "500000 1000000", "cgroup.procs": "111", "cpu.stat": "usage_usec 100\nnr_throttled 0\nthrottled_usec 0", "memory.events": "oom 0\noom_kill 0", "pids.events": "max 0", "memory.current": "1000000", "pids.current": "12"}}
 		}
 		done := fixture.ExperimentRecord{SchemaVersion: 1, RunID: run, Kind: kind, Phase: "done"}
-		o := experimentObservation{Kind: kind, SandboxID: id.String(), Ready: fixture.ExperimentRecord{SchemaVersion: 1, RunID: run, Kind: kind, Phase: "ready"}, Done: &done, Before: snapshot(), After: snapshot(), Exit: &v1.ProcessResult{ExitCode: 0, FinishedAtUnixMs: 1}, CleanupComplete: true}
+		o := experimentObservation{Kind: kind, SandboxID: id.String(), Ready: fixture.ExperimentRecord{SchemaVersion: 1, RunID: run, Kind: kind, Phase: "ready"}, Done: &done, Before: snapshot(), After: snapshot(), Exit: &v1.ProcessResult{State: v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED, ExitCode: 0, FinishedAtUnixMs: 1}, CleanupComplete: true}
 		switch kind {
 		case "seccomp":
 			o.HostSyscallResult = 123
@@ -48,7 +48,7 @@ func testExperiments(run string) []experimentObservation {
 			o.After.Files["cpu.stat"] = "usage_usec 1500100\nnr_throttled 3\nthrottled_usec 1500000"
 		case "memory":
 			o.Done = nil
-			o.Exit = &v1.ProcessResult{ExitCode: -1, TerminatingSignal: v1.ProcessSignal_PROCESS_SIGNAL_KILL, FinishedAtUnixMs: 1}
+			o.Exit = &v1.ProcessResult{State: v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED, ExitCode: -1, TerminatingSignal: v1.ProcessSignal_PROCESS_SIGNAL_KILL, FinishedAtUnixMs: 1}
 			o.After.Files["memory.events"] = "oom 1\noom_kill 1"
 		case "pids":
 			done.Attempts = 40
@@ -72,6 +72,10 @@ func TestEnforcementNeedsPressureNotJustAppliedLimits(t *testing.T) {
 		{"no CPU pressure", func(o []experimentObservation) { o[1].After = o[1].Before }},
 		{"CPU counter reset", func(o []experimentObservation) {
 			o[1].After.Files["cpu.stat"] = "usage_usec 0\nnr_throttled 3\nthrottled_usec 3"
+		}},
+		{"runner cleanup failed after exit zero", func(o []experimentObservation) {
+			o[1].Exit.State = v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_FAILED
+			o[1].Exit.Failure = v1.ProcessResult_FAILURE_RUNNER
 		}},
 		{"CPU helper did no work", func(o []experimentObservation) { o[1].Done.WorkUnits = 0 }},
 		{"CPU experiment too short", func(o []experimentObservation) { o[1].Done.ElapsedMillis = 2999 }},

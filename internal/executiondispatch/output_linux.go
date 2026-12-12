@@ -71,5 +71,12 @@ func readOutput(events processEvents, limit uint64) (Output, error) {
 	if out.Exit == nil {
 		return Output{}, errors.New("execution dispatch: process stream ended without exit")
 	}
+	// A failed runner or a fenced generation cannot complete the workspace.
+	// Keep the terminal result so the caller knows the process has stopped.
+	// Output limits still deliver the bounded output and truncation flag.
+	if out.Exit.GetState() == v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_FAILED &&
+		out.Exit.GetFailure() != v1.ProcessResult_FAILURE_OUTPUT_LIMIT {
+		return out, errors.New("execution dispatch: sandbox process failed")
+	}
 	return out, nil
 }

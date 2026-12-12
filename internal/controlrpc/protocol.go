@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	descriptorSHA256    = "88a53294b0ba99f97ac4ead053db7a3b6eb79ea2b63378158a35d31d04e3d4e2"
+	descriptorSHA256    = "0838e7344249cae925eb15f0a275a3f12f2af50f38d26be7a7e58a8461fccc20"
 	maximumMessageBytes = 1 << 20
 	handshakeNonceBytes = 32
 	sessionHeader       = "Circulus-Protocol-Session"

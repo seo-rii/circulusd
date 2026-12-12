@@ -5,6 +5,7 @@ package doctoruds
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"slices"
@@ -497,14 +498,14 @@ func testCapabilitiesResponse(name string) *v1.GetCapabilitiesResponse {
 }
 
 func testDescriptorDigest() *v1.Digest {
+	descriptor, err := os.ReadFile("../../api/descriptors/circulus.v1alpha.pb")
+	if err != nil {
+		panic(err)
+	}
+	digest := sha256.Sum256(descriptor)
 	return &v1.Digest{
 		Algorithm: v1.DigestAlgorithm_DIGEST_ALGORITHM_SHA256,
-		Value: []byte{
-			0x88, 0xa5, 0x32, 0x94, 0xb0, 0xba, 0x99, 0xf9,
-			0x7a, 0xc4, 0xea, 0xd0, 0x53, 0xdb, 0x7a, 0x3b,
-			0x6e, 0xb7, 0x9e, 0xa2, 0xb6, 0x33, 0x78, 0x15,
-			0x8a, 0x35, 0xd3, 0x1d, 0x04, 0xe3, 0xd4, 0xe2,
-		},
+		Value:     digest[:],
 	}
 }
 

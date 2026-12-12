@@ -313,18 +313,7 @@ func (stream *ProcessEventStream) Receive() bool {
 		case *v1.ProcessEvent_Resource:
 			valid = event.Resource != nil
 		case *v1.ProcessEvent_Exit:
-			valid = event.Exit != nil && event.Exit.GetFinishedAtUnixMs() != 0
-			if valid {
-				switch event.Exit.GetTerminatingSignal() {
-				case v1.ProcessSignal_PROCESS_SIGNAL_UNSPECIFIED,
-					v1.ProcessSignal_PROCESS_SIGNAL_INTERRUPT,
-					v1.ProcessSignal_PROCESS_SIGNAL_TERMINATE,
-					v1.ProcessSignal_PROCESS_SIGNAL_KILL,
-					v1.ProcessSignal_PROCESS_SIGNAL_HANGUP:
-				default:
-					valid = false
-				}
-			}
+			valid = validProcessResult(event.Exit)
 			stream.terminal = valid
 		case *v1.ProcessEvent_Error:
 			valid = event.Error != nil && event.Error.GetCode() != v1.ErrorCode_ERROR_CODE_UNSPECIFIED &&
@@ -461,6 +450,34 @@ func (client *Client) Cancel(ctx context.Context, message *v1.CancelProcessReque
 	return proto.Clone(response.Msg).(*v1.CancelProcessResponse), nil
 }
 
+// Attach and Wait carry the same terminal observation. Check the category
+// independently of the command's exit code, including failures after exit 0.
+func validProcessResult(result *v1.ProcessResult) bool {
+	if result.GetFinishedAtUnixMs() == 0 ||
+		result.GetOutputTruncated() != (result.GetFailure() == v1.ProcessResult_FAILURE_OUTPUT_LIMIT) ||
+		(result.GetCancelled() && result.GetTimedOut()) {
+		return false
+	}
+	switch result.GetTerminatingSignal() {
+	case v1.ProcessSignal_PROCESS_SIGNAL_UNSPECIFIED,
+		v1.ProcessSignal_PROCESS_SIGNAL_INTERRUPT,
+		v1.ProcessSignal_PROCESS_SIGNAL_TERMINATE,
+		v1.ProcessSignal_PROCESS_SIGNAL_KILL,
+		v1.ProcessSignal_PROCESS_SIGNAL_HANGUP:
+	default:
+		return false
+	}
+	switch result.GetFailure() {
+	case v1.ProcessResult_FAILURE_UNSPECIFIED:
+		return result.GetState() == v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED
+	case v1.ProcessResult_FAILURE_RUNNER, v1.ProcessResult_FAILURE_OUTPUT_LIMIT, v1.ProcessResult_FAILURE_FENCED:
+		return result.GetState() == v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_FAILED &&
+			!result.GetCancelled() && !result.GetTimedOut()
+	default:
+		return false
+	}
+}
+
 func (client *Client) Wait(ctx context.Context, message *v1.WaitProcessRequest) (*v1.WaitProcessResponse, error) {
 	prepared, requestID, err := prepareRequest(ctx, message)
 	if err != nil {
@@ -476,8 +493,7 @@ func (client *Client) Wait(ctx context.Context, message *v1.WaitProcessRequest) 
 		return nil, err
 	}
 	if response == nil || response.Msg == nil || validateResponse(response.Msg, response.Msg.GetMeta(), requestID) != nil ||
-		(response.Msg.GetState() != v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED &&
-			response.Msg.GetState() != v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_FAILED) || response.Msg.GetResult() == nil {
+		!validProcessResult(response.Msg.GetResult()) || response.Msg.GetState() != response.Msg.GetResult().GetState() {
 		return nil, connect.NewError(connect.CodeDataLoss, errors.New("wait response failed protocol validation"))
 	}
 	return proto.Clone(response.Msg).(*v1.WaitProcessResponse), nil

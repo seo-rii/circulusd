@@ -110,7 +110,7 @@ exit 7`
 			t.Fatal("guest exceeded qualification output budget")
 		}
 		if exit := event.GetExit(); exit != nil {
-			if exit.GetExitCode() != 7 || exit.GetCancelled() || exit.GetTimedOut() || stdout.String() != "kata-stdout" || stderr.String() != "kata-stderr" {
+			if exit.GetState() != v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED || exit.GetExitCode() != 7 || exit.GetCancelled() || exit.GetTimedOut() || stdout.String() != "kata-stdout" || stderr.String() != "kata-stderr" {
 				t.Fatalf("Kata guest checks failed (exit %d)", exit.GetExitCode())
 			}
 			return

@@ -1007,15 +1007,11 @@ func (handler *rpcHandler) Wait(ctx context.Context, request *connect.Request[v1
 		if waitError != nil {
 			return nil, redactedError(waitError)
 		}
-		state := v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED
-		if result.Reason == sandboxd.ExitReasonFailed || result.Reason == sandboxd.ExitReasonOutputLimit || result.Reason == sandboxd.ExitReasonFenced {
-			state = v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_FAILED
-		}
 		processResult, resultError := wireProcessResult(result)
 		if resultError != nil {
 			return nil, connect.NewError(connect.CodeInternal, resultError)
 		}
-		return &v1.WaitProcessResponse{State: state, Result: processResult}, nil
+		return &v1.WaitProcessResponse{State: processResult.GetState(), Result: processResult}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -1033,20 +1029,28 @@ func wireProcessResult(result sandboxd.ProcessResult) (*v1.ProcessResult, error)
 		return nil, errors.New("process result is outside the wire representation")
 	}
 	processResult := &v1.ProcessResult{
+		State:            v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED,
 		ExitCode:         int32(result.ExitCode),
 		FinishedAtUnixMs: uint64(result.FinishedAt.UnixMilli()),
 	}
 	switch result.Reason {
-	case sandboxd.ExitReasonExited, sandboxd.ExitReasonFailed, sandboxd.ExitReasonSignaled:
+	case sandboxd.ExitReasonExited, sandboxd.ExitReasonSignaled:
+	case sandboxd.ExitReasonFailed:
+		processResult.Failure = v1.ProcessResult_FAILURE_RUNNER
 	case sandboxd.ExitReasonCanceled:
 		processResult.Cancelled = true
 	case sandboxd.ExitReasonDeadline:
 		processResult.TimedOut = true
 	case sandboxd.ExitReasonOutputLimit:
 		processResult.OutputTruncated = true
+		processResult.Failure = v1.ProcessResult_FAILURE_OUTPUT_LIMIT
 	case sandboxd.ExitReasonFenced:
+		processResult.Failure = v1.ProcessResult_FAILURE_FENCED
 	default:
 		return nil, errors.New("process result reason is invalid")
+	}
+	if processResult.Failure != v1.ProcessResult_FAILURE_UNSPECIFIED {
+		processResult.State = v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_FAILED
 	}
 	switch result.Signal {
 	case "", sandboxd.SignalCancel:

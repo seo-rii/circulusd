@@ -218,7 +218,7 @@ func (s *liveQualificationSession) collect(ctx context.Context, handle *v1.Proce
 				return nil, errors.New("qualification helper emitted an error")
 			}
 		case *v1.ProcessEvent_Exit:
-			if e.Exit.GetExitCode() != 0 || e.Exit.GetCancelled() || e.Exit.GetTimedOut() || e.Exit.GetOutputTruncated() || e.Exit.GetTerminatingSignal() != v1.ProcessSignal_PROCESS_SIGNAL_UNSPECIFIED {
+			if e.Exit.GetState() != v1.ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_EXITED || e.Exit.GetExitCode() != 0 || e.Exit.GetCancelled() || e.Exit.GetTimedOut() || e.Exit.GetOutputTruncated() || e.Exit.GetTerminatingSignal() != v1.ProcessSignal_PROCESS_SIGNAL_UNSPECIFIED {
 				return nil, errors.New("qualification helper did not exit successfully")
 			}
 			return out, nil

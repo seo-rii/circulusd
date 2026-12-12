@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -148,6 +149,38 @@ func TestSharedSandboxClientRunsHarnessSpawnStdinAndOrderedEvents(t *testing.T) 
 	}
 	if fixture.runner.StartCount() != 1 {
 		t.Fatal("harness repeated spawn")
+	}
+}
+
+func TestRunnerFailureAfterZeroExitIsNotReplayable(t *testing.T) {
+	fixture := newHarnessTransport(t)
+	client := fixture.client(t)
+	if err := client.handshake(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	executor := newExecutor(client, fixture.inst, "nsjail", fixture.environment)
+	finished := make(chan error, 1)
+	go func() {
+		_, err := executor.run(t.Context(), runRequest{SessionID: "session-harness", TurnID: "turn-harness",
+			ToolCallID: "call-1", Code: "pass", ReplayPolicy: "never", TimeoutMs: 5000})
+		finished <- err
+	}()
+	select {
+	case process := <-fixture.runner.Started():
+		process.Complete(sandboxd.RunResult{ExitCode: 0, Error: "cleanup failed"})
+	case err := <-finished:
+		t.Fatalf("harness returned before spawning: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("harness did not start")
+	}
+	select {
+	case err := <-finished:
+		var spawned *spawnedError
+		if !errors.As(err, &spawned) {
+			t.Fatalf("expected a failure after spawn, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("harness did not report the failure")
 	}
 }
 

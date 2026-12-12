@@ -85,6 +85,21 @@ The JSON Schemas are:
 Go code also uses messages from all four files directly, for example
 `AgentCheckpoint` from `session.proto`.
 
+## Terminal process results
+
+`SandboxProcessService.Attach` sends the same `ProcessResult` in its exit
+event that `Wait` returns in its response. This also applies when replaying
+the exit after a disconnect. `Wait.state` equals `result.state`.
+
+Check the state before interpreting the command exit code. `EXITED` includes
+normal nonzero exits, signals, cancellations and timeouts. `FAILED` carries
+a failure category for runner failures, output limits or fencing. A runner
+can fail during cleanup after the command has already exited with code zero.
+The service keeps raw runner diagnostics local.
+
+Regenerate the descriptor and update both peers together when changing
+this contract.
+
 ## Descriptor digest
 
 The SHA-256 in `descriptors/circulus.v1alpha.pb.sha256` is also hard-coded in
@@ -97,6 +112,8 @@ these files:
 
 Peers reject a handshake whose descriptor digest differs. `generate.sh` does
 not update these copies, so update them by hand after the descriptor changes.
+Refresh the descriptor-dependent fixture in
+`internal/sandboxrpc/protocol_vectors_test.go` at the same time.
 
 ## Check and regenerate
 
