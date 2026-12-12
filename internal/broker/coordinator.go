@@ -586,7 +586,7 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 			return decision, nil
 		}
 		preparation := effect.PreparationPermit
-		if !request.Now.Before(preparation.Deadline) {
+		if preparation == nil || !request.Now.Before(preparation.Deadline) {
 			if request.Deadline.IsZero() || !request.Now.Before(request.Deadline) || !request.Now.Before(request.Authority.ExpiresAt) || request.Deadline.After(request.Authority.ExpiresAt) {
 				return RecoveryDecision{}, ErrAdmissionExpired
 			}
@@ -596,12 +596,12 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 			renewed, err := coordinator.store.PrepareRetry(ctx, PrepareRetryCommand{Snapshot: snapshot, Key: key,
 				OperationKey: request.OperationKey + ":prepare", OperationDigest: request.OperationDigest, Now: request.Now, Deadline: request.Deadline})
 			if err != nil {
-				return RecoveryDecision{}, fmt.Errorf("renew expired effect preparation: %w", err)
+				return RecoveryDecision{}, fmt.Errorf("renew effect preparation: %w", err)
 			}
 			// The owner may shorten the caller's admission deadline using its
 			// trusted preparation TTL. It may never extend it or return an old,
 			// expired proof from an earlier renewal receipt.
-			if renewed.EffectKey != key || renewed.Opaque == "" || renewed.Opaque == preparation.Opaque || !renewed.Durable ||
+			if renewed.EffectKey != key || renewed.Opaque == "" || (preparation != nil && renewed.Opaque == preparation.Opaque) || !renewed.Durable ||
 				renewed.EventSequence != snapshot.EventSequence+1 || renewed.TenantID != snapshot.TenantID || renewed.WorkspaceID != snapshot.WorkspaceID ||
 				renewed.UserID != snapshot.UserID || renewed.Service != effect.Service || renewed.Operation != effect.Operation ||
 				renewed.ParentOperationID != effect.ParentOperationID || renewed.ParentOperation != effect.ParentOperation || renewed.Ordinal != effect.Ordinal ||
@@ -958,9 +958,26 @@ func (coordinator *Coordinator) readAndFenceEffect(ctx context.Context, authorit
 	if !validReplayPolicy(effect.ReplayPolicy) {
 		return TurnSnapshot{}, nil, EffectKey{}, ErrInvalidRequest
 	}
+	key := EffectKey{SessionID: snapshot.SessionID, TurnID: snapshot.TurnID, EffectID: effect.EffectID, InvocationID: effect.InvocationID, RequestDigest: effect.RequestDigest}
 	switch effect.State {
 	case EffectPrepared:
-		if effect.DispatchAttempt != 0 || effect.LastDispatch != nil || effect.ExternalCommitID != (identity.ID{}) || effect.ResultRef != (identity.ID{}) || effect.Settlement != nil || effect.PreparationPermit == nil || effect.PreparationPermit.EffectKey != (EffectKey{SessionID: snapshot.SessionID, TurnID: snapshot.TurnID, EffectID: effect.EffectID, InvocationID: effect.InvocationID, RequestDigest: effect.RequestDigest}) || effect.PreparationPermit.Opaque == "" || effect.PreparationPermit.TenantID != snapshot.TenantID || effect.PreparationPermit.WorkspaceID != snapshot.WorkspaceID || effect.PreparationPermit.UserID != snapshot.UserID || effect.PreparationPermit.Service != effect.Service || effect.PreparationPermit.Operation != effect.Operation || effect.PreparationPermit.ParentOperationID != effect.ParentOperationID || effect.PreparationPermit.ParentOperation != effect.ParentOperation || effect.PreparationPermit.Ordinal != effect.Ordinal || effect.PreparationPermit.ReplayPolicy != effect.ReplayPolicy || effect.PreparationPermit.Generations != effect.Generations || effect.PreparationPermit.DispatchAttempt != 1 || effect.PreparationPermit.Deadline.IsZero() || effect.PreparationPermit.EventSequence == 0 || !effect.PreparationPermit.Durable {
+		if effect.DispatchAttempt != 0 || effect.LastDispatch != nil || effect.ExternalCommitID != (identity.ID{}) || effect.ResultRef != (identity.ID{}) || effect.Settlement != nil {
+			return TurnSnapshot{}, nil, EffectKey{}, ErrInvalidRequest
+		}
+		// A generation rotation clears the initial reservation. Only recovery
+		// may replace it, using the current snapshot in PrepareRetry.
+		p := effect.PreparationPermit
+		if p == nil {
+			if newAdmission {
+				return TurnSnapshot{}, nil, EffectKey{}, ErrInvalidEffectState
+			}
+			break
+		}
+		if p.EffectKey != key || p.Opaque == "" || p.TenantID != snapshot.TenantID || p.WorkspaceID != snapshot.WorkspaceID ||
+			p.UserID != snapshot.UserID || p.Service != effect.Service || p.Operation != effect.Operation ||
+			p.ParentOperationID != effect.ParentOperationID || p.ParentOperation != effect.ParentOperation || p.Ordinal != effect.Ordinal ||
+			p.ReplayPolicy != effect.ReplayPolicy || p.Generations != effect.Generations || p.DispatchAttempt != 1 ||
+			p.Deadline.IsZero() || p.EventSequence == 0 || !p.Durable {
 			return TurnSnapshot{}, nil, EffectKey{}, ErrInvalidRequest
 		}
 	case EffectDispatched:
@@ -988,14 +1005,19 @@ func (coordinator *Coordinator) readAndFenceEffect(ctx context.Context, authorit
 	if effect.EffectID != effectID || effect.InvocationID != invocationID || effect.RequestDigest != requestDigest {
 		return TurnSnapshot{}, nil, EffectKey{}, ErrFenceMismatch
 	}
-	if effect.Generations != snapshot.Generations {
-		return TurnSnapshot{}, nil, EffectKey{}, ErrStaleGeneration
+	// validateTurn fenced the caller against the current owner. The last
+	// dispatch is immutable evidence for reconciliation, never a new admission.
+	if recorded, current := effect.Generations, snapshot.Generations; recorded != current {
+		if newAdmission || effect.LastDispatch == nil || recorded.TurnLease == 0 ||
+			recorded.TurnLease > current.TurnLease || recorded.Placement > current.Placement ||
+			recorded.Sandbox > current.Sandbox || recorded.Authorization > current.Authorization {
+			return TurnSnapshot{}, nil, EffectKey{}, ErrStaleGeneration
+		}
 	}
-	key := EffectKey{SessionID: snapshot.SessionID, TurnID: snapshot.TurnID, EffectID: effectID, InvocationID: invocationID, RequestDigest: requestDigest}
 	if effect.LastDispatch != nil && effect.LastDispatch.Start != nil {
 		start := effect.LastDispatch.Start
 		if start.Opaque == "" || !start.Durable || start.EventSequence == 0 || start.EventSequence > snapshot.EventSequence ||
-			start.CommandDigest == (Digest{}) || validateDispatchPermitAgainstSnapshot(snapshot, effect, key, start.Dispatch) != nil {
+			start.CommandDigest == (Digest{}) || validateRecordedDispatch(snapshot, effect, key, start.Dispatch) != nil {
 			return TurnSnapshot{}, nil, EffectKey{}, ErrInvalidRequest
 		}
 	}
@@ -1003,11 +1025,18 @@ func (coordinator *Coordinator) readAndFenceEffect(ctx context.Context, authorit
 }
 
 func validateDispatchPermitAgainstSnapshot(snapshot TurnSnapshot, effect *EffectSnapshot, key EffectKey, permit DispatchPermit) error {
+	if permit.Generations != snapshot.Generations {
+		return ErrStaleGeneration
+	}
+	return validateRecordedDispatch(snapshot, effect, key, permit)
+}
+
+func validateRecordedDispatch(snapshot TurnSnapshot, effect *EffectSnapshot, key EffectKey, permit DispatchPermit) error {
 	if effect == nil || effect.LastDispatch == nil || !permit.Durable || permit.Opaque == "" || permit.EventSequence == 0 ||
 		permit.EffectKey != key || permit.TenantID != snapshot.TenantID || permit.WorkspaceID != snapshot.WorkspaceID ||
 		permit.UserID != snapshot.UserID || permit.Service != effect.Service || permit.Operation != effect.Operation ||
 		permit.ParentOperationID != effect.ParentOperationID || permit.ParentOperation != effect.ParentOperation || permit.Ordinal != effect.Ordinal ||
-		permit.ReplayPolicy != effect.ReplayPolicy || permit.Generations != snapshot.Generations ||
+		permit.ReplayPolicy != effect.ReplayPolicy || permit.Generations != effect.LastDispatch.Generations ||
 		permit.DispatchAttempt != effect.DispatchAttempt || permit.DispatchAttempt != effect.LastDispatch.DispatchAttempt ||
 		permit.ProviderRequestID != effect.LastDispatch.ProviderRequestID ||
 		permit.ProviderRouteDigest != effect.LastDispatch.ProviderRouteDigest || !permit.Deadline.Equal(effect.LastDispatch.Deadline) {
