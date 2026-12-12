@@ -871,7 +871,7 @@ describe("workspace adversarial contracts", () => {
   });
 
   it("rotates authority-bearing workspace state and command schemas", () => {
-    expect(WORKSPACE_STATE_SCHEMA_VERSION).toBe(4);
+    expect(WORKSPACE_STATE_SCHEMA_VERSION).toBe(5);
     expect(WORKSPACE_COMMAND_SCHEMA_VERSION).toBe(3);
     const legacy = createWorkspaceState({
       workspaceId: "workspace-legacy-schema",

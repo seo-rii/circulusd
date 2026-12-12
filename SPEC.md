@@ -17,7 +17,7 @@ v0.3.2는 v0.3.1 이후 구현에 머지된 동작을 본문에 반영하는 개
 - Model/MCP Gateway native aggregate의 settled invocation 보존 기간과 정리 규칙을 정의하고, Model quota를 outstanding reservation 상한으로 명시 (§27.8, §28.4)
 - turn lease를 activation 시 발급하고 TTL(최대 5분) 단위로 activation + `maxTurnWallClock`(기본 2시간)까지 갱신. queued turn 취소와 abort 요청·종결 broker 연산을 정의하고 §45 예시의 `turnAuthorityTtl`을 5분 상한에 맞춤 (§15.3, §29.7, §34, §34.1, §34.4, §35.7, §45)
 - state-app Audit cell의 서명 checkpoint, prefix prune, `audit.status`, append headroom과 고정된 checkpoint signer key (§36.12, §48.4)
-- Workspace hot revision window(16개)를 retained snapshot 집합으로 정하고, window 밖 record를 인증된 cell별 archive로 옮기는 규칙 (§16.4, §18.3)
+- Workspace의 최근 revision과 읽기용으로 고정된 snapshot을 유지하고 오래된 record를 cell별 인증 archive로 옮기는 규칙 (§16.4, §18.3)
 
 ### v0.3.1 주요 변경점
 
@@ -1768,7 +1768,7 @@ GC는 단순한 reference count에만 의존하지 않고 mark-and-sweep를 지�
 mark root:
 
 - active/candidate/previous Runtime Revision
-- Workspace current revision과 retained snapshot(hot revision window, §18.3)
+- Workspace의 최근 revision과 읽기용으로 고정된 snapshot(§18.3)
 - live artifact reference와 settle된 effect의 `resultRef`
 - 아직 정산되지 않은 blob upload reservation
 - 완료되지 않은 protection permit(아래)
@@ -1787,8 +1787,7 @@ sweep 대상:
 
 GC는 active revision이나 in-flight workspace commit이 참조하는 object를 삭제해서는 안 된다.
 
-Workspace의 retained snapshot 집합은 Workspace DO hot state의 revision window(현재 revision을 포함한 최근 최대 16개이며 크기 한도로 더 적을 수 있다, §18.3)다. window 밖으로 archive된 revision은 mark root가 아니므로 그 object는 GC될 수 있고, 그 revision의 materialization은 `FAILED_PRECONDITION`으로 거부한다. live materialization ticket이 고정한 revision은 archive하지 않는다.
-Workspace의 retained snapshot 집합은 Workspace DO hot state의 revision window(현재 revision을 포함한 최근 16개, §18.3)다. window 밖으로 archive된 revision은 mark root가 아니므로 그 object는 GC될 수 있고, 그 revision의 materialization은 `FAILED_PRECONDITION`으로 거부한다. live materialization ticket이 고정한 revision은 archive하지 않는다. 단 read-only ticket은 현재 revision을 포함한 최근 32개 revision에서만 발급하며, 그보다 오래된 revision의 read-only ticket은 mutation마다 회수한다(§18.3).
+Workspace의 retained snapshot 집합은 현재 revision을 포함하는 연속 구간과 `pinnedSnapshots`의 합집합이다(§18.3). GC는 두 집합의 root와 그 root가 참조하는 객체 전체를 보존한다. 고정된 snapshot의 객체 목록은 인증된 archive에서 같은 `invocationId`의 ledger를 읽고 revision, root digest와 protection proof를 검증해 복원한다. 최초 revision 0은 root 자체만 참조한다. 참조가 누락되거나 일치하지 않으면 해당 mark를 완료로 처리할 수 없다.
 
 생성 시각 기반 grace만으로는 이 요구를 충족할 수 없다. 오래되어 현재 참조가 없는 blob을 동시에 진행 중인 Workspace commit이 dedup으로 다시 참조하면, grace는 그 blob을 보호하지 못한다. 따라서 GC는 다음 guard 모델을 사용한다([ADR-007]).
 
@@ -2216,20 +2215,21 @@ Workspace DO hot state는 command마다 decode·검증하는 하나의 host reco
 
 | Hot record | Window | 비고 |
 |---|---|---|
-| revision | 최대 16개(현재 revision 포함), 그리고 ledger record를 포함해 canonical CBOR 48,000 item·2 MiB 이하 | retained snapshot 집합(§16.4). committed invocation의 ledger record는 그 revision과 함께 archive된다. live materialization ticket이 고정한 revision은 archive하지 않는다. revision은 root closure 전체와 object별 protection proof를 담으므로 개수만으로는 hot record 한도를 지킬 수 없다. 크기 한도를 넘으면 가장 오래된 revision부터 archive하며 현재 revision은 항상 hot에 남는다 |
-| revision | 16개(현재 revision 포함) | retained snapshot 집합(§16.4). committed invocation의 ledger record는 그 revision과 함께 archive된다. live materialization ticket이 고정한 revision은 archive하지 않는다(read-only ticket은 최근 32개 revision 안에서만 고정한다) |
+| revision | 현재 revision을 포함해 최대 16개, ledger record와 합쳐 canonical CBOR 48,000 item·2 MiB 이하 | 크기나 개수 한도를 넘으면 가장 오래된 revision부터 해당 invocation의 ledger와 함께 archive로 옮긴다. 현재 revision은 항상 남긴다. |
+| `pinnedSnapshots` | 최근 32개 revision 중 연속 구간 밖에서 읽기용 ticket이 고정한 revision당 한 항목 | hot state에 revision, root digest, commit한 invocation ID를 남긴다. revision 0의 invocation ID는 null이다. |
 | commit 없이 종결된 invocation | 32개 | released, expired, canceled, timed out, admission expired, fail policy conflict receipt만 있는 invocation. active·queued invocation은 archive하지 않는다 |
 | 예약된 lease ID | 64개 | active lease와 queue가 참조하지 않는 ID |
 | 예약된 materialization ticket ID | 64개 | live ticket이 참조하지 않는 ID |
 
 - archive된 invocation도 commit replay, ledger 조회, 복구(§18.4)에 hot record와 같이 응답한다. archive된 lease, ticket, commit ID의 재사용은 계속 거부한다.
 - commit되지 않은 archive invocation은 다음 attempt에서 hot state로 돌아온다.
-- active lease, 대기 중인 waiter, live ticket이 고정한 snapshot은 hot에 남는다. 만료된 read-only ticket은 mutation마다 trusted 시각 기준으로 제거한다.
+- active lease와 대기 중인 waiter는 hot state에 남는다. 쓰기용 ticket은 현재 lease의 base revision만 참조한다.
+- 읽기용 ticket이 고정한 revision이 연속 구간을 벗어날 때 같은 트랜잭션에서 `pinnedSnapshots`에 참조를 추가한다. mutation마다 trusted 시각 기준으로 만료된 ticket을 제거하고 마지막 ticket이 사라진 참조를 해제한다. archive의 ledger와 ID 예약은 유지한다.
 - read-only ticket은 현재 revision을 포함한 최근 32개 revision에만 발급하고, revision이 그 범위를 벗어나면 mutation이 그 ticket을 회수한다. `workspace.read`만 가진 principal이 오래된 revision을 고정해 hot window를 키우거나 writer를 막을 수 없게 하기 위해서다. 회수된 ticket ID는 재사용할 수 없다.
 - live read-only ticket은 workspace당 최대 32개다. 그 이상은 하나가 만료될 때까지 `RESOURCE_EXHAUSTED`로 거부한다.
-- hot window 밖 revision은 materialize할 수 없다(`FAILED_PRECONDITION`).
+- 연속 구간 밖 revision은 유효한 ticket이 고정 중인 snapshot에 한해 읽기 전용으로 materialize할 수 있다. 마지막 ticket이 만료되면 참조를 정리하기 전에도 새 발급을 거부한다(`FAILED_PRECONDITION`).
 - commit 하나의 revision과 ledger record는 revision 크기 한도의 절반(24,000 item, 1 MiB)을 넘을 수 없다. 넘는 commit은 state를 바꾸지 않고 `RESOURCE_EXHAUSTED`로 거부한다. 따라서 window에는 현재 revision과 그 parent가 항상 들어간다.
-- 한 command의 archive index 삽입은 최대 16개다. 그보다 큰 backlog(예: schema migration 직후)는 이후 command가 차례로 비운다. state schema 4는 schema 3 state를 migrate한다.
+- 한 command의 archive index 삽입은 최대 16개다. 그보다 큰 backlog(예: schema migration 직후)는 이후 command가 차례로 비운다. state schema 5는 schema 3과 4의 기존 revision 구간을 유지하고 빈 `pinnedSnapshots`로 시작한다. schema 4의 archive anchor를 보존하며 schema 3은 빈 archive로 시작한다.
 
 ### 18.4 Cross-DO crash recovery
 
@@ -6819,7 +6819,7 @@ turn.completed
 - overlayfs diff를 지원하는 구성에서 overlay mutation set과 full-scan diff 결과가 동일하다.
 - write lease 대기열은 strict FIFO이며 queue token을 가진 재시도는 원래 위치를 유지한다(§18.1).
 - write lease 갱신은 다음 `renewalSequence`만 받고 `maximumHoldDeadline`을 넘지 못한다. 만료 뒤의 갱신과 commit은 실패한다(§18.1).
-- hot revision window 밖 revision의 materialization은 `FAILED_PRECONDITION`으로 거부되고, archive된 invocation은 commit replay와 ledger 조회에 hot record와 같이 응답한다(§18.3).
+- 오래된 revision이 읽기용으로 고정되어도 새 commit은 진행된다. 재시작 후 고정된 snapshot은 읽을 수 있고 GC가 그 객체를 보존한다. 연속 구간 밖에서 고정이 해제된 revision의 materialization은 `FAILED_PRECONDITION`으로 거부한다. archive된 invocation의 commit replay와 ledger 조회 결과는 유지된다(§18.3).
 - `deleting` 또는 `deleted` object의 protection은 `OBJECT_DELETING`으로 실패하고, 그 object를 참조하는 revision은 commit되지 않는다(§16.4.2).
 - 한 GC epoch에서만 mark되지 않은 object는 삭제되지 않으며, protection이 먼저 성공한 object의 deletion CAS는 실패한다(§16.4.3).
 

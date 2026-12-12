@@ -181,7 +181,7 @@ async function committedWorkspace() {
 
 describe("workspace effect operation identity", () => {
   it("rotates state and command schemas and fails closed on v2 shapes", async () => {
-    expect(WORKSPACE_STATE_SCHEMA_VERSION).toBe(4);
+    expect(WORKSPACE_STATE_SCHEMA_VERSION).toBe(5);
     expect(WORKSPACE_COMMAND_SCHEMA_VERSION).toBe(3);
 
     const initial = createWorkspaceState({
@@ -189,7 +189,7 @@ describe("workspace effect operation identity", () => {
       tenantId: "tenant-1",
       initialRootDigest: digest("0"),
     });
-    expect(initial.schemaVersion).toBe(4);
+    expect(initial.schemaVersion).toBe(5);
 
     const legacyAuthority = structuredClone(authority("legacy-command")) as Record<
       string,

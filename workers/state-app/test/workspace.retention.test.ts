@@ -10,6 +10,7 @@ import {
 
 import type { TransactionalStoragePort, TransactionPort } from "../src/host/contracts.ts";
 import { WorkspaceCell, workspaceCellName } from "../src/host/index.ts";
+import { WorkspaceArchive } from "../src/host/workspace-archive.ts";
 import { HOST_RPC_CONTRACTS, type HostRpcOperation, type HostRpcResponse } from "../src/host/rpc.ts";
 import {
   ChunkedAggregateStorage,
@@ -24,7 +25,9 @@ import {
   createWorkspaceState,
   lookupWorkspaceInvocation,
   migrateWorkspaceState,
+  retainedWorkspaceObjectDigests,
   type WorkspaceAggregateState,
+  type WorkspaceArchivedInvocation,
   type WorkspaceAuthoritySnapshot,
   type WorkspaceCommand,
   type WorkspaceCommandOutcome,
@@ -163,11 +166,12 @@ async function workspaceHost() {
     equals: (other: unknown) => String(other) === name,
   });
   const cellId = physicalId(workspaceCellName("tenant-1", "workspace-1"));
-  const cell = new WorkspaceCell(
+  const openCell = () => new WorkspaceCell(
     { storage, id: cellId } as never,
     { WORKSPACE_CELL: { idFromName: physicalId } } as never,
     () => now,
   );
+  let cell = openCell();
   result(await cell.initializeWorkspace(envelope("workspace.initialize", {
     workspaceId: "workspace-1",
     tenantId: "tenant-1",
@@ -296,7 +300,8 @@ async function workspaceHost() {
   const readOnlyCycle = (index: number, ticketTtlMs = 1) =>
     execute(readOnlyCommand(index, ticketTtlMs));
   return {
-    cell,
+    get cell() { return cell; },
+    restart() { cell = openCell(); },
     storage,
     execute,
     acquireCommand,
@@ -420,6 +425,102 @@ describe("Workspace hot-state retention", () => {
     expect((await host.readState()).revisions).toHaveLength(WORKSPACE_HOT_RETENTION.revisions);
   }, 600_000);
 
+  it("keeps writing large closures while an old read snapshot stays pinned across restarts", async () => {
+    const host = await workspaceHost();
+    const first = await host.commitCycle(1, 450);
+    const read = host.readOnlyCommand(1, 1_000, 1);
+    const issued = await host.execute(read);
+    for (let index = 2; index <= 16; index += 1) {
+      await host.commitCycle(index, 450);
+      if (index === 10) host.restart();
+    }
+    const state = await host.readState();
+    assertWithinHostRecordLimits(state);
+    expect(state.revision).toBe(16);
+    expect(state.revisions[0]!.revision).toBeGreaterThan(2);
+    expect(state.pinnedSnapshots).toEqual([{ revision: 1, rootDigest: rootDigest(1), invocationId: "invocation-1" }]);
+    expect(state.invocationLedger.some((entry) => entry.invocationId === "invocation-1")).toBe(false);
+    host.restart();
+    expect(await host.execute(read)).toMatchObject({ outcome: issued.outcome, replayed: true });
+    expect((await host.replay(first.command)).outcome).toEqual(first.committed.outcome);
+    expect((await host.lookup("invocation-1"))?.referencedObjectDigests).toHaveLength(450);
+    await expectCode(host.execute(host.readOnlyCommand(2, FAR, 2)), "FAILED_PRECONDITION");
+    await host.execute(host.readOnlyCommand(3, 2_000, 1));
+    host.advance(1_000);
+    await host.execute({ kind: "reconcile_write_queue" });
+    expect((await host.readState()).pinnedSnapshots).toEqual(state.pinnedSnapshots);
+    host.advance(1_000);
+    await expectCode(host.execute(host.readOnlyCommand(4, FAR, 1)), "FAILED_PRECONDITION");
+    await host.execute({ kind: "reconcile_write_queue" });
+    expect((await host.readState()).pinnedSnapshots).toEqual([]);
+    await expectCode(host.execute(read), "ALREADY_EXISTS");
+    expect((await host.lookup("invocation-1"))?.result.revision).toBe(1);
+  }, 600_000);
+
+  it("marks both genesis and archived closures, and rejects incomplete or inconsistent pins", async () => {
+    const host = await workspaceHost();
+    await host.execute(host.readOnlyCommand(0, FAR, 0));
+    await host.commitCycle(1, 2);
+    await host.execute(host.readOnlyCommand(1, FAR, 1));
+    for (let index = 2; index <= 18; index += 1) await host.commitCycle(index);
+    const state = await host.readState();
+    expect(state.pinnedSnapshots.map((pin) => pin.revision)).toEqual([0, 1]);
+    const marks = (snapshot: WorkspaceAggregateState) => host.storage.transaction((transaction) =>
+      retainedWorkspaceObjectDigests(snapshot, new WorkspaceArchive(transaction, state.archive)));
+    const retained = await marks(state);
+    expect(retained.has(rootDigest(0))).toBe(true);
+    expect(retained.has(rootDigest(1))).toBe(true);
+    expect(retained.has(rootDigest(1_000_001))).toBe(true);
+    expect(retained.has(rootDigest(2))).toBe(false);
+    expect(retained.has(rootDigest(18))).toBe(true);
+    expect(await host.execute(host.readOnlyCommand(0, FAR, 0))).toMatchObject({ replayed: true });
+    const pin = state.pinnedSnapshots[1]!;
+    // A valid index entry alone does not prove all objects are protected.
+    class IncompleteArchive extends WorkspaceArchive {
+      override async get(key: string) {
+        const entry = await super.get(key);
+        if (entry?.kind !== "row") return entry;
+        const row = entry.value as WorkspaceArchivedInvocation;
+        return { ...entry, value: { ...row, ledger: { ...row.ledger, protectionProofs: [] } } };
+      }
+    }
+    await expectCode(host.storage.transaction((transaction) =>
+      retainedWorkspaceObjectDigests(state, new IncompleteArchive(transaction, state.archive))), "FAILED_PRECONDITION");
+    for (const invocationId of ["invocation-2", "missing"]) {
+      const inconsistent = structuredClone(state);
+      inconsistent.pinnedSnapshots[1] = { ...pin, invocationId };
+      await expectCode(marks(inconsistent), "FAILED_PRECONDITION");
+    }
+    for (const invalid of [
+      { ...state, pinnedSnapshots: [] },
+      { ...state, pinnedSnapshots: [...state.pinnedSnapshots, { ...pin }] },
+      { ...state, materializationTickets: [] },
+      { ...state, pinnedSnapshots: [state.pinnedSnapshots[0]!, { ...pin, rootDigest: rootDigest(2) }] },
+    ]) {
+      expect(() => assertWorkspaceInvariants(invalid))
+        .toThrowError(expect.objectContaining({ code: "FAILED_PRECONDITION" }));
+    }
+  }, 120_000);
+
+  it("migrates a schema-4 archive without losing the old anchor or the active reader", async () => {
+    const host = await workspaceHost();
+    for (let index = 1; index <= 17; index += 1) await host.commitCycle(index);
+    const reader = host.readOnlyCommand(1, FAR, 2);
+    await host.execute(reader);
+    const before = await host.readState();
+    expect(before.archive.size).toBeGreaterThan(0);
+    const legacy = { ...before, schemaVersion: 4 } as Record<string, unknown>;
+    expect(() => migrateWorkspaceState(legacy)).toThrowError(expect.objectContaining({ code: "FAILED_PRECONDITION" }));
+    Reflect.deleteProperty(legacy, "pinnedSnapshots");
+    await host.overwriteStoredState(legacy);
+    host.restart();
+    expect(await host.readState()).toEqual(before);
+    await host.commitCycle(18);
+    expect((await host.readState()).pinnedSnapshots.map((pin) => pin.revision)).toEqual([2]);
+    expect(await host.execute(reader)).toMatchObject({ replayed: true });
+    expect((await host.lookup("invocation-1"))?.result.revision).toBe(1);
+  }, 120_000);
+
   it("refuses a root closure that one revision cannot hold and stays usable", async () => {
     const host = await workspaceHost();
     await host.commitCycle(1);
@@ -529,7 +630,7 @@ describe("Workspace hot-state retention", () => {
       })),
       "ALREADY_EXISTS",
     );
-    // An archived revision is outside the retained snapshot window.
+    // No read-only ticket pins this archived revision.
     await expectCode(host.execute(host.readOnlyCommand(9_000, 60_000, 1)), "FAILED_PRECONDITION");
   }, 120_000);
 
@@ -570,7 +671,7 @@ describe("Workspace hot-state retention", () => {
     await host.commitLease(lease, "ticket-new", 50_000);
   }, 120_000);
 
-  it("never archives the active lease, queued waiters or pinned snapshots", async () => {
+  it("keeps the active lease, queued waiters and pinned snapshots usable during compaction", async () => {
     const host = await workspaceHost();
     await host.commitCycle(1);
     // A long-lived read-only ticket pins revision 1 (within pinnedRevisions).
@@ -579,9 +680,10 @@ describe("Workspace hot-state retention", () => {
       await host.commitCycle(index);
     }
     let state = await host.readState();
-    expect(state.revisions[0]?.revision).toBe(1);
-    expect(state.revisions.length).toBeGreaterThan(WORKSPACE_HOT_RETENTION.revisions);
-    expect(state.invocationLedger.some((record) => record.invocationId === "invocation-1")).toBe(true);
+    expect(state.pinnedSnapshots.map((pin) => pin.revision)).toEqual([1]);
+    expect(state.revisions).toHaveLength(WORKSPACE_HOT_RETENTION.revisions);
+    expect(state.invocationLedger.some((record) => record.invocationId === "invocation-1")).toBe(false);
+    expect((await host.lookup("invocation-1"))?.result.revision).toBe(1);
     // The pinned ticket still replays.
     expect(await host.execute({ ...host.readOnlyCommand(1, FAR), requestedRevision: 1 } as WorkspaceCommand))
       .toMatchObject({ replayed: true });
@@ -624,14 +726,14 @@ describe("Workspace hot-state retention", () => {
       await host.commitCycle(index);
     }
     let state = await host.readState();
-    expect(state.revisions[0]?.revision).toBe(1);
+    expect(state.pinnedSnapshots.map((pin) => pin.revision)).toEqual([1]);
     expect(state.materializationTickets.map((ticket) => ticket.ticketId)).toEqual(["read-ticket-1"]);
 
-    // The next commit moves revision 1 out of the pinned window: the ticket is
-    // revoked and the window drains back to its normal size.
+    // The next commit revokes the ticket and releases the detached pin.
     await host.commitCycle(index);
     state = await host.readState();
     expect(state.materializationTickets).toEqual([]);
+    expect(state.pinnedSnapshots).toEqual([]);
     expect(state.revisions[0]!.revision).toBeGreaterThan(1);
     for (index += 1; index <= 40; index += 1) {
       await host.commitCycle(index);
@@ -844,11 +946,12 @@ describe("Workspace hot-state retention", () => {
     const legacy = structuredClone(state) as unknown as Record<string, unknown>;
     legacy.schemaVersion = 3;
     Reflect.deleteProperty(legacy, "archive");
+    Reflect.deleteProperty(legacy, "pinnedSnapshots");
 
     const host = await workspaceHost();
     await host.overwriteStoredState(legacy);
     const migrated = await host.readState();
-    expect(migrated).toMatchObject({ schemaVersion: 4, archive: { size: 0 } });
+    expect(migrated).toMatchObject({ schemaVersion: 5, pinnedSnapshots: [], archive: { size: 0 } });
     expect(migrated.revisions).toHaveLength(61);
 
     // Each command moves at most archiveMovesPerCommand records.
@@ -879,6 +982,7 @@ describe("Workspace hot-state retention", () => {
     const legacy = structuredClone(current) as unknown as Record<string, unknown>;
     legacy.schemaVersion = 3;
     Reflect.deleteProperty(legacy, "archive");
+    Reflect.deleteProperty(legacy, "pinnedSnapshots");
     expect(migrateWorkspaceState(legacy)).toEqual({ state: current, migrated: true });
     expect(migrateWorkspaceState(current)).toEqual({ state: current, migrated: false });
     expect(() => migrateWorkspaceState({ ...legacy, schemaVersion: 2 }))

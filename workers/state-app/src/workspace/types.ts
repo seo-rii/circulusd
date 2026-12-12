@@ -1,6 +1,6 @@
 import type { Digest, EffectService, ReplayPolicy } from "@circulusd/protocol-types";
 
-export const WORKSPACE_STATE_SCHEMA_VERSION = 4 as const;
+export const WORKSPACE_STATE_SCHEMA_VERSION = 5 as const;
 export const WORKSPACE_COMMAND_SCHEMA_VERSION = 3 as const;
 
 /**
@@ -17,31 +17,27 @@ export const WORKSPACE_COMMAND_SCHEMA_VERSION = 3 as const;
 export const WORKSPACE_HOT_RETENTION = Object.freeze({
   /**
    * Most revisions kept hot, the current one included; fewer stay hot when
-   * they are large (see `revisionItems`). This is also the retained
-   * snapshot set: only these revisions can be materialized, because an archived
-   * revision is no longer a GC mark root (SPEC §16.4). A committed invocation's
-   * ledger record leaves together with its revision. A revision that a live
-   * materialization ticket still pins stays hot, within `pinnedRevisions`.
+   * they are large (see `revisionItems`). The contiguous window and the
+   * separate pinned snapshots together form the GC mark roots (SPEC §16.4).
+   * A committed invocation's ledger record leaves with its revision.
    */
   revisions: 16,
   /**
    * Size bound of the hot revisions together with their ledger records, in
    * canonical CBOR items and bytes. A revision stores its whole root closure
    * (twice, with one protection proof per object), so sixteen of them can exceed
-   * the host record on their own. The oldest unpinned revisions are archived
+   * the host record on their own. The oldest revisions are archived
    * until the rest fits, down to the current revision, and one commit may use at
    * most half of either bound, so the window always holds a revision's parent.
    */
   revisionItems: 48_000,
   revisionBytes: 2 * 1_048_576,
   /**
-
    * Revisions behind the current one, the current one included, that a live
    * read-only ticket can pin. A read-only ticket is issued only on these, and a
-   * mutation revokes the read-only tickets of older revisions so that their
-   * revisions can be archived: a principal holding only `workspace.read` cannot
-   * hold the hot window open for writers. Write tickets pin only the base of the
-   * active lease, which is the current revision.
+   * mutation revokes older tickets to bound the number of retained roots,
+   * even for a reader that repeatedly renews a ticket. Write tickets pin
+   * only the base of the active lease, which is the current revision.
    */
   pinnedRevisions: 32,
   /**
@@ -361,6 +357,10 @@ export interface WorkspaceInvocationRecord {
   readonly commitAuthority: WorkspaceAuthoritySnapshot;
 }
 
+/** A read-only snapshot outside the contiguous window. Its closure lives in
+ * the authenticated invocation archive. Genesis has only its root object. */
+export type WorkspacePinnedSnapshot = Pick<WorkspaceRevision, "revision" | "rootDigest" | "invocationId">;
+
 export interface WorkspaceAggregateState {
   schemaVersion: typeof WORKSPACE_STATE_SCHEMA_VERSION;
   workspaceId: string;
@@ -370,6 +370,8 @@ export interface WorkspaceAggregateState {
   rootDigest: Digest;
   /** Hot window: contiguous revisions ending at `revision` (WORKSPACE_HOT_RETENTION). */
   revisions: WorkspaceRevision[];
+  /** Distinct older roots retained by read-only tickets, in revision order. */
+  pinnedSnapshots: WorkspacePinnedSnapshot[];
   nextLeaseGeneration: number;
   nextLeaseEnqueueSequence: number;
   activeWriteLease: WorkspaceWriteLease | null;
