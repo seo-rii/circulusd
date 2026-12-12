@@ -118,9 +118,18 @@ export async function runTurn(session: Session, turn: TurnRecord, runtime: TurnR
         case "checkpoint":
           session.commit("checkpoint", turnId, { step: steps, checkpoint: summarizeCheckpoint(checkpoint) });
           continue;
-        case "effect_request":
-          settlement = await dispatchEffect(session, turn, step.request, checkpoint, runtime, budget);
+        case "effect_request": {
+          const dispatched = await dispatchEffect(session, turn, step.request, checkpoint, runtime, budget);
+          if ("rejection" in dispatched) {
+            // A runner limit ends the turn. Settling it as a tool error would
+            // allow the model to request more work or report success.
+            engine.abortTurn(turnId).catch(() => undefined);
+            finish(session, turn, "failed", dispatched.rejection, checkpoint, steps);
+            return;
+          }
+          settlement = dispatched;
           continue;
+        }
         case "turn_complete": {
           const message = decodePiAgentCoreModelSettlement(step.result);
           const text = textOfContent(message.content);
@@ -175,7 +184,7 @@ async function dispatchEffect(
   checkpoint: AgentCheckpoint,
   runtime: TurnRuntime,
   budget: { toolCalls: number },
-): Promise<EngineSettlement> {
+): Promise<EngineSettlement | { rejection: TurnError }> {
   const { turnId } = turn;
   const signal = turn.controller.signal;
   const base = {
@@ -270,7 +279,7 @@ async function dispatchEffect(
         retryable: false,
       };
       session.commit("effect.rejected", turnId, { ...base, toolCallId, name, error: outcome });
-      return { requestDigest: request.requestDigest, outcome };
+      return { rejection: { code: outcome.code, message: outcome.message } };
     }
     session.commit("tool.started", turnId, { ...base, toolCallId, name, arguments: args });
     const execution = await executeTool(runtime.tools, name, args, {

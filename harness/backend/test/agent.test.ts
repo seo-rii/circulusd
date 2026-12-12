@@ -549,11 +549,39 @@ test("a turn whose model keeps calling tools is stopped at the tool-call budget"
   const turn = session.beginTurn("loop");
   await runTurn(session, turn, runtime);
   assert.equal(turn.status, "failed");
+  assert.equal(turn.error?.code, "TOOL_CALL_LIMIT");
+  assert.equal(session.activeTurn, null);
+  assert.equal(session.events.filter((event) => event.type === "model.started").length, MAX_TOOL_CALLS_PER_TURN + 1);
   assert.equal(session.events.filter((event) => event.type === "tool.started").length, MAX_TOOL_CALLS_PER_TURN);
-  const rejected = session.events.find((event) => event.type === "effect.rejected");
-  assert.ok(rejected, "the budget rejection is in the log");
+  const rejected = session.events.at(-2);
+  assert.ok(rejected?.type === "effect.rejected", "the budget rejection immediately precedes turn failure");
   assert.equal((rejected.data as { error: { code: string } }).error.code, "TOOL_CALL_LIMIT");
   assert.equal(session.events.at(-1)?.type, "turn.failed");
+});
+
+test("an over-budget batch cannot turn into success on a follow-up model call", async () => {
+  const { runtime, digest, provider } = testRuntime();
+  const session = new Session(digest);
+  const turn = session.beginTurn("echo batch");
+  let calls = 0;
+  const complete = provider.complete.bind(provider);
+  provider.complete = async (input) => {
+    calls += 1;
+    const reply = await complete(input);
+    if (calls !== 1) return reply;
+    return {
+      ...reply,
+      content: Array.from({ length: MAX_TOOL_CALLS_PER_TURN + 1 }, (_, index) => ({
+        type: "toolCall" as const, id: `call_${index}`, name: "echo", arguments: { text: "batch" },
+      })),
+    };
+  };
+  await runTurn(session, turn, runtime);
+  assert.equal(turn.status, "failed");
+  assert.equal(turn.error?.code, "TOOL_CALL_LIMIT");
+  assert.equal(calls, 1);
+  assert.equal(session.events.filter((event) => event.type === "tool.completed").length, MAX_TOOL_CALLS_PER_TURN);
+  assert.equal(session.transcript.length, 0);
 });
 
 test("a session retains a bounded tail of its log and transcript", () => {
