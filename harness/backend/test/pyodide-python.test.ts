@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -433,6 +435,106 @@ test("isolation: the interpreter's memory and the workspace's size are capped", 
 });
 
 // --------------------------------------------------------- session limits
+
+test("closing an executor before the queue starts never launches an interpreter", async () => {
+  const local = new PyodideExecutor();
+  const session = newSession();
+  const pending = local.run({ code: "print('late')", stdin: "", timeoutMs: 30_000, context: context(session) });
+  await local.close();
+  assert.match((await pending).text, /^the process was cancelled/);
+  assert.equal(local.describe().launches, 0);
+  assert.equal(local.liveSessions, 0);
+  assert.equal(existsSync(sessionWorkspace(session)), false);
+});
+
+test("closing a session during startup drains its queue before removing the workspace", async () => {
+  const local = new PyodideExecutor();
+  const session = newSession();
+  const request = { code: "print('late')", stdin: "", timeoutMs: 30_000, context: context(session) };
+  try {
+    const first = local.run(request);
+    const queued = local.run(request);
+    await Promise.resolve(); // Admit the first call and let it wait for child.ready().
+    assert.equal(local.liveSessions, 1);
+    const closing = local.closeSession(session);
+    await assert.rejects(local.run(request), /session is closing/);
+    await closing;
+    for (const result of await Promise.all([first, queued])) assert.match(result.text, /^the process was cancelled/);
+    assert.equal(local.describe().launches, 1);
+    assert.equal(local.liveSessions, 0);
+    assert.equal(existsSync(sessionWorkspace(session)), false);
+  } finally {
+    await local.close();
+  }
+});
+
+test("overlapping executor and session closes drain a loading interpreter before removing its workspace", async () => {
+  const local = new PyodideExecutor();
+  const session = newSession();
+  const workspace = sessionWorkspace(session);
+  const request = { code: "print('late')", stdin: "", timeoutMs: 30_000, context: context(session) };
+  const first = local.run(request);
+  const queued = local.run(request);
+  const drained = queued.then(() => existsSync(workspace));
+  await Promise.resolve(); // The first call has launched and is waiting for child.ready().
+  assert.equal(local.liveSessions, 1);
+  const closing = local.close();
+  const repeated = local.close();
+  const cleanup = local.closeSession(session);
+  const duplicate = local.closeSession(session);
+  await Promise.all([closing, repeated, cleanup, duplicate]);
+  assert.equal(repeated, closing);
+  assert.equal(duplicate, cleanup);
+  assert.equal(await drained, true, "the workspace must outlive the last queued call");
+  assert.equal(existsSync(workspace), false);
+  for (const result of await Promise.all([first, queued])) assert.match(result.text, /^the process was cancelled/);
+  await assert.rejects(local.run(request), /executor is closed/);
+});
+
+test("executor close waits for other calls even when an earlier cleanup fails", async (t) => {
+  const local = new PyodideExecutor();
+  const session = newSession();
+  const broken = newSession();
+  let drained = false;
+  const remove = fs.rm;
+  t.mock.method(fs, "rm", async (...args: Parameters<typeof remove>) => {
+    if (args[0] === sessionWorkspace(broken)) throw new Error("cleanup failed");
+    if (args[0] === sessionWorkspace(session)) assert.equal(drained, true, "cleanup must wait for its own call");
+    await remove(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const loading = local.run({ code: "print('late')", stdin: "", timeoutMs: 30_000, context: context(session) })
+      .then(() => { drained = true; });
+    await Promise.resolve();
+    const failed = assert.rejects(local.closeSession(broken), /cleanup failed/);
+    const closing = assert.rejects(local.close(), /cleanup failed/).then(() => {
+      assert.equal(drained, true, "shutdown must wait for other calls before reporting the failure");
+    });
+    await Promise.all([failed, closing, loading, local.closeSession(session)]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await local.closeSession(session);
+  }
+});
+
+test("an interpreter loading for a call is busy when a second session arrives", async () => {
+  const local = new PyodideExecutor({ maxSessions: 1 });
+  const first = newSession();
+  const second = newSession();
+  const call = (session: string) =>
+    local.run({ code: "print('ready')", stdin: "", timeoutMs: 30_000, context: context(session) });
+  try {
+    const [result] = await Promise.all([call(first), assert.rejects(call(second), /interpreters are busy/)]);
+    assert.deepEqual(result, { text: "ready", isError: false });
+    assert.equal(local.describe().launches, 1);
+  } finally {
+    await local.closeSession(first);
+    await local.closeSession(second);
+    await local.close();
+  }
+});
 
 test("pyodide stops idle interpreters and keeps at most maxSessions warm", async () => {
   const limited = new PyodideExecutor({ maxSessions: 1, sessionIdleMs: 400, heartbeatTimeoutMs: 60_000 });

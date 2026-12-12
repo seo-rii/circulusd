@@ -297,10 +297,6 @@ class PyodideChild {
     return this.#exit === undefined && !this.#dying;
   }
 
-  get busy(): boolean {
-    return this.#run !== null;
-  }
-
   kill(): void {
     this.#dying = true;
     if (this.#exit !== undefined) return;
@@ -340,6 +336,8 @@ class PyodideChild {
 interface SessionState {
   child: PyodideChild | null;
   lastUsed: number;
+  /** Includes queued calls and the time spent waiting for the child to load. */
+  pending: number;
   /** Serializes the session's calls: one script at a time per interpreter. */
   queue: Promise<unknown>;
   idleTimer: NodeJS.Timeout | undefined;
@@ -356,10 +354,11 @@ export class PyodideExecutor implements PythonExecutor {
   readonly #workspaceLimitBytes: number;
   readonly #log: (line: string) => void;
   readonly #sessions = new Map<string, SessionState>();
+  readonly #closing = new Map<string, Promise<void>>();
   #ready: PyodideReady | null = null;
   #probeMs = 0;
   #launches = 0;
-  #closed = false;
+  #shutdown: Promise<void> | null = null;
 
   constructor(options: PyodideExecutorOptions = {}) {
     this.#pyodideDirectory = realpathSync(options.pyodideDirectory ?? defaultPyodideDirectory());
@@ -434,16 +433,20 @@ export class PyodideExecutor implements PythonExecutor {
   #session(sessionId: string): SessionState {
     let session = this.#sessions.get(sessionId);
     if (session === undefined) {
-      session = { child: null, lastUsed: Date.now(), queue: Promise.resolve(), idleTimer: undefined };
+      session = { child: null, lastUsed: Date.now(), pending: 0, queue: Promise.resolve(), idleTimer: undefined };
       this.#sessions.set(sessionId, session);
     }
     return session;
   }
 
   run(request: PythonRunRequest): Promise<ToolExecution> {
-    if (this.#closed) return Promise.reject(new Error("pyodide executor is closed"));
+    if (this.#shutdown !== null) return Promise.reject(new Error("pyodide executor is closed"));
+    if (this.#closing.has(request.context.sessionId)) return Promise.reject(new Error("pyodide session is closing"));
     const session = this.#session(request.context.sessionId);
-    const result = session.queue.then(() => this.#runNow(session, request));
+    session.pending += 1;
+    const result = session.queue.then(() => this.#runNow(session, request)).finally(() => {
+      session.pending -= 1;
+    });
     session.queue = result.catch(() => undefined);
     return result;
   }
@@ -457,7 +460,10 @@ export class PyodideExecutor implements PythonExecutor {
         exitCode: -1, timedOut: false, cancelled: true, outputLimitExceeded: false,
         signal: null, timeoutMs, scriptPath: null,
       });
-    if (context.signal.aborted) return cancelled();
+    // The queue may outlive its session. Never launch a new child or submit
+    // a script after closure, even if the same session ID is reused.
+    const stopped = () => context.signal.aborted || this.#shutdown !== null || this.#sessions.get(context.sessionId) !== session;
+    if (stopped()) return cancelled();
     clearTimeout(session.idleTimer);
     session.lastUsed = Date.now();
     let child = session.child;
@@ -472,12 +478,12 @@ export class PyodideExecutor implements PythonExecutor {
       const ready = await child.ready();
       this.#ready ??= ready;
     } catch (error) {
-      if (context.signal.aborted) return cancelled();
+      if (stopped()) return cancelled();
       throw error;
     } finally {
       context.signal.removeEventListener("abort", onAbortDuringLoad);
     }
-    if (context.signal.aborted) return cancelled();
+    if (stopped()) return cancelled();
 
     let timedOut = false;
     let aborted = false;
@@ -500,7 +506,7 @@ export class PyodideExecutor implements PythonExecutor {
       clearTimeout(timer);
       context.signal.removeEventListener("abort", onAbort);
       session.lastUsed = Date.now();
-      this.#armIdle(context.sessionId, session);
+      if (session.child === child) this.#armIdle(context.sessionId, session);
     }
     const stdout = outcome.stdout.finish();
     const stderr = outcome.stderr.finish();
@@ -517,7 +523,7 @@ export class PyodideExecutor implements PythonExecutor {
         signal: null, timeoutMs, scriptPath: null,
       });
     }
-    if (timedOut || aborted) {
+    if (timedOut || aborted || stopped()) {
       return formatOutcome({
         stdout: stdout.text, stderr: stderr.text, stdoutTruncated: stdout.truncated, stderrTruncated: stderr.truncated,
         exitCode: -1, timedOut, cancelled: !timedOut, outputLimitExceeded: false,
@@ -559,7 +565,7 @@ export class PyodideExecutor implements PythonExecutor {
       ([id, session]) => id !== sessionId && session.child !== null && session.child.alive,
     );
     if (live.length < this.#maxSessions) return;
-    const idle = live.filter(([, session]) => !session.child!.busy).sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+    const idle = live.filter(([, session]) => session.pending === 0).sort((a, b) => a[1].lastUsed - b[1].lastUsed);
     const victim = idle[0];
     if (victim === undefined) {
       throw new Error(`all ${this.#maxSessions} python interpreters are busy; try again when a call has finished`);
@@ -572,7 +578,7 @@ export class PyodideExecutor implements PythonExecutor {
     clearTimeout(session.idleTimer);
     if (this.#sessionIdleMs === 0) return;
     session.idleTimer = setTimeout(() => {
-      if (session.child?.busy === true) return;
+      if (session.pending > 0) return;
       this.#log(`[pyodide] stopping session ${sessionId}'s idle interpreter`);
       this.#stopChild(session);
     }, this.#sessionIdleMs);
@@ -585,26 +591,40 @@ export class PyodideExecutor implements PythonExecutor {
     session.child = null;
   }
 
-  async closeSession(sessionId: string): Promise<void> {
-    const session = this.#sessions.get(sessionId);
-    if (session !== undefined) {
-      this.#sessions.delete(sessionId);
-      const child = session.child;
-      this.#stopChild(session);
-      if (child !== null) await child.exited;
-    }
-    await rm(sessionWorkspace(sessionId), { recursive: true, force: true });
+  #drainSession(session: SessionState): Promise<unknown> {
+    const child = session.child;
+    this.#stopChild(session);
+    // Keep the child's exit on the queue so a concurrent closeSession()
+    // still waits for it after the executor has detached the child.
+    if (child !== null) session.queue = Promise.all([session.queue, child.exited]);
+    return session.queue;
   }
 
-  async close(): Promise<void> {
-    this.#closed = true;
-    const children: Promise<string>[] = [];
-    for (const session of this.#sessions.values()) {
-      if (session.child !== null) children.push(session.child.exited);
-      this.#stopChild(session);
-    }
-    this.#sessions.clear();
-    await Promise.all(children);
+  closeSession(sessionId: string): Promise<void> {
+    const closing = this.#closing.get(sessionId);
+    if (closing !== undefined) return closing;
+    const session = this.#sessions.get(sessionId);
+    this.#sessions.delete(sessionId);
+    const drained = session === undefined ? Promise.resolve() : this.#drainSession(session);
+    const cleanup = drained
+      .then(() => rm(sessionWorkspace(sessionId), { recursive: true, force: true }))
+      .finally(() => this.#closing.delete(sessionId));
+    this.#closing.set(sessionId, cleanup);
+    return cleanup;
+  }
+
+  close(): Promise<void> {
+    if (this.#shutdown !== null) return this.#shutdown;
+    const pending: Promise<unknown>[] = [...this.#closing.values()];
+    for (const session of this.#sessions.values()) pending.push(this.#drainSession(session));
+    // Keep sessions discoverable by closeSession() until every queue has
+    // settled, even if a workspace removal already failed.
+    this.#shutdown = Promise.allSettled(pending).then((results) => {
+      this.#sessions.clear();
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
+    });
+    return this.#shutdown;
   }
 }
 
