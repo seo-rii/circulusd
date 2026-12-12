@@ -312,6 +312,19 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 				return Placement{}, ErrShardLost
 			}
 			if existing, found := manager.placements[request.SessionID]; found {
+				// The process may already have exited while its watcher is
+				// waiting for this lock. Fence all residents before replying.
+				current := manager.shards[existing.ShardID]
+				if current == nil {
+					manager.mu.Unlock()
+					return Placement{}, ErrShardLost
+				}
+				if channelClosed(current.exited) {
+					stop := manager.failShardLocked(current, "stop exited workerd shard")
+					manager.mu.Unlock()
+					manager.startTrackedStop(stop)
+					return Placement{}, ErrShardLost
+				}
 				existing.Replayed = true
 				manager.mu.Unlock()
 				return existing, nil
@@ -626,6 +639,10 @@ func (manager *Manager) waitForLaunch(ctx context.Context, pending *launchPendin
 		claimErr = ErrInvalidConfig
 	} else if channelClosed(pending.result.exited) {
 		claimErr = fmt.Errorf("launch workerd shard: %w: process exited before placement", ErrShardLost)
+	} else if !manager.now().Before(pending.spec.CreatedAt.Add(manager.limits.MaximumLifetime)) {
+		// Launch time counts toward the shard lifetime. No placement has
+		// been admitted yet, so the caller may retry the same generation.
+		claimErr = fmt.Errorf("launch workerd shard: %w: lifetime elapsed before placement", ErrCapacity)
 	}
 	if claimErr != nil {
 		if pending.waiters == 0 {
