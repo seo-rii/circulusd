@@ -381,3 +381,24 @@ func TestNativeHTTPCancellationCapacityIsReservedAndBounded(t *testing.T) {
 		t.Fatal("rejected cancellation leaked capacity or made an external request")
 	}
 }
+
+func TestNativeHTTPProviderBoundsCapacityWaitBeforeLeaseExpiry(t *testing.T) {
+	var calls atomic.Int32
+	server := nativeHTTPTestServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); nativeHTTPResult(w, r) })
+	fixture := newNativeHTTPBoundedFixture(t, server.URL, 200*time.Millisecond, time.Second)
+	_, command, _ := prepareNativeHTTPCommand(t, fixture)
+	provider := fixture.factory.providers[fixture.effect.ProviderID].(*nativeHTTPProvider)
+	provider.transport.slots <- struct{}{}
+	defer func() { <-provider.transport.slots }()
+	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+	defer cancel()
+	_, err := provider.Start(ctx, command)
+	var failure *ProviderDispatchError
+	if !errors.As(err, &failure) || failure.Classification() != DispatchDefinitelyNotSent || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("HTTP capacity wait exceeded its budget: error=%v, caller=%v", err, ctx.Err())
+	}
+	record, err := provider.Lookup(ctx, LedgerQuery{Scope: command.Scope, Server: command.Server, ToolName: command.ToolName, InvocationID: command.InvocationID, RequestDigest: command.RequestDigest, Negotiation: command.Negotiation, Start: command.Start})
+	if err != nil || record.Status != LedgerAbsent || calls.Load() != 0 {
+		t.Fatalf("capacity timeout claimed a wire start: status=%s, error=%v, calls=%d", record.Status, err, calls.Load())
+	}
+}

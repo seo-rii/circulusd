@@ -400,7 +400,7 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 	remaining := time.Unix(0, preflight.Deadline).Sub(provider.factory.repository.now())
 	startCtx, cancelStart := context.WithTimeout(ctx, remaining)
 	defer cancelStart()
-	if err := acquireMCPSlot(startCtx, provider.transport.slots); err != nil {
+	if err := provider.transport.acquireSlot(startCtx); err != nil {
 		if ctx.Err() != nil {
 			return ProviderStartResult{}, ctx.Err()
 		}

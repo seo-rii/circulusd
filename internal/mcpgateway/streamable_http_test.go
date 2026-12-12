@@ -201,3 +201,34 @@ func TestStreamableHTTPRejectsCredentialsInsecureDNSAndUnpinnedProtocol(t *testi
 		t.Fatal("unimplemented protocol was accepted")
 	}
 }
+
+func TestStreamableHTTPBoundsOrdinaryCapacityWait(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	config := testMCPHTTPConfig(server.URL)
+	config.MaximumConcurrentRequests = 1
+	config.RequestTimeout = 20 * time.Millisecond
+	transport, err := NewStreamableHTTPTransport(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport.slots <- struct{}{}
+	defer func() { <-transport.slots }()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for _, message := range []string{
+		`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}`,
+		// An unclaimed notification through the public API must wait for
+		// ordinary capacity even when cancellation capacity is available.
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"call"}}`,
+	} {
+		_, err := transport.Exchange(ctx, MCPWireRequest{TargetRef: "registry/test", MessageJSON: []byte(message)})
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || calls.Load() != 0 {
+			t.Fatalf("ordinary capacity wait: error=%v, caller=%v, calls=%d", err, ctx.Err(), calls.Load())
+		}
+	}
+}

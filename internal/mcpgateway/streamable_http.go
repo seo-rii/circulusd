@@ -29,7 +29,9 @@ type StreamableHTTPConfig struct {
 	MaximumResponseBytes      int
 	MaximumEvents             int
 	MaximumConcurrentRequests int
-	RequestTimeout            time.Duration
+	// For ordinary POSTs, bound the capacity wait and the HTTP exchange
+	// separately. An earlier caller deadline still limits the entire request.
+	RequestTimeout time.Duration
 }
 
 func (StreamableHTTPConfig) String() string   { return "mcp-http-config<redacted>" }
@@ -241,11 +243,17 @@ func (transport *StreamableHTTPTransport) exchangeWithServerRequests(ctx context
 	if err != nil {
 		return MCPWireResponse{}, err
 	}
-	if err := acquireMCPSlot(ctx, transport.slots); err != nil {
+	if err := transport.acquireSlot(ctx); err != nil {
 		return MCPWireResponse{}, err
 	}
 	defer func() { <-transport.slots }()
 	return transport.sendPost(post, serverRequest)
+}
+
+func (transport *StreamableHTTPTransport) acquireSlot(ctx context.Context) error {
+	waitCtx, cancel := context.WithTimeout(ctx, transport.config.RequestTimeout)
+	defer cancel()
+	return acquireMCPSlot(waitCtx, transport.slots)
 }
 
 func acquireMCPSlot(ctx context.Context, slots chan struct{}) error {
