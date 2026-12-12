@@ -223,6 +223,42 @@ func TestManagerFailsResidentSessionsWhenShardProcessExits(t *testing.T) {
 	}
 }
 
+func TestManagerReplayDetectsExitBeforeWatcherRuns(t *testing.T) {
+	t.Parallel()
+	launcher := &fakeLauncher{}
+	manager := mustManager(t, launcher, lifecycleLimits())
+	now := time.Unix(2_000_010_050, 0).UTC()
+	first := baseRequest(t, "tenant-a", "replay-first", 1, now)
+	second := baseRequest(t, "tenant-b", "replay-second", 1, now)
+	placement := mustAcquire(t, manager, first)
+	if other := mustAcquire(t, manager, second); other.ShardID != placement.ShardID {
+		t.Fatal("expected two residents on the same shard")
+	}
+
+	// The watcher only retires the exact pointer it was given. An identical
+	// copy leaves Acquire in charge of noticing the closed exit channel,
+	// deterministically exercising the interval before the watcher runs.
+	manager.mu.Lock()
+	unwatched := *manager.shards[placement.ShardID]
+	manager.shards[placement.ShardID] = &unwatched
+	manager.mu.Unlock()
+	launcher.startedProcesses()[0].exit()
+
+	for _, request := range []PlacementRequest{first, second, first} {
+		if got, err := manager.Acquire(context.Background(), request); !errors.Is(err, ErrShardLost) || got != (Placement{}) {
+			t.Fatalf("Acquire(%s) = %#v, %v, want no placement and ErrShardLost", request.SessionID, got, err)
+		}
+		if snapshot := manager.Snapshot(); snapshot != (ManagerSnapshot{}) {
+			t.Fatalf("after replay: %#v, want all residents and reservations removed", snapshot)
+		}
+	}
+	waitForFakeStops(t, launcher, 1)
+	waitForManagerLedger(t, manager, "after replay detected exit")
+	if starts, stops := launcher.counts(); starts != 1 || len(stops) != 1 || stops[0] != placement.ShardID {
+		t.Fatalf("starts = %d, stops = %v, want one launch and cleanup", starts, stops)
+	}
+}
+
 func TestManagerRejectsShardProcessWithoutExitNotification(t *testing.T) {
 	t.Parallel()
 	inner := &fakeLauncher{}

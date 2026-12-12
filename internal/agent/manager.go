@@ -312,6 +312,19 @@ func (manager *Manager) Acquire(ctx context.Context, request PlacementRequest) (
 				return Placement{}, ErrShardLost
 			}
 			if existing, found := manager.placements[request.SessionID]; found {
+				// The process may already have exited while its watcher is
+				// waiting for this lock. Fence all residents before replying.
+				current := manager.shards[existing.ShardID]
+				if current == nil {
+					manager.mu.Unlock()
+					return Placement{}, ErrShardLost
+				}
+				if channelClosed(current.exited) {
+					stop := manager.failShardLocked(current, "stop exited workerd shard")
+					manager.mu.Unlock()
+					manager.startTrackedStop(stop)
+					return Placement{}, ErrShardLost
+				}
 				existing.Replayed = true
 				manager.mu.Unlock()
 				return existing, nil
