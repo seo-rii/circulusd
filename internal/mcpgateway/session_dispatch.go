@@ -22,6 +22,7 @@ import (
 const (
 	sessionDispatchPayloadVersion int64 = 1
 	sessionDispatchResultVersion  int64 = 1
+	sessionPiVersion              int64 = 2
 	sessionDispatchEnvelopeBytes        = 2048
 )
 
@@ -33,6 +34,7 @@ type SessionDispatchStarter struct {
 	ledger       effectledger.Ledger
 	routeDigest  broker.Digest
 	nativeSource *nativeSessionSource
+	piPublisher  dependency.Verified[SessionPiPublisher]
 }
 
 type nativeSessionSource struct {
@@ -127,6 +129,10 @@ func (starter *SessionDispatchStarter) Prepare(
 	runtimeRevision identity.ID,
 	call CallRequest,
 ) (broker.Digest, error) {
+	return starter.prepare(ctx, dispatch, runtimeRevision, call, "")
+}
+
+func (starter *SessionDispatchStarter) prepare(ctx context.Context, dispatch broker.DispatchPermit, runtimeRevision identity.ID, call CallRequest, piToolCallID string) (broker.Digest, error) {
 	if starter == nil || starter.gateway == nil || ctx == nil {
 		return broker.Digest{}, ErrInvalidRequest
 	}
@@ -145,7 +151,7 @@ func (starter *SessionDispatchStarter) Prepare(
 		return broker.Digest{}, ErrAuthorityMismatch
 	}
 	payload, commandDigest, err := encodeSessionDispatchPayload(
-		runtimeRevision, call.ServerID, call.ToolName, input, starter.gateway.bounds,
+		runtimeRevision, call.ServerID, call.ToolName, piToolCallID, input, starter.gateway.bounds,
 	)
 	if err != nil {
 		return broker.Digest{}, fmt.Errorf("%w: encode Session MCP command", ErrInvalidRequest)
@@ -193,6 +199,12 @@ func (starter *SessionDispatchStarter) Start(ctx context.Context, claim broker.C
 	if !sessionOpened {
 		return rejectBeforeStart(ErrDispatchNotDurable)
 	}
+	if payload.piToolCallID != "" {
+		if _, err := starter.piWriter(); err != nil {
+			return rejectBeforeStart(err)
+		}
+		sessionPermit.piToolCallID = payload.piToolCallID
+	}
 	if starter.nativeSource != nil {
 		sessionPermit.source = starter.nativeSource
 	}
@@ -206,6 +218,7 @@ type sessionDispatchPayload struct {
 	runtimeRevision identity.ID
 	serverID        string
 	toolName        string
+	piToolCallID    string
 	inputCanonical  []byte
 }
 
@@ -214,6 +227,7 @@ type sessionDispatchPayload struct {
 type SessionDispatchResult struct {
 	Output           []byte
 	ExternalCommitID string
+	Pi               *SessionPiMetadata
 }
 
 func (SessionDispatchResult) String() string   { return "mcp-session-result<redacted>" }
@@ -226,13 +240,30 @@ func DecodeSessionDispatchResult(encoded []byte, bounds Bounds) (SessionDispatch
 	decoded, err := canonical.Decode(encoded, canonical.Options{
 		MaxDepth: 4,
 		MaxBytes: int(bounds.MaxOutputBytes + bounds.MaxExternalCommitIDBytes + sessionDispatchEnvelopeBytes),
-		MaxItems: 8,
+		MaxItems: 16,
 	})
 	if err != nil {
 		return SessionDispatchResult{}, ErrInvalidRequest
 	}
 	object, ok := decoded.(canonical.Map)
-	if !ok || len(object) != 3 || object["version"] != sessionDispatchResultVersion {
+	if !ok {
+		return SessionDispatchResult{}, ErrInvalidRequest
+	}
+	var pi *SessionPiMetadata
+	switch object["version"] {
+	case sessionDispatchResultVersion:
+		if len(object) != 3 {
+			return SessionDispatchResult{}, ErrInvalidRequest
+		}
+	case sessionPiVersion:
+		id, _ := object["toolCallId"].(string)
+		name, _ := object["toolName"].(string)
+		timestamp, present := object["timestamp"].(int64)
+		if len(object) != 6 || !validPiCall(id, name, bounds) || !present || timestamp < 0 || timestamp > 1<<53-1 {
+			return SessionDispatchResult{}, ErrInvalidRequest
+		}
+		pi = &SessionPiMetadata{ToolCallID: id, ToolName: name, Timestamp: timestamp}
+	default:
 		return SessionDispatchResult{}, ErrInvalidRequest
 	}
 	output, outputOK := object["output"].(canonical.Bytes)
@@ -247,7 +278,7 @@ func DecodeSessionDispatchResult(encoded []byte, bounds Bounds) (SessionDispatch
 		return SessionDispatchResult{}, ErrInvalidRequest
 	}
 	result := SessionDispatchResult{
-		Output: append([]byte(nil), output...), ExternalCommitID: externalCommitID,
+		Output: append([]byte(nil), output...), ExternalCommitID: externalCommitID, Pi: pi,
 	}
 	canonicalResult, err := encodeSessionDispatchResult(result, bounds)
 	if err != nil || !bytes.Equal(canonicalResult, encoded) {
@@ -257,13 +288,18 @@ func DecodeSessionDispatchResult(encoded []byte, bounds Bounds) (SessionDispatch
 }
 
 func encodeSessionDispatchResult(result SessionDispatchResult, bounds Bounds) ([]byte, error) {
-	return canonical.Encode(canonical.Map{
+	envelope := canonical.Map{
 		"version": sessionDispatchResultVersion, "output": canonical.Bytes(result.Output),
 		"externalCommitId": result.ExternalCommitID,
-	}, canonical.Options{
+	}
+	if pi := result.Pi; pi != nil {
+		envelope["version"] = sessionPiVersion
+		envelope["toolCallId"], envelope["toolName"], envelope["timestamp"] = pi.ToolCallID, pi.ToolName, pi.Timestamp
+	}
+	return canonical.Encode(envelope, canonical.Options{
 		MaxDepth: 4,
 		MaxBytes: int(bounds.MaxOutputBytes + bounds.MaxExternalCommitIDBytes + sessionDispatchEnvelopeBytes),
-		MaxItems: 8,
+		MaxItems: 16,
 	})
 }
 
@@ -271,6 +307,7 @@ func encodeSessionDispatchPayload(
 	runtimeRevision identity.ID,
 	serverID string,
 	toolName string,
+	piToolCallID string,
 	inputCanonical []byte,
 	bounds Bounds,
 ) ([]byte, broker.Digest, error) {
@@ -283,12 +320,18 @@ func encodeSessionDispatchPayload(
 		"version": sessionDispatchPayloadVersion, "runtimeRevision": runtimeRevision.String(),
 		"server": serverID, "tool": toolName, "input": canonical.Bytes(inputCanonical),
 	}
+	if piToolCallID != "" {
+		if !validPiCall(piToolCallID, toolName, bounds) {
+			return nil, broker.Digest{}, ErrInvalidRequest
+		}
+		payload["version"], payload["toolCallId"] = sessionPiVersion, piToolCallID
+	}
 	encoded, err := canonical.Encode(payload, options)
 	if err != nil {
 		return nil, broker.Digest{}, err
 	}
 	digestInput, err := canonical.Encode(canonical.Array{
-		"circulusd.hash", int64(1), "mcp.session.dispatch", int64(1), payload,
+		"circulusd.hash", int64(1), "mcp.session.dispatch", payload["version"], payload,
 	}, options)
 	if err != nil {
 		return nil, broker.Digest{}, err
@@ -306,7 +349,17 @@ func decodeSessionDispatchPayload(encoded []byte, bounds Bounds) (sessionDispatc
 		return sessionDispatchPayload{}, ErrInvalidRequest
 	}
 	object, ok := decoded.(canonical.Map)
-	if !ok || len(object) != 5 || object["version"] != sessionDispatchPayloadVersion {
+	if !ok {
+		return sessionDispatchPayload{}, ErrInvalidRequest
+	}
+	var piToolCallID string
+	if object["version"] == sessionPiVersion {
+		piToolCallID, _ = object["toolCallId"].(string)
+		name, _ := object["tool"].(string)
+		if len(object) != 6 || !validPiCall(piToolCallID, name, bounds) {
+			return sessionDispatchPayload{}, ErrInvalidRequest
+		}
+	} else if len(object) != 5 || object["version"] != sessionDispatchPayloadVersion {
 		return sessionDispatchPayload{}, ErrInvalidRequest
 	}
 	runtimeText, runtimeOK := object["runtimeRevision"].(string)
@@ -325,7 +378,7 @@ func decodeSessionDispatchPayload(encoded []byte, bounds Bounds) (sessionDispatc
 		return sessionDispatchPayload{}, ErrInvalidRequest
 	}
 	return sessionDispatchPayload{
-		runtimeRevision: runtimeRevision, serverID: serverID, toolName: toolName,
+		runtimeRevision: runtimeRevision, serverID: serverID, toolName: toolName, piToolCallID: piToolCallID,
 		inputCanonical: append([]byte(nil), input...),
 	}, nil
 }
@@ -344,11 +397,20 @@ func (starter *SessionDispatchStarter) validateClaimedCommand(
 	dispatchBinding.Deadline = dispatchBinding.Deadline.UTC().Round(0)
 	commandDispatch := command.Dispatch
 	commandDispatch.Deadline = commandDispatch.Deadline.UTC().Round(0)
+	if start.CommandDigest != command.CommandDigest || commandDispatch != dispatchBinding {
+		return ErrAuthorityMismatch
+	}
+	return starter.validateSessionCommand(command, payload)
+}
+
+// The same immutable command must match both a fresh start and any later
+// publication of its ledger result.
+func (starter *SessionDispatchStarter) validateSessionCommand(command effectledger.Command, payload sessionDispatchPayload) error {
+	dispatch := command.Dispatch
 	reencoded, digest, err := encodeSessionDispatchPayload(
-		payload.runtimeRevision, payload.serverID, payload.toolName, payload.inputCanonical, starter.gateway.bounds,
+		payload.runtimeRevision, payload.serverID, payload.toolName, payload.piToolCallID, payload.inputCanonical, starter.gateway.bounds,
 	)
-	if err != nil || !bytes.Equal(reencoded, command.Payload) || digest != command.CommandDigest ||
-		start.CommandDigest != digest || commandDispatch != dispatchBinding {
+	if err != nil || !bytes.Equal(reencoded, command.Payload) || digest != command.CommandDigest {
 		return ErrAuthorityMismatch
 	}
 	if dispatch.Service != broker.ServiceMCP || dispatch.Operation != payload.toolName ||
@@ -494,13 +556,15 @@ func (starter *SessionDispatchStarter) startProviderOnce(
 		}
 		return ErrProviderUnavailable
 	}
-	return starter.consumeProviderCall(ctx, observation, result.Call)
+	return starter.consumeProviderCall(ctx, observation, result.Call, dispatch, payload.piToolCallID)
 }
 
 func (starter *SessionDispatchStarter) consumeProviderCall(
 	ctx context.Context,
 	observation effectledger.Observation,
 	call ProviderCall,
+	dispatch broker.DispatchPermit,
+	piToolCallID string,
 ) error {
 	defer starter.gateway.closeProviderCall(ctx, call)
 	var chunkCount uint32
@@ -534,9 +598,14 @@ func (starter *SessionDispatchStarter) consumeProviderCall(
 				(event.ExternalCommitID != "" && !validBoundedText(event.ExternalCommitID, starter.gateway.bounds.MaxExternalCommitIDBytes)) {
 				return starter.recordUnknown(ctx, observation, "provider returned an invalid terminal result")
 			}
-			result, encodeErr := encodeSessionDispatchResult(SessionDispatchResult{
-				Output: append([]byte(nil), event.Output...), ExternalCommitID: event.ExternalCommitID,
-			}, starter.gateway.bounds)
+			terminal := SessionDispatchResult{Output: bytes.Clone(event.Output), ExternalCommitID: event.ExternalCommitID}
+			if piToolCallID != "" {
+				// Capture the gateway's observation time once. Recovery uses
+				// this same timestamp, never a new read of the clock.
+				terminal.Pi = &SessionPiMetadata{ToolCallID: piToolCallID, ToolName: dispatch.Operation,
+					Timestamp: starter.nativeSource.factory.repository.now().UnixMilli()}
+			}
+			result, encodeErr := encodeSessionDispatchResult(terminal, starter.gateway.bounds)
 			if encodeErr != nil {
 				return starter.recordUnknown(ctx, observation, "provider terminal result could not be encoded")
 			}
@@ -545,6 +614,15 @@ func (starter *SessionDispatchStarter) consumeProviderCall(
 				Status: effectledger.TerminalCommitted, Result: result,
 			})
 			cancelFacts()
+			if err == nil && piToolCallID != "" {
+				publishCtx, cancelPublish := starter.gateway.cleanupContext(ctx)
+				defer cancelPublish()
+				return starter.PublishPiResult(publishCtx, broker.LedgerLookup{
+					EffectKey: dispatch.EffectKey, TenantID: dispatch.TenantID, WorkspaceID: dispatch.WorkspaceID,
+					Service: dispatch.Service, Operation: dispatch.Operation, DispatchAttempt: dispatch.DispatchAttempt,
+					ProviderRequestID: dispatch.ProviderRequestID, ProviderRouteDigest: dispatch.ProviderRouteDigest,
+				})
+			}
 			return err
 		default:
 			return starter.recordUnknown(ctx, observation, "provider returned an invalid event")

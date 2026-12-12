@@ -574,3 +574,72 @@ func TestPersistentRecordsCancellationAndCallbackRetries(t *testing.T) {
 		t.Fatal("nil store supplied fallback storage")
 	}
 }
+
+func TestNativeMCPPublicationRestoresExactPiFixtureAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	storage, binding, store, record := newPersistenceFixture(t, "tool_result")
+	// This is the actual cold-engine Pi tool settlement. MCP omits the
+	// optional false error flag and preserves the response's whitespace.
+	pi := recordsDecode(t, record.CanonicalCBOR)
+	raw := canonical.Bytes(`{ "content": [ {"type":"text","text":"1.25"} ] }`)
+	envelope := canonical.Map{"version": int64(2), "externalCommitId": "", "output": raw,
+		"toolCallId": pi["toolCallId"], "toolName": pi["toolName"], "timestamp": pi["timestamp"]}
+	ledger, err := canonical.Encode(envelope, canonical.DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := record.Request
+	lookup := broker.LedgerLookup{
+		EffectKey: broker.EffectKey{SessionID: r.SessionID, EffectID: r.EffectID, InvocationID: r.InvocationID,
+			TurnID: tid(t, identity.Turn, 1), RequestDigest: r.RequestDigest},
+		Service: broker.ServiceMCP, TenantID: r.TenantID, WorkspaceID: r.WorkspaceID,
+		Operation: pi["toolName"].(string), DispatchAttempt: 1, ProviderRouteDigest: broker.Digest{2},
+		ProviderRequestID: tid(t, identity.Request, 1),
+	}
+	terminal := effectledger.Terminal{Status: effectledger.TerminalCommitted, Result: ledger, ExternalCommitID: r.ExternalCommitID, ResultRef: r.ResultRef}
+	changed := recordsDecode(t, record.CanonicalCBOR)
+	changed["toolCallId"] = "call_other"
+	forged, err := canonical.Encode(changed, canonical.DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteSessionPiResult(ctx, lookup, terminal, forged); !errors.Is(err, stateappclient.ErrInvalidResponse) || storage.transactions != 0 {
+		t.Fatalf("mismatched Pi tool ID reached storage: %v", err)
+	}
+	if err := store.WriteSessionPiResult(ctx, lookup, terminal, record.CanonicalCBOR); err != nil {
+		t.Fatal(err)
+	}
+	bounds := recordsMCPBounds()
+	config := RecordResolverConfig{MCPBounds: &bounds}
+	restarted, err := NewPersistentRecords(binding, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.WriteSessionPiResult(ctx, lookup, terminal, record.CanonicalCBOR); err != nil || storage.commits != 1 {
+		t.Fatalf("exact replay replaced the publication: %v", err)
+	}
+	stored, err := restarted.ReadCommittedResult(ctx, r)
+	if err != nil || !bytes.Equal(stored.LedgerResult, ledger) || !bytes.Equal(stored.CanonicalCBOR, record.CanonicalCBOR) {
+		t.Fatalf("original JSON or Pi bytes changed: %v", err)
+	}
+	groups := []dependency.AtomicGroup{dependency.AtomicCommandReceipt, dependency.AtomicEffectLifecycle}
+	reader := proof.Verify[Records](t, storage.ProductionProofs, restarted, groups)
+	resolver, err := NewRecordResolver(reader, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qualified := proof.Verify[stateappbroker.ResultResolver](t, storage.ProductionProofs, resolver, groups)
+	operational, _, err := qualified.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := operational.ResolveResult(ctx, r)
+	if err != nil || got.Request != r || got.PayloadDigest != record.PayloadDigest || !bytes.Equal(got.CanonicalCBOR, record.CanonicalCBOR) {
+		t.Fatalf("recovered result is not the cold-engine Pi settlement: %v", err)
+	}
+	foreign := r
+	foreign.ResultRef = tid(t, identity.Artifact, 2)
+	if result, err := operational.ResolveResult(ctx, foreign); !errors.Is(err, broker.ErrFenceMismatch) || len(result.CanonicalCBOR) != 0 {
+		t.Fatalf("another artifact reference resolved this MCP result: %v", err)
+	}
+}

@@ -15,10 +15,17 @@ const maximumSessionPiResultBytes = 1 << 20
 // reading terminal observations. It performs no provider or ledger operation.
 func ValidateSessionPiResultBounds(bounds Bounds) error { return validateBounds(bounds) }
 
-// ValidateSessionPiResult accepts a retained MCP observation only when Output
-// already contains the exact Pi tool-result v1 body. Generic JSON, plaintext or
-// MCP protocol output cannot supply missing toolCallId/toolName/timestamp and
-// is rejected instead of being wrapped with invented metadata.
+// SessionPiMetadata is bound to the claimed Pi command and gateway clock.
+// It never comes from the MCP server's response.
+type SessionPiMetadata struct {
+	ToolCallID string
+	ToolName   string
+	Timestamp  int64
+}
+
+// ValidateSessionPiResult requires byte equality for legacy canonical results.
+// For a native v2 observation it rebuilds the Pi body from the retained raw
+// JSON and the captured call metadata, then checks the complete canonical body.
 //
 // The caller must authenticate the terminal records, verify TerminalCommitted
 // and exact effect/invocation/request/result identity, and qualify the durable
@@ -30,9 +37,66 @@ func ValidateSessionPiResult(encodedLedgerResult, normalizedCBOR []byte, bounds 
 		return nil, ErrInvalidRequest
 	}
 	facts, err := DecodeSessionDispatchResult(encodedLedgerResult, bounds)
-	if err != nil || !bytes.Equal(facts.Output, normalizedCBOR) {
+	if err != nil {
 		return nil, ErrInvalidRequest
 	}
+	if facts.Pi != nil {
+		expected, err := facts.nativePiBody()
+		if err != nil || !bytes.Equal(expected, normalizedCBOR) {
+			return nil, ErrInvalidRequest
+		}
+		return expected, nil
+	}
+	if !bytes.Equal(facts.Output, normalizedCBOR) {
+		return nil, ErrInvalidRequest
+	}
+	return validatePiBody(normalizedCBOR)
+}
+
+// Only the losslessly representable subset of CallToolResult is supported.
+// MCP allows isError to be omitted, which denotes a successful tool result.
+func (facts SessionDispatchResult) nativePiBody() ([]byte, error) {
+	if facts.Pi == nil || len(facts.Output) > maximumSessionPiResultBytes || validateMCPJSON(facts.Output) != nil {
+		return nil, ErrInvalidRequest
+	}
+	var raw map[string]any
+	if json.Unmarshal(facts.Output, &raw) != nil {
+		return nil, ErrInvalidRequest
+	}
+	content, ok := raw["content"].([]any)
+	if !ok {
+		return nil, ErrInvalidRequest
+	}
+	isError := false
+	if value, present := raw["isError"]; present {
+		isError, ok = value.(bool)
+		if !ok {
+			return nil, ErrInvalidRequest
+		}
+		delete(raw, "isError")
+	}
+	if len(raw) != 1 {
+		return nil, ErrInvalidRequest
+	}
+	blocks := make(canonical.Array, len(content))
+	for index, value := range content {
+		block, ok := value.(map[string]any)
+		if !ok {
+			return nil, ErrInvalidRequest
+		}
+		blocks[index] = canonical.Map(block)
+	}
+	body, err := canonical.Encode(canonical.Map{
+		"version": int64(1), "toolCallId": facts.Pi.ToolCallID, "toolName": facts.Pi.ToolName,
+		"timestamp": facts.Pi.Timestamp, "content": blocks, "isError": isError,
+	}, canonical.Options{MaxBytes: maximumSessionPiResultBytes, MaxDepth: 64, MaxItems: 100_000})
+	if err != nil {
+		return nil, ErrInvalidRequest
+	}
+	return validatePiBody(body)
+}
+
+func validatePiBody(normalizedCBOR []byte) ([]byte, error) {
 	value, err := canonical.Decode(normalizedCBOR, canonical.Options{MaxBytes: maximumSessionPiResultBytes, MaxDepth: 64, MaxItems: 1_000_000})
 	if err != nil {
 		return nil, ErrInvalidRequest

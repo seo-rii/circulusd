@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hancomac/circulusd/internal/broker"
+	"github.com/hancomac/circulusd/internal/canonical"
 	"github.com/hancomac/circulusd/internal/celld"
 	"github.com/hancomac/circulusd/internal/celldbridge"
 	"github.com/hancomac/circulusd/internal/dependency"
@@ -97,7 +98,37 @@ func (source *nativeHTTPSharedSource) ConfirmBarrier(_ context.Context, request 
 	return celldbridge.BarrierResult{Token: request.Token, Marker: request.Marker, ObservedRevision: current.Revision, BarrierSerial: source.barriers}, nil
 }
 
+type nativePiWriterFixture struct {
+	mcpRuntimeProof
+	lookup   broker.LedgerLookup
+	terminal effectledger.Terminal
+	body     []byte
+	writes   int
+	policy   Bounds
+	fail     bool
+}
+
+func (writer *nativePiWriterFixture) ProbeProduction(ctx context.Context, challenge dependency.ProbeChallenge) (dependency.ProbeResponse, error) {
+	return writer.respond(ctx, challenge)
+}
+
+func (writer *nativePiWriterFixture) MCPResultBounds() Bounds { return writer.policy }
+
+func (writer *nativePiWriterFixture) WriteSessionPiResult(_ context.Context, lookup broker.LedgerLookup, terminal effectledger.Terminal, body []byte) error {
+	writer.writes++
+	writer.lookup, writer.terminal, writer.body = lookup, terminal, body
+	if writer.fail {
+		return ErrStoreUnavailable
+	}
+	return nil
+}
+
 func TestNativeHTTPProductionSessionUsesSameConcreteStorageAndActualToolResponse(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { exerciseNativeHTTPSession(t, false) })
+	t.Run("Pi", func(t *testing.T) { exerciseNativeHTTPSession(t, true) })
+}
+
+func exerciseNativeHTTPSession(t *testing.T, pi bool) {
 	var calls atomic.Int32
 	server := nativeHTTPTestServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); nativeHTTPResult(w, r) })
 	fixture := newNativeHTTPFixture(t, server.URL)
@@ -122,7 +153,8 @@ func TestNativeHTTPProductionSessionUsesSameConcreteStorageAndActualToolResponse
 		t.Fatal(err)
 	}
 	route := broker.Digest(digestWithByte(97))
-	ledger, err := effectledger.NewNativeLedger(effectledger.NativeConfig{Storage: verified, Service: broker.ServiceMCP, RouteDigest: route, Limits: effectledger.ReferenceLimits{MaximumPayloadBytes: 1 << 16, MaximumResultBytes: 1 << 16}, MaximumStateBytes: 1 << 20})
+	ledgerConfig := effectledger.NativeConfig{Storage: verified, Service: broker.ServiceMCP, RouteDigest: route, Limits: effectledger.ReferenceLimits{MaximumPayloadBytes: 1 << 16, MaximumResultBytes: 1 << 16}, MaximumStateBytes: 1 << 20}
+	ledger, err := effectledger.NewNativeLedger(ledgerConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,10 +167,52 @@ func TestNativeHTTPProductionSessionUsesSameConcreteStorageAndActualToolResponse
 	dispatch.EffectID = fixture.effect.Scope.EffectID
 	dispatch.InvocationID = fixture.effect.Scope.InvocationID
 	dispatch.WorkspaceID = fixture.effect.Scope.WorkspaceID
-	command, err := starter.Prepare(context.Background(), dispatch, fixture.effect.Scope.RuntimeRevision, call)
+	var command broker.Digest
+	writer := &nativePiWriterFixture{mcpRuntimeProof: fixture.proofs.runtimeProof}
+	configure := func(starter *SessionDispatchStarter) *SessionDispatchStarter {
+		t.Helper()
+		bound, err := starter.WithPiPublisher(verifyMCPProduction(t, fixture.proofs, SessionPiPublisher(writer)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bound
+	}
+	if pi {
+		tool := canonical.Map{"type": "toolCall", "id": "call_from_pi", "name": call.ToolName, "arguments": call.Input}
+		payload := canonical.Map{"protocol": "pi-agent-core", "version": int64(1), "toolCall": tool}
+		prepare := func() (broker.Digest, error) {
+			return starter.PreparePi(context.Background(), dispatch, fixture.effect.Scope.RuntimeRevision, call.ServerID, payload)
+		}
+		if _, err := prepare(); !errors.Is(err, ErrStoreUnavailable) {
+			t.Fatal("Pi preparation accepted a missing publisher")
+		}
+		if _, err := starter.WithPiPublisher(verifyMCPProduction(t, fixture.proofs, SessionPiPublisher(writer))); !errors.Is(err, ErrInvalidConfiguration) {
+			t.Fatal("accepted a writer without an MCP policy")
+		}
+		writer.policy = testBounds()
+		starter = configure(starter)
+		tool["id"] = ""
+		if _, err := prepare(); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatal("Pi preparation invented an ID")
+		}
+		tool["id"] = "call_from_pi"
+		tool["arguments"] = canonical.Map{}
+		if _, err := prepare(); !errors.Is(err, ErrAuthorityMismatch) {
+			t.Fatal("Pi preparation accepted arguments from another command")
+		}
+		tool["arguments"] = call.Input
+		command, err = prepare()
+		tool["id"] = "other_call"
+		if _, changed := prepare(); changed == nil {
+			t.Fatal("a different Pi call ID reused the claimed command")
+		}
+	} else {
+		command, err = starter.Prepare(context.Background(), dispatch, fixture.effect.Scope.RuntimeRevision, call)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
+	before := time.Now().UnixMilli()
 	claimer := newSessionClaimer(t, dispatch, command)
 	observed := &nativeHTTPObservedStarter{starter: starter}
 	consumer, err := broker.NewDispatchConsumer(dependencycontract.Verify(t, claimer.ProductionProofs, broker.DispatchStartClaimer(claimer), []dependency.AtomicGroup{dependency.AtomicCommandReceipt, dependency.AtomicEffectLifecycle}), map[broker.EffectService]broker.DispatchStarter{broker.ServiceMCP: observed}, time.Second)
@@ -155,6 +229,46 @@ func TestNativeHTTPProductionSessionUsesSameConcreteStorageAndActualToolResponse
 	result, err := DecodeSessionDispatchResult(facts.Terminal.Result, testBounds())
 	if err != nil || len(result.Output) == 0 || result.ExternalCommitID != "" {
 		t.Fatal("native Session result was missing or invented a commit ID")
+	}
+	if pi {
+		if result.Pi == nil || result.Pi.ToolCallID != "call_from_pi" || result.Pi.ToolName != call.ToolName ||
+			result.Pi.Timestamp < before || result.Pi.Timestamp > time.Now().UnixMilli() ||
+			string(result.Output) != `{"content":[{"type":"text","text":"actual fixture result"}],"isError":false}` {
+			t.Fatal("native response lost its original bytes, exact Pi identity or observed timestamp")
+		}
+		if writer.writes != 1 || writer.lookup != sessionLookup(dispatch) || writer.terminal.ResultRef != facts.Terminal.ResultRef ||
+			writer.terminal.ExternalCommitID != facts.Terminal.ExternalCommitID || !bytes.Equal(writer.terminal.Result, facts.Terminal.Result) {
+			t.Fatal("published terminal did not match the durable occurrence")
+		}
+		body, err := ValidateSessionPiResult(facts.Terminal.Result, writer.body, testBounds())
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer.fail = true
+		if err := starter.PublishPiResult(context.Background(), sessionLookup(dispatch)); !errors.Is(err, ErrStoreUnavailable) {
+			t.Fatal("lost publication acknowledgement was reported as success")
+		}
+		writer.fail = false
+		reopened, err := effectledger.NewNativeLedger(ledgerConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted, err := NewProductionSessionDispatchStarter(gateway, verifyMCPProduction(t, fixture.proofs, reopened), route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restarted = configure(restarted)
+		foreign := sessionLookup(dispatch)
+		foreign.InvocationID = mustID(t, identity.Invocation)
+		if err := restarted.PublishPiResult(context.Background(), foreign); err == nil || writer.writes != 2 {
+			t.Fatal("foreign lookup published the original result")
+		}
+		if err := restarted.PublishPiResult(context.Background(), sessionLookup(dispatch)); err != nil ||
+			writer.writes != 3 || !bytes.Equal(writer.body, body) || calls.Load() != 1 {
+			t.Fatalf("restarted result publication altered the body or called the provider: %v", err)
+		}
+	} else if result.Pi != nil || writer.writes != 0 {
+		t.Fatal("legacy dispatch acquired invented Pi metadata")
 	}
 	loaded, err := factory.repository.Load(context.Background(), fixture.effect.Scope.InvocationID)
 	if !errors.Is(err, ErrInvocationNotFound) || loaded.Effect.Scope.InvocationID != (identity.ID{}) {

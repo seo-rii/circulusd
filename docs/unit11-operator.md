@@ -522,10 +522,13 @@ Ed25519 proof. The server constructor creates no listener or infrastructure.
 the complete original request and contain the immutable ledger observation,
 normalized Pi body and digest. Model validation preserves original decimal
 costs, cache counters and fractional tool arguments while matching the completed
-ledger's text, tool order/arguments and finish reason. MCP is enabled only by an
-explicit immutable bounds policy and requires ledger Output already containing
-the exact Pi tool-result envelope. Generic MCP bytes and model records missing
-Pi metadata cannot be completed with invented timestamps, models or costs.
+ledger's text, tool order/arguments and finish reason. MCP requires an
+explicit immutable bounds policy. Legacy v1 observations must already contain
+the exact Pi tool result as their output. Native v2 observations retain the
+original MCP result JSON with the tool call identity and the time observed by
+the gateway. The resolver reconstructs the canonical Pi body and requires a
+byte-for-byte match with the published body. Generic JSON without this
+binding remains ineligible for Pi settlement.
 
 `providerresult.New` retains a verified native reader and implements the broker's
 `ResultResolver`; separately challenge this operational resolver before passing
@@ -533,6 +536,41 @@ its seal to `Graph.SessionBroker`. The concrete writer and Storage bridge below
 still require native source qualification and fresh crash-durability evidence.
 Local signed fixtures exercise
 these contracts only and do not promote §53 or `AdmissionReady`.
+
+### Publishing native MCP results for Pi
+
+Bind a qualified `providerresult.PersistentRecords` as
+`mcpgateway.SessionPiPublisher` with `SessionDispatchStarter.WithPiPublisher`.
+Use the returned starter for both preparation and dispatch. The writer and
+native observation ledger must share a verified atomic domain. Configure
+the writer and the read-side `RecordResolver` with the same MCP bounds.
+
+The trusted Session adapter must supply the authenticated Pi Agent Core v1
+tool request payload to `PreparePi` and select the registered server. The MCP
+dispatch must already name that tool and carry the digest for the selected
+server, name and arguments. `PreparePi` binds the original `toolCall.id` to
+the command digest consumed by `StartExactAttempt`. Neither the JSON-RPC ID
+nor the invocation ID can substitute for the Pi ID. Routing a Worker's
+`external-tool/call` request to an authorized MCP dispatch remains the
+responsibility of the service composition. The ordinary `Prepare` path
+continues to produce legacy observations.
+
+After a committed native response, the starter records the original JSON and
+gateway observation time in milliseconds. Publication stores that ledger
+envelope and the normalized Pi CBOR together under the ledger's commit and
+artifact references. Ledger completion and result publication are separate
+writes. If the publication acknowledgement is lost, call `PublishPiResult`
+with the exact original ledger lookup. It rechecks the committed command and
+reuses the stored timestamp without contacting the MCP server. The usual
+qualified result resolver supplies the Pi body to Session settlement.
+
+Only text and image blocks representable in the Pi v1 result are accepted.
+An omitted `isError` means false. An explicit true value is retained. Extra
+fields, structured content, unsupported blocks and duplicate keys prevent
+publication. The raw result and the normalized body must each fit within
+1 MiB and applicable configured bounds. Pi also checks the active model's
+image support. Failed normalization leaves the committed observation intact
+and grants no permission to execute the tool again.
 
 ## Native result persistence and genesis transport
 
