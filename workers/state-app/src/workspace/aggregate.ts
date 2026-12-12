@@ -2969,7 +2969,9 @@ async function applyCommandToHotState(
       now < active.expiresAt &&
       queued !== undefined &&
       !queued.canceled &&
-      now < queued.acquireDeadline
+      now < queued.acquireDeadline &&
+      // A longer turn lease must pass the event fence and persist below.
+      authority.turnLeaseExpiresAt <= queued.authority.turnLeaseExpiresAt
     ) {
       if (!authorityCanRefreshQueuedAdmission(authority, queued.authority)) {
         workspaceError("STALE_GENERATION", "queued lease acquisition authority is stale");
@@ -3219,9 +3221,10 @@ async function applyCommandToHotState(
         );
       }
 
-      const queued = next.writeQueue.find(
+      const queuedIndex = next.writeQueue.findIndex(
         (entry) => entry.authority.invocationId === authority.invocationId,
       );
+      const queued = next.writeQueue[queuedIndex];
       if (queued !== undefined) {
         if (queued.canceled || now >= queued.acquireDeadline) {
           workspaceError("FAILED_PRECONDITION", "the prior lease admission is no longer live");
@@ -3253,13 +3256,17 @@ async function applyCommandToHotState(
             commandDigest,
           );
         }
+        // Preserve the FIFO slot and acquisition deadline. An older, still
+        // valid admission must not shorten a lease already refreshed here.
+        const extended = authority.turnLeaseExpiresAt > queued.authority.turnLeaseExpiresAt;
+        if (extended) next.writeQueue[queuedIndex] = { ...queued, authority };
         const outcome: WorkspaceCommandOutcome = {
           kind: "write_lease_queued",
           invocationId: authority.invocationId,
           enqueueSequence: queued.enqueueSequence,
           queuePosition: queuePosition(next, queued.enqueueSequence),
         };
-        return advanced.changed
+        return advanced.changed || extended
           ? committedResult(state, next, outcome, commandDigest)
           : noMutationResult(state, outcome, commandDigest, true);
       }

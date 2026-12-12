@@ -786,6 +786,55 @@ describe("Workspace hot-state retention", () => {
   }, 120_000);
 
 
+  it("persists a queued writer's longer turn lease without moving its FIFO slot", async () => {
+    const host = await workspaceHost();
+    const holder = await host.acquire("holder", "lease-holder");
+    const wait = (turnLeaseExpiresAt: number) => host.acquireCommand("A", "lease-A", {
+      overrides: { turnLeaseExpiresAt, expiresAt: turnLeaseExpiresAt },
+    });
+    const first = await host.execute(wait(2_000));
+    const queued = await host.readState();
+    const stale = { ...wait(4_000), expectedEventSequence: host.sequence - 1 };
+    await expectCode(host.execute(stale), "CONFLICT");
+    await expectCode(host.execute({ ...wait(4_000), acquireDeadline: FAR - 1 } as WorkspaceCommand), "IDEMPOTENCY_CONFLICT");
+    await expectCode(host.execute(host.acquireCommand("A", "lease-A", {
+      overrides: { turnLeaseExpiresAt: 4_000, turnLeaseGeneration: 2 },
+    })), "STALE_GENERATION");
+    await expectCode(host.execute(wait(1_000)), "FAILED_PRECONDITION");
+    expect(await host.readState()).toEqual(queued);
+    const refreshed = await host.execute(wait(4_000));
+    expect(refreshed.outcome).toEqual(first.outcome);
+    expect(refreshed.replayed).toBe(false);
+    expect(host.sequence).toBe(queued.eventSequence + 1);
+    host.restart();
+    const durable = await host.readState();
+    expect(durable.writeQueue[0]?.authority.turnLeaseExpiresAt).toBe(4_000);
+    expect(durable.nextLeaseEnqueueSequence).toBe(queued.nextLeaseEnqueueSequence);
+    expect((await host.execute(stale)).replayed).toBe(true);
+    expect((await host.execute(wait(2_000))).replayed).toBe(true);
+    expect(await host.readState()).toEqual(durable);
+    host.advance(1_000);
+    expect((await host.execute(host.acquireCommand("B", "lease-B"))).outcome)
+      .toMatchObject({ kind: "write_lease_queued", queuePosition: 2 });
+    await host.release(holder);
+    expect((await host.execute(wait(4_000))).outcome)
+      .toMatchObject({ kind: "write_lease_acquired", lease: { invocationId: "A", expiresAt: 4_000 } });
+  });
+
+  it("refreshes a later waiter after release while the earlier waiter retains the head", async () => {
+    const host = await workspaceHost();
+    const holder = await host.acquire("holder", "lease-holder");
+    await host.execute(host.acquireCommand("A", "lease-A"));
+    const wait = (turnLeaseExpiresAt: number) => host.acquireCommand("B", "lease-B", { overrides: { turnLeaseExpiresAt } });
+    const first = await host.execute(wait(2_000));
+    await host.release(holder);
+    const updated = await host.execute(wait(4_000));
+    expect(updated.outcome).toEqual(first.outcome);
+    expect(updated.replayed).toBe(false);
+    host.restart();
+    expect((await host.readState()).writeQueue.map(({ authority }) => authority.turnLeaseExpiresAt)).toEqual([FAR, 4_000]);
+  });
+
   it("bounds the write queue and keeps the workspace usable when it is full", async () => {
     const host = await workspaceHost();
     const holder = await host.acquire("holder", "lease-holder");
