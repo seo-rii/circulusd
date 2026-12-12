@@ -137,3 +137,61 @@ func sessionPiToolFixture(t *testing.T) []byte {
 	t.Fatal("actual Pi tool fixture missing")
 	return nil
 }
+
+func TestSessionPiNativeResultMatchesBoundCallAndRawJSON(t *testing.T) {
+	raw := []byte(`{"content":[{"type":"text","text":"done"},{"type":"image","data":"AQID","mimeType":"image/png"}],"isError":true}`)
+	ledger := canonical.Map{"version": int64(2), "output": canonical.Bytes(raw), "externalCommitId": "",
+		"toolCallId": "call_1", "toolName": "echo", "timestamp": int64(1700000000123)}
+	body := canonical.Map{"version": int64(1), "toolCallId": "call_1", "toolName": "echo", "timestamp": int64(1700000000123),
+		"content": canonical.Array{canonical.Map{"type": "text", "text": "done"},
+			canonical.Map{"type": "image", "data": "AQID", "mimeType": "image/png"}}, "isError": true}
+	encode := func(value canonical.Value) []byte {
+		t.Helper()
+		data, err := canonical.Encode(value, canonical.DefaultOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	facts, pi := encode(ledger), encode(body)
+	if got, err := ValidateSessionPiResult(facts, pi, testBounds()); err != nil || !bytes.Equal(got, pi) {
+		t.Fatalf("native tool response did not reach Pi: %v", err)
+	}
+	for key, replacement := range (canonical.Map{"toolCallId": "other", "toolName": "other", "timestamp": int64(1), "content": canonical.Array{}, "isError": false}) {
+		old := body[key]
+		body[key] = replacement
+		if _, err := ValidateSessionPiResult(facts, encode(body), testBounds()); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("changed Pi %s accepted: %v", key, err)
+		}
+		body[key] = old
+	}
+	for _, invalid := range []string{
+		`{"content":[]}`,
+		`{"content":[{"type":"text","text":"done"},{"type":"image","data":"AQID","mimeType":"image/png"}],"isError":false}`,
+		`{"content":[{"type":"audio","data":"AQID"}]}`,
+		`{"content":[{"type":"text","text":"done","extra":true}]}`,
+		`{"content":[],"content":[]}`, `{"content":null}`, `{"content":[],"isError":null}`, `{"content":[],"toolCallId":"server"}`,
+	} {
+		ledger["output"] = canonical.Bytes(invalid)
+		if _, err := ValidateSessionPiResult(encode(ledger), pi, testBounds()); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("unsupported or mismatched native response accepted: %v", err)
+		}
+	}
+}
+
+func TestNativePiBodyRejectsUnsupportedJSON(t *testing.T) {
+	for _, raw := range []string{
+		`{}`, `{"content":null}`, `{"content":"not an array"}`, `{"content":[],"isError":null}`,
+		`{"content":[],"content":[]}`, `{"content":[],"toolCallId":"server"}`,
+		`{"content":[],"structuredContent":{"value":1}}`, `{"content":[],"_meta":{}}`,
+		`{"content":[{"type":"resource","resource":{}}]}`, `{"content":[{"type":"text","text":null}]}`,
+		`{"content":[{"type":"text","text":"ok","text":"ok"}]}`,
+		`{"content":[{"type":"image","mimeType":"image/png"}]}`,
+		`{"content":[{"type":"text","text":"ok","unexpected":true}]}`,
+	} {
+		result := SessionDispatchResult{Pi: &SessionPiMetadata{ToolCallID: "trusted", ToolName: "echo", Timestamp: 1234}, Output: []byte(raw)}
+		if body, err := result.nativePiBody(); body != nil || !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("unsupported result accepted: %s", raw)
+		}
+	}
+}

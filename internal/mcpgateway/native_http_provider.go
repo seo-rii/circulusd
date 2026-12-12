@@ -393,7 +393,7 @@ func (provider *nativeHTTPProvider) Start(ctx context.Context, command ProviderC
 		return ProviderStartResult{}, ErrInvalidRequest
 	}
 	if command.Session != (SessionProviderPermit{}) {
-		_, commandDigest, err := encodeSessionDispatchPayload(command.Scope.RuntimeRevision, command.Server.ServerID, command.ToolName, command.InputCanonical, provider.factory.validator.bounds)
+		_, commandDigest, err := encodeSessionDispatchPayload(command.Scope.RuntimeRevision, command.Server.ServerID, command.ToolName, command.Session.piToolCallID, command.InputCanonical, provider.factory.validator.bounds)
 		if err != nil || Digest(commandDigest) != command.Session.CommandDigest {
 			return ProviderStartResult{}, ErrAuthorityMismatch
 		}

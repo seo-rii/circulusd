@@ -262,7 +262,7 @@ func TestSessionDispatchRecordsClaimedCommandRejectedBeforeProviderIOAsFailed(t 
 			if err != nil {
 				t.Fatal(err)
 			}
-			payload, _, err := encodeSessionDispatchPayload(fixture.scope.RuntimeRevision, call.ServerID, call.ToolName, input, testBounds())
+			payload, _, err := encodeSessionDispatchPayload(fixture.scope.RuntimeRevision, call.ServerID, call.ToolName, "", input, testBounds())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -382,7 +382,7 @@ func TestSessionDispatchCanonicalEnvelopesAllowConfiguredPayloadPlusOverhead(t *
 	bounds.MaxInputBytes = hardMaxInputBytes
 	maximumInput := bytes.Repeat([]byte{'i'}, int(bounds.MaxInputBytes))
 	if _, _, err := encodeSessionDispatchPayload(
-		mustID(t, identity.RuntimeRevision), "server", "tool", maximumInput, bounds,
+		mustID(t, identity.RuntimeRevision), "server", "tool", "", maximumInput, bounds,
 	); err != nil {
 		t.Fatalf("encodeSessionDispatchPayload(maximum input) error = %v", err)
 	}

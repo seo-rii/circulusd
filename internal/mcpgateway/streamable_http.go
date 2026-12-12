@@ -100,12 +100,11 @@ type mcpRPCMessage struct {
 	Error   json.RawMessage `json:"error,omitempty"`
 }
 
-// decodeMCPMessage rejects duplicate keys, invalid UTF-8, and excessive nesting
-// before decoding the envelope. Server requests are never dispatched by this port.
-func decodeMCPMessage(data []byte) (mcpRPCMessage, error) {
-	var message mcpRPCMessage
+// validateMCPJSON applies the same UTF-8, nesting and duplicate-key checks
+// to wire envelopes and to the raw results read back from the ledger.
+func validateMCPJSON(data []byte) error {
 	if !utf8.Valid(data) {
-		return message, ErrProtocolMismatch
+		return ErrProtocolMismatch
 	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	var walk func(int) error
@@ -150,10 +149,18 @@ func decodeMCPMessage(data []byte) (mcpRPCMessage, error) {
 		return nil
 	}
 	if walk(0) != nil {
-		return message, ErrProtocolMismatch
+		return ErrProtocolMismatch
 	}
 	if _, err := d.Token(); !errors.Is(err, io.EOF) {
-		return message, ErrProtocolMismatch
+		return ErrProtocolMismatch
+	}
+	return nil
+}
+
+func decodeMCPMessage(data []byte) (mcpRPCMessage, error) {
+	var message mcpRPCMessage
+	if err := validateMCPJSON(data); err != nil {
+		return message, err
 	}
 	// Bind envelope members by exact name. Unmarshalling into the struct would
 	// also bind case variants such as "Result" (BUG-011 class), so such a

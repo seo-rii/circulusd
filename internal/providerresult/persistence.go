@@ -375,3 +375,36 @@ func persistenceError(ctx context.Context, err error) error {
 }
 
 var _ Records = (*PersistentRecords)(nil)
+
+// MCPResultBounds returns a copy of the publication policy. A model-only
+// store has zero bounds and cannot be bound to a Pi MCP starter.
+func (store *PersistentRecords) MCPResultBounds() mcpgateway.Bounds {
+	if store == nil || !store.mcpEnabled {
+		return mcpgateway.Bounds{}
+	}
+	return store.mcpBounds
+}
+
+// WriteSessionPiResult accepts the terminal producer's checked MCP observation.
+// Preserve the original ledger bytes and the independently validated Pi body
+// together under the exact references assigned to this occurrence.
+func (store *PersistentRecords) WriteSessionPiResult(ctx context.Context, lookup broker.LedgerLookup, terminal effectledger.Terminal, body []byte) error {
+	if lookup.Service != broker.ServiceMCP || terminal.Status != effectledger.TerminalCommitted {
+		return broker.ErrInvalidEffectState
+	}
+	if len(body) == 0 || len(body) > stateappclient.MaximumProviderResultBytes {
+		return stateappclient.ErrInvalidResponse
+	}
+	_, err := store.WriteCommittedResult(ctx, CommittedRecord{
+		Request: stateappbroker.ResultRequest{
+			TenantID: lookup.TenantID, WorkspaceID: lookup.WorkspaceID, SessionID: lookup.SessionID,
+			EffectID: lookup.EffectID, InvocationID: lookup.InvocationID, RequestDigest: lookup.RequestDigest,
+			ExternalCommitID: terminal.ExternalCommitID, ResultRef: terminal.ResultRef,
+		},
+		Service: broker.ServiceMCP, Status: terminal.Status, LedgerResult: terminal.Result,
+		CanonicalCBOR: body, PayloadDigest: broker.Digest(sha256.Sum256(body)),
+	})
+	return err
+}
+
+var _ mcpgateway.SessionPiPublisher = (*PersistentRecords)(nil)

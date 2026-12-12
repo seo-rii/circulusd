@@ -597,6 +597,7 @@ type SessionProviderPermit struct {
 	start           broker.DispatchStartPermit
 	seal            *struct{}
 	source          *nativeSessionSource
+	piToolCallID    string
 }
 
 func (permit SessionProviderPermit) Open() (broker.DispatchStartPermit, bool) {
