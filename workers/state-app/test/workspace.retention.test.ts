@@ -257,7 +257,7 @@ async function workspaceHost() {
     if (acquired.outcome.kind !== "write_lease_acquired") throw new Error("expected a lease");
     return acquired.outcome.lease;
   };
-  const prepareWrite = (lease: WorkspaceWriteLease, ticketId: string) => execute({
+  const writeCommand = (lease: WorkspaceWriteLease, ticketId: string, ticketTtlMs = 60_000) => ({
     kind: "prepare_materialization",
     ticketId,
     accessMode: "read_write",
@@ -267,8 +267,10 @@ async function workspaceHost() {
     backend: lease.backend,
     projectionGeneration: lease.projectionGeneration,
     leaseFence: fence(lease),
-    ticketTtlMs: 60_000,
+    ticketTtlMs,
   } as WorkspaceCommand);
+  const prepareWrite = (lease: WorkspaceWriteLease, ticketId: string, ticketTtlMs = 60_000) =>
+    execute(writeCommand(lease, ticketId, ticketTtlMs));
   const commitLease = async (
     lease: WorkspaceWriteLease,
     ticketId: string,
@@ -307,6 +309,7 @@ async function workspaceHost() {
     acquireCommand,
     acquire,
     prepareWrite,
+    writeCommand,
     commitLease,
     commitCycle,
     readOnlyCommand,
@@ -785,6 +788,98 @@ describe("Workspace hot-state retention", () => {
       .toBe("materialization_prepared");
   }, 120_000);
 
+
+  it("caps live write tickets independently and settles an archived ticket after restart", async () => {
+    const host = await workspaceHost();
+    const lease = await host.acquire("holder", "lease-holder");
+    const first = await host.prepareWrite(lease, "write-0", 1_000);
+    for (let index = 1; index < 32; index += 1) await host.prepareWrite(lease, `write-${index}`, 1_000);
+    await host.readOnlyCycle(1, 60_000);
+    const full = await host.readState();
+    expect(full.materializationTickets).toHaveLength(33);
+    const replay = await host.prepareWrite(lease, "write-0", 1_000);
+    expect(replay.outcome).toEqual(first.outcome);
+    expect(replay.replayed).toBe(true);
+    await expectCode(host.prepareWrite(lease, "write-0", 2_000), "IDEMPOTENCY_CONFLICT");
+    await expectCode(host.prepareWrite(lease, "new", 1_000), "RESOURCE_EXHAUSTED");
+    expect(await host.readState()).toEqual(full);
+    host.advance(1_000);
+    await expectCode(host.prepareWrite(lease, "write-0", 1_000), "LEASE_EXPIRED");
+    await host.execute({ kind: "reconcile_write_queue" } as WorkspaceCommand);
+    host.restart();
+    const compact = await host.readState();
+    expect(compact.materializationTickets.map(({ ticketId }) => ticketId)).toEqual(["read-ticket-1"]);
+    expect(compact.archive.size - full.archive.size).toBeLessThanOrEqual(WORKSPACE_HOT_RETENTION.archiveMovesPerCommand);
+    expect(compact.pendingWriteSettlements?.ticketIds.length).toBeGreaterThan(0);
+    await host.execute({ kind: "reconcile_write_queue" } as WorkspaceCommand);
+    expect((await host.readState()).pendingWriteSettlements).toBeUndefined();
+    await expectCode(host.prepareWrite(lease, "write-0", 1_000), "ALREADY_EXISTS");
+    await host.prepareWrite(lease, "new", 1_000);
+    host.restart();
+    const { command, committed } = await host.commitLease(lease, "write-0", 1);
+    expect((await host.replay(command)).outcome).toEqual(committed.outcome);
+    expect((await host.readState()).materializationTickets.map(({ ticketId }) => ticketId)).toEqual(["read-ticket-1"]);
+  }, 120_000);
+
+  it("never carries a retired write ticket into the next lease generation", async () => {
+    const host = await workspaceHost();
+    const first = await host.acquire("first", "lease-first");
+    await host.prepareWrite(first, "retired", 1);
+    await host.execute({ kind: "reconcile_write_queue" } as WorkspaceCommand);
+    host.restart();
+    expect((await host.readState()).materializationTickets).toEqual([]);
+    await host.release(first);
+    const next = await host.acquire("first", "lease-second", {
+      overrides: { dispatchAttempt: 2 },
+      projectionGeneration: 2,
+    });
+    expect(next.leaseGeneration).toBeGreaterThan(first.leaseGeneration);
+    await expectCode(host.prepareWrite(next, "retired"), "ALREADY_EXISTS");
+    await expectCode(host.commitLease(next, "retired", 1), "NOT_FOUND");
+    await host.prepareWrite(next, "fresh");
+    await host.commitLease(next, "fresh", 1);
+  });
+
+  it("bounds write settlement IDs even when the archive has no insertion budget", async () => {
+    const host = await workspaceHost();
+    const lease = await host.acquire("no-budget", "lease-no-budget");
+    let state = await host.readState();
+    for (let index = 0; index < 64; index += 1) {
+      const command = { ...host.writeCommand(lease, `temporary-${index}`, 1), now: 2_000 + index,
+        expectedEventSequence: state.eventSequence };
+      state = (await applyWorkspaceCommand(state, command)).state;
+    }
+    expect(state.materializationTickets).toHaveLength(1);
+    expect(state.pendingWriteSettlements?.ticketIds).toHaveLength(63);
+    const stale = structuredClone(state);
+    stale.pendingWriteSettlements!.leaseGeneration += 1;
+    expect(() => assertWorkspaceInvariants(stale)).toThrow();
+    await expectCode(applyWorkspaceCommand(state, { ...host.writeCommand(lease, "overflow", 1),
+      expectedEventSequence: state.eventSequence, now: 2_064 }), "RESOURCE_EXHAUSTED");
+  });
+
+  it("drains over-limit legacy write tickets without losing settlement behind the archive budget", async () => {
+    const host = await workspaceHost();
+    const lease = await host.acquire("legacy", "lease-legacy");
+    await host.prepareWrite(lease, "legacy-0", 100);
+    const legacy = await host.readState();
+    for (let index = 1; index < 35; index += 1) {
+      const ticketId = `legacy-${index}`;
+      legacy.materializationTickets.push({ ...structuredClone(legacy.materializationTickets[0]!), ticketId });
+      legacy.knownMaterializationTicketIds.push(ticketId);
+    }
+    await host.overwriteStoredState(legacy);
+    host.restart();
+    expect((await host.prepareWrite(lease, "legacy-0", 100)).replayed).toBe(true);
+    await expectCode(host.prepareWrite(lease, "more"), "RESOURCE_EXHAUSTED");
+    host.advance(100);
+    await host.prepareWrite(lease, "after-expiry");
+    host.restart();
+    const state = await host.readState();
+    expect(state.materializationTickets.map(({ ticketId }) => ticketId)).toEqual(["after-expiry"]);
+    expect(state.archive.size).toBeLessThanOrEqual(WORKSPACE_HOT_RETENTION.archiveMovesPerCommand);
+    await host.commitLease(lease, "legacy-34", 1);
+  });
 
   it("persists a queued writer's longer turn lease without moving its FIFO slot", async () => {
     const host = await workspaceHost();

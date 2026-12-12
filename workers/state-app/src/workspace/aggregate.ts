@@ -687,6 +687,7 @@ function setLeaseHistory(
 }
 
 function dropWriteTicketsForLease(state: WorkspaceAggregateState, leaseId: string): void {
+  delete state.pendingWriteSettlements;
   state.materializationTickets = state.materializationTickets.filter(
     (ticket) => ticket.accessMode === "read_only" || ticket.leaseId !== leaseId,
   );
@@ -797,6 +798,25 @@ async function archivedReservation(
     workspaceError("FAILED_PRECONDITION", "archived ID reservation is malformed");
   }
   return true;
+}
+
+// Older ticket reservations and read-only tickets have a bare marker. Only
+// an authenticated write receipt for the current lease permits settlement.
+async function archivedTicket(
+  state: WorkspaceAggregateState,
+  port: WorkspaceArchivePort | undefined,
+  ticketId: string,
+): Promise<"reserved" | "settleable" | null> {
+  const entry = await availableArchive(state, port)?.get(archiveKey.ticketId(ticketId));
+  if (entry === undefined || entry === null) return null;
+  if (entry.kind === "marker") return "reserved";
+  if (entry.kind !== "row") workspaceError("FAILED_PRECONDITION", "invalid archived ticket reservation");
+  const row = validatedExactKeys(entry.value, ["ticketId", "leaseId", "leaseGeneration"], "archived write ticket");
+  if (row.ticketId !== ticketId) workspaceError("FAILED_PRECONDITION", "archived ticket ID mismatch");
+  const leaseId = validatedIdentifier(row.leaseId, "archived write lease ID");
+  const generation = validatedInteger(row.leaseGeneration, "archived write lease generation", 1);
+  const lease = state.activeWriteLease;
+  return lease !== null && lease.leaseId === leaseId && lease.leaseGeneration === generation ? "settleable" : "reserved";
 }
 
 function invocationIsHot(state: WorkspaceAggregateState, invocationId: string): boolean {
@@ -1050,14 +1070,48 @@ async function archiveReservedIds(
   return kept;
 }
 
-/** Drops read-only tickets whose lifetime ended at trusted time `now`. */
-function pruneExpiredReadOnlyTickets(state: WorkspaceAggregateState, now: number): boolean {
-  const live = state.materializationTickets.filter(
-    (ticket) => ticket.accessMode !== "read_only" || now < ticket.expiresAt,
-  );
-  const changed = live.length !== state.materializationTickets.length;
-  state.materializationTickets = live;
-  return changed;
+function writeTicketMatchesLease(ticket: WorkspaceMaterializationTicket, lease: WorkspaceWriteLease): boolean {
+  return ticket.leaseId === lease.leaseId && ticket.leaseGeneration === lease.leaseGeneration &&
+    ticket.invocationId === lease.invocationId && ticket.requestDigest === lease.requestDigest &&
+    ticket.effectId === lease.effectId && ticket.sessionId === lease.sessionId &&
+    ticket.sandboxId === lease.sandboxId && ticket.backend === lease.backend &&
+    ticket.dispatchAttempt === lease.dispatchAttempt && ticket.turnLeaseGeneration === lease.turnLeaseGeneration &&
+    ticket.placementGeneration === lease.placementGeneration && ticket.sandboxGeneration === lease.sandboxGeneration &&
+    ticket.projectionGeneration === lease.projectionGeneration && ticket.authorizationGeneration === lease.authorizationGeneration;
+}
+
+/** Expiry ends materialization. An already running writer may still settle the
+ * exact lease, so replace its full ticket with a lease-bound ID reservation. */
+async function pruneExpiredTickets(state: WorkspaceAggregateState, now: number, session: ArchiveSession): Promise<void> {
+  const lease = state.activeWriteLease;
+  if (lease === null || now >= lease.expiresAt) {
+    delete state.pendingWriteSettlements;
+    state.materializationTickets = state.materializationTickets.filter((ticket) => now < ticket.expiresAt);
+    return;
+  }
+
+  const pending = state.pendingWriteSettlements?.ticketIds ?? [];
+  state.materializationTickets = state.materializationTickets.filter((ticket) => {
+    if (now < ticket.expiresAt) return true;
+    if (ticket.accessMode === "read_write" && ticket.revision === lease.baseRevision && writeTicketMatchesLease(ticket, lease)) {
+      // Only pre-limit states can exceed this backlog. Drain those in batches
+      // without dropping a settlement proof or admitting more write tickets.
+      if (pending.length >= WORKSPACE_HOT_RETENTION.unarchivedWriteTickets) return true;
+      pending.push(ticket.ticketId);
+    }
+    return false;
+  });
+  const { leaseId, leaseGeneration } = lease;
+  if (session.port !== undefined && pending.length > 0) {
+    const moved = new Set(pending.splice(0, session.remaining));
+    for (const ticketId of moved) {
+      await session.port.putRow(archiveKey.ticketId(ticketId), { ticketId, leaseId, leaseGeneration });
+      session.remaining -= 1;
+    }
+    state.knownMaterializationTicketIds = state.knownMaterializationTicketIds.filter((id) => !moved.has(id));
+  }
+  if (pending.length > 0) state.pendingWriteSettlements = { leaseId, leaseGeneration, ticketIds: pending };
+  else delete state.pendingWriteSettlements;
 }
 
 interface EncodedWeight {
@@ -1232,7 +1286,7 @@ async function compactHotState(
   );
   state.knownMaterializationTicketIds = await archiveReservedIds(
     state.knownMaterializationTicketIds,
-    new Set(state.materializationTickets.map((ticket) => ticket.ticketId)),
+    new Set([...state.materializationTickets.map((ticket) => ticket.ticketId), ...(state.pendingWriteSettlements?.ticketIds ?? [])]),
     WORKSPACE_HOT_RETENTION.knownMaterializationTicketIds,
     archiveKey.ticketId,
     session,
@@ -1938,6 +1992,7 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
       "leaseHistory",
       "leaseConflicts",
       "materializationTickets",
+      ...(state.pendingWriteSettlements === undefined ? [] : ["pendingWriteSettlements"]),
       "knownLeaseIds",
       "knownMaterializationTicketIds",
       "invocationLedger",
@@ -2518,6 +2573,18 @@ export function assertWorkspaceInvariants(state: WorkspaceAggregateState): void 
     }
   }
 
+  if (state.pendingWriteSettlements !== undefined) {
+    const pending = state.pendingWriteSettlements;
+    validatedExactKeys(pending, ["leaseId", "leaseGeneration", "ticketIds"], "pending write settlements");
+    if (!state.activeWriteLease || pending.leaseId !== state.activeWriteLease.leaseId ||
+      pending.leaseGeneration !== state.activeWriteLease.leaseGeneration || !Array.isArray(pending.ticketIds) ||
+      pending.ticketIds.length < 1 || pending.ticketIds.length > WORKSPACE_HOT_RETENTION.unarchivedWriteTickets ||
+      new Set(pending.ticketIds).size !== pending.ticketIds.length ||
+      pending.ticketIds.some((id) => !knownTicketIds.has(id) || activeTicketIds.has(id))) {
+      workspaceError("FAILED_PRECONDITION", "pending write settlements do not match the active lease");
+    }
+  }
+
   if (referencedPins.size !== pins.size) {
     workspaceError("FAILED_PRECONDITION", "pinned snapshot has no read-only ticket");
   }
@@ -2684,9 +2751,8 @@ export async function applyWorkspaceCommand(
     }
     return result;
   }
-  // Every mutation also drops read-only tickets that expired at trusted time and
-  // moves records beyond the retention windows into the archive.
-  pruneExpiredReadOnlyTickets(result.state, context?.transactionTime ?? command.now);
+  // Both operations share one archive insertion budget and transaction.
+  await pruneExpiredTickets(result.state, context?.transactionTime ?? command.now, session);
   await compactHotState(result.state, session);
   assertWorkspaceInvariants(result.state);
   return result;
@@ -3140,7 +3206,7 @@ async function applyCommandToHotState(
     }
     if (
       state.knownMaterializationTicketIds.includes(ticketId) ||
-      await archivedReservation(state, session.port, archiveKey.ticketId(ticketId))
+      await archivedTicket(state, session.port, ticketId) !== null
     ) {
       workspaceError(
         "ALREADY_EXISTS",
@@ -3616,12 +3682,13 @@ async function applyCommandToHotState(
         kind: "write_queue_reconciled",
         promotedInvocationId: advanced.promotedInvocationId,
       };
-      // Reconciliation is also the housekeeping entry point for expired
-      // read-only tickets, which applyWorkspaceCommand prunes on mutation.
-      const expiredTickets = next.materializationTickets.some(
-        (ticket) => ticket.accessMode === "read_only" && now >= ticket.expiresAt,
-      );
-      return advanced.changed || expiredTickets
+      // Reconcile can reclaim expired tickets and finish an archive batch
+      // even if no writer changed its lease or queue position.
+      const pending = next.pendingWriteSettlements?.ticketIds.length ?? 0;
+      const expiredTickets = next.materializationTickets.some((ticket) =>
+        now >= ticket.expiresAt && (ticket.accessMode === "read_only" || pending < WORKSPACE_HOT_RETENTION.unarchivedWriteTickets));
+      const canArchive = pending > 0 && session.port !== undefined && session.remaining > 0;
+      return advanced.changed || expiredTickets || canArchive
         ? committedResult(state, next, outcome, commandDigest)
         : noMutationResult(state, outcome, commandDigest, false);
     }
@@ -3710,6 +3777,11 @@ async function applyCommandToHotState(
         if (requestedRevision !== lease.baseRevision) {
           workspaceError("CONFLICT", "materialization revision does not match the lease base");
         }
+        const writes = next.materializationTickets.filter((ticket) => ticket.accessMode === "read_write");
+        if (writes.filter((ticket) => now < ticket.expiresAt).length >= WORKSPACE_HOT_RETENTION.liveWriteTickets ||
+          writes.length + (next.pendingWriteSettlements?.ticketIds.length ?? 0) >= WORKSPACE_HOT_RETENTION.unarchivedWriteTickets) {
+          workspaceError("RESOURCE_EXHAUSTED", "the lease has reached its write materialization ticket limit");
+        }
       }
       if (next.knownMaterializationTicketIds.includes(ticketId)) {
         workspaceError("ALREADY_EXISTS", `materialization ticket ${ticketId} was already used`);
@@ -3785,34 +3857,23 @@ async function applyCommandToHotState(
         (candidate) => candidate.ticketId === ticketId,
       );
       if (ticket === undefined) {
-        workspaceError("NOT_FOUND", `materialization ticket ${ticketId} was not found`);
-      }
-      if (ticket.accessMode !== "read_write") {
-        workspaceError("FAILED_PRECONDITION", "a read-only materialization cannot commit");
-      }
-      if (
-        ticket.leaseId !== lease.leaseId ||
-        ticket.leaseGeneration !== lease.leaseGeneration ||
-        ticket.invocationId !== lease.invocationId ||
-        ticket.requestDigest !== lease.requestDigest ||
-        ticket.effectId !== lease.effectId ||
-        ticket.sessionId !== lease.sessionId ||
-        ticket.sandboxId !== lease.sandboxId ||
-        ticket.backend !== lease.backend ||
-        ticket.dispatchAttempt !== lease.dispatchAttempt ||
-        ticket.turnLeaseGeneration !== lease.turnLeaseGeneration ||
-        ticket.placementGeneration !== lease.placementGeneration ||
-        ticket.sandboxGeneration !== lease.sandboxGeneration ||
-        ticket.projectionGeneration !== lease.projectionGeneration ||
-        ticket.authorizationGeneration !== lease.authorizationGeneration
-      ) {
-        workspaceError("STALE_GENERATION", "materialization ticket is stale");
+        if (!next.pendingWriteSettlements?.ticketIds.includes(ticketId) &&
+          await archivedTicket(next, session.port, ticketId) !== "settleable") {
+          workspaceError("NOT_FOUND", `materialization ticket ${ticketId} was not found`);
+        }
+      } else {
+        if (ticket.accessMode !== "read_write") {
+          workspaceError("FAILED_PRECONDITION", "a read-only materialization cannot commit");
+        }
+        if (!writeTicketMatchesLease(ticket, lease)) {
+          workspaceError("STALE_GENERATION", "materialization ticket is stale");
+        }
       }
       const baseRevision = validatedInteger(command.baseRevision, "baseRevision", 0);
       if (
         baseRevision !== next.revision ||
         baseRevision !== lease.baseRevision ||
-        baseRevision !== ticket.revision
+        (ticket !== undefined && baseRevision !== ticket.revision)
       ) {
         workspaceError("CONFLICT", "workspace base revision is stale");
       }
