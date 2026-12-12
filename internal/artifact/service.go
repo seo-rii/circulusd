@@ -603,12 +603,21 @@ func (service *Service) CollectGarbage(ctx context.Context) (GCResult, error) {
 
 	claims := []SweepClaim{}
 	unresolvedSweep := false
-	if len(workErrors) == 0 {
+	// Reserve at least half the batch for discovery so persistent delete
+	// failures cannot stall the blob scan. A single slot alternates across
+	// leases, starting with retries to reconcile uncertain deletes promptly.
+	pendingLimit := service.gcBatchSize / 2
+	if service.gcBatchSize == 1 && !checkpoint.DiscoverNext {
+		pendingLimit = 1
+	}
+	if len(workErrors) == 0 && pendingLimit > 0 {
 		pending, sweepNext, sweepDone, pendingErr := service.repository.PendingSweepsPage(
-			operationCtx, lease, checkpoint.SweepCursor, service.gcBatchSize,
+			operationCtx, lease, checkpoint.SweepCursor, pendingLimit,
 		)
 		if pendingErr != nil {
 			workErrors = append(workErrors, pendingErr)
+		} else if len(pending) > pendingLimit {
+			workErrors = append(workErrors, ErrStorageCorruption)
 		} else {
 			claims = append(claims, pending...)
 			if sweepDone {
@@ -620,6 +629,10 @@ func (service *Service) CollectGarbage(ctx context.Context) (GCResult, error) {
 	}
 
 	remaining := service.gcBatchSize - len(claims)
+	if len(workErrors) == 0 {
+		// A listing attempt yields the next turn even if the store is down.
+		checkpoint.DiscoverNext = remaining == 0
+	}
 	if len(workErrors) == 0 && remaining > 0 {
 		page, listErr := service.blobs.ListPage(operationCtx, BlobListRequest{
 			Epoch: checkpoint.BlobEpoch, Cursor: checkpoint.BlobCursor, Limit: remaining,
