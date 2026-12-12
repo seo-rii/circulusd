@@ -23,6 +23,8 @@ export function frontend() {
   const streams = [];
   const timers = [];
   const location = { hash: "" };
+  const listeners = new Map();
+  const capabilities = Promise.withResolvers();
   class EventSource {
     listeners = new Map();
     closed = false;
@@ -44,7 +46,7 @@ export function frontend() {
       createElement: () => new Element(),
       createTextNode(text) { const element = new Element(); element.textContent = text; return element; },
     },
-    window: { addEventListener() {} },
+    window: { addEventListener(type, handler) { listeners.set(type, handler); } },
     history: { replaceState(_state, _title, hash) { location.hash = hash; } },
     location, EventSource, console,
     crypto: { randomUUID },
@@ -53,7 +55,7 @@ export function frontend() {
     setTimeout(run, delay) { timers.push({ run, delay }); return timers.length; },
     fetch(url, init) {
       // Keep startup suspended so each test selects its own initial session.
-      if (url === "/v1/capabilities") return new Promise(() => {});
+      if (url === "/v1/capabilities") return capabilities.promise;
       return new Promise((resolve, reject) => requests.push({ url, init, resolve, reject }));
     },
   };
@@ -76,5 +78,9 @@ export function frontend() {
     app.ui.prompt.value = prompt;
     return app.submitPrompt();
   }
-  return { ...app, requests, streams, timers, location, respond, select, create, submit };
+  function navigate(hash) {
+    location.hash = hash;
+    listeners.get("hashchange")();
+  }
+  return { ...app, requests, streams, timers, location, capabilities, navigate, respond, select, create, submit };
 }
