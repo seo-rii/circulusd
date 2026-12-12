@@ -40,6 +40,10 @@ type StreamableHTTPTransport struct {
 	targets map[string]*url.URL
 	client  *http.Client
 	slots   chan struct{}
+	// A cancellation must be able to interrupt a call using the last slot.
+	// Reserve one active POST and at most one waiter per ordinary slot.
+	cancelSlot      chan struct{}
+	cancelAdmission chan struct{}
 }
 
 func (*StreamableHTTPTransport) String() string   { return "mcp-http-transport<redacted>" }
@@ -81,7 +85,8 @@ func NewStreamableHTTPTransport(config StreamableHTTPConfig) (*StreamableHTTPTra
 	client := &http.Client{Transport: transport, Timeout: config.RequestTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return &StreamableHTTPTransport{config: config, targets: targets, client: client,
-		slots: make(chan struct{}, config.MaximumConcurrentRequests)}, nil
+		slots:      make(chan struct{}, config.MaximumConcurrentRequests),
+		cancelSlot: make(chan struct{}, 1), cancelAdmission: make(chan struct{}, config.MaximumConcurrentRequests+1)}, nil
 }
 
 type mcpRPCMessage struct {
@@ -232,30 +237,87 @@ func (transport *StreamableHTTPTransport) Exchange(ctx context.Context, request 
 
 func (transport *StreamableHTTPTransport) exchangeWithServerRequests(ctx context.Context, request MCPWireRequest,
 	serverRequest func(context.Context, mcpRPCMessage) ([]byte, error)) (MCPWireResponse, error) {
+	post, err := transport.preparePost(ctx, request)
+	if err != nil {
+		return MCPWireResponse{}, err
+	}
+	if err := acquireMCPSlot(ctx, transport.slots); err != nil {
+		return MCPWireResponse{}, err
+	}
+	defer func() { <-transport.slots }()
+	return transport.sendPost(post, serverRequest)
+}
+
+func acquireMCPSlot(ctx context.Context, slots chan struct{}) error {
+	select {
+	case slots <- struct{}{}:
+		// Cancellation and capacity may have become ready together.
+		if err := ctx.Err(); err != nil {
+			<-slots
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Only the native provider uses this path after a durable cancellation claim.
+// Its deadline includes both the wait and the notification exchange.
+func (transport *StreamableHTTPTransport) sendCancellation(ctx context.Context, request MCPWireRequest, expires int64, now func() time.Time) error {
+	select {
+	case transport.cancelAdmission <- struct{}{}:
+		defer func() { <-transport.cancelAdmission }()
+	default:
+		return ErrProviderUnavailable
+	}
+	remaining := time.Unix(0, expires).Sub(now())
+	ctx, cancel := context.WithTimeout(ctx, min(remaining, transport.config.RequestTimeout))
+	defer cancel()
+	post, err := transport.preparePost(ctx, request)
+	if err != nil {
+		return err
+	}
+	if post.method != "notifications/cancelled" || post.id != "" {
+		return ErrProtocolMismatch
+	}
+	if err := acquireMCPSlot(ctx, transport.cancelSlot); err != nil {
+		return err
+	}
+	defer func() { <-transport.cancelSlot }()
+	if now().UnixNano() >= expires {
+		return ErrDispatchNotDurable
+	}
+	_, err = transport.sendPost(post, nil)
+	return err
+}
+
+// Prepare and validate the POST before reserving capacity. Native tools/call
+// can then persist its exact wire claim immediately before sending.
+type mcpHTTPPost struct {
+	req                 *http.Request
+	method, id, session string
+}
+
+func (transport *StreamableHTTPTransport) preparePost(ctx context.Context, request MCPWireRequest) (mcpHTTPPost, error) {
 	if transport == nil || ctx == nil {
-		return MCPWireResponse{}, ErrInvalidRequest
+		return mcpHTTPPost{}, ErrInvalidRequest
 	}
 	target, found := transport.targets[request.TargetRef]
 	if !found || len(request.MessageJSON) > transport.config.MaximumRequestBytes || !validMCPSessionID(request.ConnectionRef) {
-		return MCPWireResponse{}, ErrInvalidRequest
+		return mcpHTTPPost{}, ErrInvalidRequest
 	}
 	message, err := decodeMCPMessage(request.MessageJSON)
 	if err != nil || message.Method == "" || len(message.Result) != 0 || len(message.Error) != 0 {
-		return MCPWireResponse{}, ErrProtocolMismatch
+		return mcpHTTPPost{}, ErrProtocolMismatch
 	}
 	var id string
 	if len(message.ID) != 0 && (json.Unmarshal(message.ID, &id) != nil || !validBoundedText(id, 512)) {
-		return MCPWireResponse{}, ErrProtocolMismatch
-	}
-	select {
-	case transport.slots <- struct{}{}:
-		defer func() { <-transport.slots }()
-	case <-ctx.Done():
-		return MCPWireResponse{}, ctx.Err()
+		return mcpHTTPPost{}, ErrProtocolMismatch
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(request.MessageJSON))
 	if err != nil {
-		return MCPWireResponse{}, ErrInvalidRequest
+		return mcpHTTPPost{}, ErrInvalidRequest
 	}
 	req.GetBody = nil
 	req.Close = true
@@ -267,6 +329,12 @@ func (transport *StreamableHTTPTransport) exchangeWithServerRequests(ctx context
 	if request.ConnectionRef != "" {
 		req.Header.Set("MCP-Session-Id", request.ConnectionRef)
 	}
+	return mcpHTTPPost{req: req, method: message.Method, id: id, session: request.ConnectionRef}, nil
+}
+
+func (transport *StreamableHTTPTransport) sendPost(post mcpHTTPPost, serverRequest func(context.Context, mcpRPCMessage) ([]byte, error)) (MCPWireResponse, error) {
+	req, id := post.req, post.id
+	ctx, target := req.Context(), req.URL
 	response, err := transport.client.Do(req)
 	if err != nil {
 		return MCPWireResponse{}, ErrProviderUnavailable
@@ -274,11 +342,11 @@ func (transport *StreamableHTTPTransport) exchangeWithServerRequests(ctx context
 	defer response.Body.Close()
 	session := response.Header.Get("MCP-Session-Id")
 	if len(response.Header.Values("MCP-Session-Id")) > 1 || !validMCPSessionID(session) ||
-		(message.Method != "initialize" && session != "" && session != request.ConnectionRef) {
+		(post.method != "initialize" && session != "" && session != post.session) {
 		return MCPWireResponse{}, ErrProtocolMismatch
 	}
 	if session == "" {
-		session = request.ConnectionRef
+		session = post.session
 	}
 	reader := &io.LimitedReader{R: response.Body, N: int64(transport.config.MaximumResponseBytes) + 1}
 	if id == "" {
