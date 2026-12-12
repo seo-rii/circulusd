@@ -46,9 +46,12 @@ const (
 	handshakeNonceBytes    = 32
 	sessionBytes           = 32
 	sessionHeader          = "Circulus-Sandbox-Session"
-	// maximumIdempotencyKeys bounds in-flight keyed calls plus retained
-	// receipts, not the keys a sandbox ever sees.
+	// All in-flight keyed calls and retained receipts share this generation
+	// bound. Reserve separate space for signals and closing stdin, cancellation,
+	// and concurrent waits so even a full shared budget leaves a way to stop
+	// a process and observe its exit.
 	maximumIdempotencyKeys = 4096
+	reservedKeysPerClass   = 64
 	// idempotencyReceiptRetention outlasts every retry a caller can still be
 	// waiting on: each attempt's deadline is at most maximumRPCDeadline ahead.
 	idempotencyReceiptRetention = 2 * maximumRPCDeadline

@@ -15,7 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// testKeyLimit stands in for maximumIdempotencyKeys so that the volume tests
+// testKeyLimit stands in for sharedIdempotencyKeys so that the volume tests
 // cross the bound quickly under the race detector.
 const testKeyLimit = 64
 
@@ -272,13 +272,15 @@ func TestSandboxWireKeyLimitCountsOnlyLiveReceipts(t *testing.T) {
 		})
 		return err
 	}
-	// The Spawn receipt and testKeyLimit-1 signal receipts fill the ledger.
-	for index := 1; index < testKeyLimit; index++ {
+	// The Spawn receipt and signal receipts fill the shared budget and
+	// the signal reservation. Cancel and Wait still have independent room.
+	const limit = testKeyLimit + reservedKeysPerClass
+	for index := 1; index < limit; index++ {
 		if err := signal(index); err != nil {
 			t.Fatalf("Signal(%d) error = %v", index, err)
 		}
 	}
-	err = signal(testKeyLimit)
+	err = signal(limit)
 	if connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("Signal() beyond the live receipts error = %v, want resource exhausted", err)
 	}
@@ -286,7 +288,7 @@ func TestSandboxWireKeyLimitCountsOnlyLiveReceipts(t *testing.T) {
 		t.Fatalf("Signal() beyond the live receipts reason = %q, want %q", reason, ExhaustedIdempotencyLedger)
 	}
 	clock.Advance(idempotencyReceiptRetention)
-	if err := signal(testKeyLimit); err != nil {
+	if err := signal(limit); err != nil {
 		t.Fatalf("Signal() after the receipts expired error = %v", err)
 	}
 }

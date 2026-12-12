@@ -89,12 +89,13 @@ type rpcHandler struct {
 	// now is the supervisor's clock. It times receipt retention and the
 	// Spawn permit checks, so a Spawn receipt provably outlives its permits.
 	now func() time.Time
-	// keyLimit is maximumIdempotencyKeys; tests lower it before serving.
+	// keyLimit is the shared budget after reservations. Tests can lower it.
 	keyLimit int
 
 	mu         sync.Mutex
 	processes  map[string]*processBinding
 	operations map[string]*operationCall
+	keyCounts  [operationClassCount]int
 	nextSweep  time.Time
 }
 
@@ -114,7 +115,33 @@ type receiptAfterEffect struct{ err error }
 
 func (failure receiptAfterEffect) Error() string { return failure.err.Error() }
 
+type operationClass uint8
+
+const (
+	ordinaryOperation operationClass = iota
+	controlOperation
+	cancelOperation
+	waitOperation
+	operationClassCount
+
+	sharedIdempotencyKeys = maximumIdempotencyKeys - (int(operationClassCount)-1)*reservedKeysPerClass
+)
+
+func classForMethod(method string) operationClass {
+	switch method {
+	case "signal", "close-stdin":
+		return controlOperation
+	case "cancel":
+		return cancelOperation
+	case "wait":
+		return waitOperation
+	default:
+		return ordinaryOperation
+	}
+}
+
 type operationCall struct {
+	class    operationClass
 	digest   [sha256.Size]byte
 	done     chan struct{}
 	response proto.Message
@@ -245,7 +272,7 @@ func ListenServer(config ServerConfig) (*Server, error) {
 		backend:                 config.Backend,
 		supervisor:              config.Supervisor,
 		now:                     config.Supervisor.Now,
-		keyLimit:                maximumIdempotencyKeys,
+		keyLimit:                sharedIdempotencyKeys,
 		processes:               make(map[string]*processBinding),
 		operations:              make(map[string]*operationCall),
 	}
@@ -1105,6 +1132,25 @@ func (handler *rpcHandler) process(handle *v1.ProcessHandle) (*processBinding, e
 	return binding, nil
 }
 
+// ledgerFullLocked charges only keys beyond each reservation to the shared
+// budget. Recompute the split from live counts so an expiry frees shared
+// capacity immediately, no matter which key in a class expired.
+func (handler *rpcHandler) ledgerFullLocked(class operationClass) bool {
+	if class != ordinaryOperation && handler.keyCounts[class] < reservedKeysPerClass {
+		return false
+	}
+	shared := handler.keyCounts[ordinaryOperation]
+	for _, count := range handler.keyCounts[controlOperation:] {
+		shared += max(0, count-reservedKeysPerClass)
+	}
+	return shared >= handler.keyLimit
+}
+
+func (handler *rpcHandler) forgetLocked(key string, call *operationCall) {
+	delete(handler.operations, key)
+	handler.keyCounts[call.class]--
+}
+
 func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.RpcRequestMeta, digest [sha256.Size]byte, rule receiptRule, execute func() (proto.Message, error)) (proto.Message, error) {
 	key := method + "\x00" + string(meta.GetIdempotencyKey())
 	handler.mu.Lock()
@@ -1132,15 +1178,17 @@ func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.
 		}
 		handler.mu.Lock()
 	}
-	if len(handler.operations) >= handler.keyLimit {
+	class := classForMethod(method)
+	if handler.ledgerFullLocked(class) {
 		handler.sweepLocked(true)
 	}
-	if len(handler.operations) >= handler.keyLimit {
+	if handler.ledgerFullLocked(class) {
 		handler.mu.Unlock()
 		return nil, exhaustedError(ExhaustedIdempotencyLedger, "idempotency ledger is full")
 	}
-	call := &operationCall{digest: digest, done: make(chan struct{})}
+	call := &operationCall{class: class, digest: digest, done: make(chan struct{})}
 	handler.operations[key] = call
+	handler.keyCounts[class]++
 	handler.mu.Unlock()
 
 	response, err := execute()
@@ -1162,7 +1210,7 @@ func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.
 		// the operation acted. That is not an outcome of the operation, so
 		// keep no receipt and let a same-key retry run it.
 		call.abandoned = true
-		delete(handler.operations, key)
+		handler.forgetLocked(key, call)
 	} else {
 		if response != nil {
 			call.response = proto.Clone(response)
@@ -1182,7 +1230,7 @@ func (handler *rpcHandler) runOnce(ctx context.Context, method string, meta *v1.
 			}
 		} else {
 			// Joined callers still read this outcome from call.
-			delete(handler.operations, key)
+			handler.forgetLocked(key, call)
 		}
 	}
 	close(call.done)
@@ -1204,7 +1252,7 @@ func (handler *rpcHandler) sweepLocked(force bool) {
 	handler.nextSweep = now.Add(idempotencyLedgerSweep)
 	for key, call := range handler.operations {
 		if !call.expiresAt.IsZero() && !now.Before(call.expiresAt) {
-			delete(handler.operations, key)
+			handler.forgetLocked(key, call)
 		}
 	}
 	for processID, binding := range handler.processes {
