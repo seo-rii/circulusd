@@ -539,12 +539,18 @@ type RecoveryDecision struct {
 // interrupted recovery settlement for that attempt.
 type DurableStore interface {
 	LookupOperation(context.Context, OperationLookup) (OperationReceipt, error)
+	// ReadTurn exposes a retry permit only while the reservation remains
+	// current. Queueing or cancelling another turn does not supersede it.
 	ReadTurn(context.Context, identity.ID) (TurnSnapshot, error)
+	// A live grant may follow queue-only progress. Reacquiring it updates
+	// only ExpectedEventSequence and preserves its opaque proof and deadline.
 	AcquireEngineStep(context.Context, AcquireStepCommand) (EngineStepPermit, error)
 	// CommitEngineStep checks for an exact retained operation (including the
 	// request digest, permit proof, and boundary) before applying snapshot and
 	// deadline checks. Without that receipt, stale snapshots must never mutate.
 	CommitEngineStep(context.Context, CommitStepCommand) (EngineStepReceipt, error)
+	// For retries, compare the original source snapshot and atomically check
+	// that the same reservation survived only queue changes since issuance.
 	MarkDispatched(context.Context, MarkDispatchedCommand) (DispatchPermit, error)
 	ClaimDispatchStart(context.Context, ClaimDispatchStartCommand) (DispatchStartClaim, error)
 	MarkExternallyCommitted(context.Context, MarkExternalCommand) (ConfirmationReceipt, error)

@@ -665,11 +665,11 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 				}
 				return RecoveryDecision{}, fmt.Errorf("prepare confirmed retry: %w", err)
 			}
-			if preparation.EffectKey != key || preparation.Opaque == "" || !preparation.Durable || preparation.EventSequence == 0 || (preparation.EventSequence != snapshot.EventSequence && preparation.EventSequence-1 != snapshot.EventSequence) || preparation.TenantID != snapshot.TenantID || preparation.WorkspaceID != snapshot.WorkspaceID || preparation.UserID != snapshot.UserID || preparation.Service != effect.Service || preparation.Operation != effect.Operation || preparation.ParentOperationID != effect.ParentOperationID || preparation.ParentOperation != effect.ParentOperation || preparation.Ordinal != effect.Ordinal || preparation.ReplayPolicy != effect.ReplayPolicy || preparation.DispatchAttempt != effect.DispatchAttempt+1 || preparation.Generations != snapshot.Generations || !preparation.Deadline.Equal(request.Deadline) {
+			if !validRetryPreparation(snapshot, key, preparation, request.Deadline) {
 				return RecoveryDecision{}, fmt.Errorf("%w: invalid retry preparation", ErrFenceMismatch)
 			}
-			// A replayed reservation has already advanced the reread snapshot.
-			// Dispatch must compare the original source event, not that new event.
+			// The reservation's event follows its original source, even when
+			// the current snapshot also includes later queue changes.
 			dispatchSnapshot := snapshot
 			dispatchSnapshot.EventSequence = preparation.EventSequence - 1
 			permit, err := coordinator.store.MarkDispatched(ctx, MarkDispatchedCommand{Snapshot: dispatchSnapshot, Key: key, Service: effect.Service, Operation: effect.Operation, OperationKey: request.OperationKey, OperationDigest: request.OperationDigest, PreparationPermit: preparation, ProviderRequestID: request.ProviderRequestID, ProviderRouteDigest: request.ProviderRouteDigest, Now: request.Now, Deadline: request.Deadline})
@@ -812,11 +812,11 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 				}
 				return RecoveryDecision{}, fmt.Errorf("prepare effect retry: %w", err)
 			}
-			if preparation.EffectKey != key || preparation.Opaque == "" || !preparation.Durable || preparation.EventSequence == 0 || (preparation.EventSequence != snapshot.EventSequence && preparation.EventSequence-1 != snapshot.EventSequence) || preparation.TenantID != snapshot.TenantID || preparation.WorkspaceID != snapshot.WorkspaceID || preparation.UserID != snapshot.UserID || preparation.Service != effect.Service || preparation.Operation != effect.Operation || preparation.ParentOperationID != effect.ParentOperationID || preparation.ParentOperation != effect.ParentOperation || preparation.Ordinal != effect.Ordinal || preparation.ReplayPolicy != effect.ReplayPolicy || preparation.DispatchAttempt != effect.DispatchAttempt+1 || preparation.Generations != snapshot.Generations || !preparation.Deadline.Equal(request.Deadline) {
+			if !validRetryPreparation(snapshot, key, preparation, request.Deadline) {
 				return RecoveryDecision{}, fmt.Errorf("%w: invalid retry preparation", ErrFenceMismatch)
 			}
-			// A replayed reservation has already advanced the reread snapshot.
-			// Dispatch must compare the original source event, not that new event.
+			// The reservation's event follows its original source, even when
+			// the current snapshot also includes later queue changes.
 			dispatchSnapshot := snapshot
 			dispatchSnapshot.EventSequence = preparation.EventSequence - 1
 			permit, err := coordinator.store.MarkDispatched(ctx, MarkDispatchedCommand{Snapshot: dispatchSnapshot, Key: key, Service: effect.Service, Operation: effect.Operation, OperationKey: request.OperationKey, OperationDigest: request.OperationDigest, PreparationPermit: preparation, ProviderRequestID: request.ProviderRequestID, ProviderRouteDigest: request.ProviderRouteDigest, Now: request.Now, Deadline: request.Deadline})
@@ -876,6 +876,22 @@ func (coordinator *Coordinator) RecoverEffect(ctx context.Context, request Recov
 	default:
 		return RecoveryDecision{}, ErrInvalidEffectState
 	}
+}
+
+func validRetryPreparation(snapshot TurnSnapshot, key EffectKey, permit EffectPreparationPermit, deadline time.Time) bool {
+	effect := snapshot.ActiveEffect
+	if effect == nil || permit.EffectKey != key || permit.Opaque == "" || !permit.Durable || permit.EventSequence == 0 ||
+		permit.TenantID != snapshot.TenantID || permit.WorkspaceID != snapshot.WorkspaceID || permit.UserID != snapshot.UserID ||
+		permit.Service != effect.Service || permit.Operation != effect.Operation || permit.ParentOperationID != effect.ParentOperationID ||
+		permit.ParentOperation != effect.ParentOperation || permit.Ordinal != effect.Ordinal || permit.ReplayPolicy != effect.ReplayPolicy ||
+		permit.DispatchAttempt != effect.DispatchAttempt+1 || permit.Generations != snapshot.Generations || !permit.Deadline.Equal(deadline) {
+		return false
+	}
+	// A new reservation advances the source event exactly once. After a lost
+	// reply, require the owner to still expose that exact outstanding permit.
+	// MarkDispatched atomically verifies that only queue work intervened.
+	return permit.EventSequence-1 == snapshot.EventSequence ||
+		(permit.EventSequence <= snapshot.EventSequence && effect.PreparationPermit != nil && *effect.PreparationPermit == permit)
 }
 
 func (coordinator *Coordinator) validateCurrentDispatchReplay(ctx context.Context, authority ValidatedTurnFence, now time.Time, permit DispatchPermit, allowClaimedAbort bool) (*EffectSnapshot, error) {

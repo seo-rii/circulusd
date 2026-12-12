@@ -78,10 +78,16 @@ func (c *coordinatorGoldenClient) ExecuteSessionBroker(ctx context.Context, requ
 		}
 	case "prepare-retry":
 		name, next = scenario+".preparation", scenario+".renewed"
+		if c.current == "queue.reserved" {
+			next = c.current
+		}
 	case "commit-step":
 		name, next = scenario+".commit", scenario+".prepared"
 	case "dispatch":
 		name, next = scenario+".dispatch", scenario+".dispatched"
+		if c.current == "queue.reserved" {
+			name, next = "queue.second-dispatch", "queue.redispatched"
+		}
 	case "claim-start":
 		name, next = scenario+".start", scenario+".started"
 		if c.claims != 0 {
@@ -171,7 +177,7 @@ func loadCoordinatorGolden(t *testing.T) coordinatorGoldenFixture {
 }
 
 func TestCoordinatorActualSessionLifecycle(t *testing.T) {
-	for _, scenario := range []string{"success", "error"} {
+	for _, scenario := range []string{"success", "error", "queue"} {
 		t.Run(scenario, func(t *testing.T) { testCoordinatorActualSessionLifecycle(t, scenario) })
 	}
 }
@@ -194,9 +200,13 @@ func testCoordinatorActualSessionLifecycle(t *testing.T, scenario string) {
 	d := decoder{}
 	active := client.response(scenario + ".active")
 	limits := d.budget(active["engineStepLimits"])
-	settlementBody := client.request(scenario + ".settlement")
-	outcome := settlementBody["settlement"].(canonical.Map)
-	results := &testResults{ProductionProofs: qualified, body: coordinatorGoldenBytes(t, outcome["result"])}
+	var settlementBody, outcome canonical.Map
+	results := &testResults{ProductionProofs: qualified}
+	if scenario != "queue" {
+		settlementBody = client.request(scenario + ".settlement")
+		outcome = settlementBody["settlement"].(canonical.Map)
+		results.body = coordinatorGoldenBytes(t, outcome["result"])
+	}
 	store, err := newStore(client, Config{Scope: fixture.Authority, UserID: d.id(identity.Subject, active["userId"], false), EngineStepLimits: limits, Results: proof.Verify[ResultResolver](t, qualified, results, groups)})
 	if err != nil {
 		t.Fatal(err)
@@ -216,6 +226,13 @@ func testCoordinatorActualSessionLifecycle(t *testing.T, scenario string) {
 	permit, err := coordinator.AcquireEngineStep(ctx, broker.EngineStepRequest{Authority: authority, Now: now, Budget: limits, OperationKey: acquire["operationKey"].(string)})
 	if err != nil {
 		t.Fatalf("acquire actual genesis: %v", err)
+	}
+	if scenario == "queue" {
+		original, err := store.decodeGrant(ctx, client.response("queue.original-grant"))
+		if err != nil || original.Opaque != permit.Opaque || !original.Deadline.Equal(permit.Deadline) ||
+			original.ExpectedEventSequence+1 != permit.ExpectedEventSequence {
+			t.Fatalf("grant did not survive admission unchanged: %v", err)
+		}
 	}
 	commit := client.request(scenario + ".commit")
 	step := commit["step"].(canonical.Map)
@@ -252,6 +269,30 @@ func testCoordinatorActualSessionLifecycle(t *testing.T, scenario string) {
 	dispatch, err := coordinator.AdmitDispatch(ctx, broker.DispatchRequest{Authority: authority, Now: now, EffectID: preparation.EffectID, InvocationID: preparation.InvocationID, RequestDigest: preparation.RequestDigest, Service: preparation.Service, Operation: preparation.Operation, OperationKey: dispatchBody["operationKey"].(string), OperationDigest: d.digest(dispatchBody["operationDigest"]), PreparationPermit: preparation, ProviderRequestID: d.id(identity.Request, dispatchBody["providerRequestId"], false), ProviderRouteDigest: d.digest(dispatchBody["providerRouteDigest"]), Deadline: preparation.Deadline})
 	if err != nil {
 		t.Fatalf("dispatch actual prepared effect: %v", err)
+	}
+	if scenario == "queue" {
+		// Session committed a retry, lost its response and cancelled a waiting
+		// turn. A new coordinator has only a current read and the operation key.
+		client.current = "queue.reserved"
+		ledger.record = broker.LedgerRecord{Status: broker.LedgerAbsent, TenantID: authority.TenantID, WorkspaceID: authority.WorkspaceID,
+			EffectID: dispatch.EffectID, InvocationID: dispatch.InvocationID, RequestDigest: dispatch.RequestDigest, Service: dispatch.Service,
+			Operation: dispatch.Operation, DispatchAttempt: 1, ProviderRequestID: dispatch.ProviderRequestID, ProviderRouteDigest: dispatch.ProviderRouteDigest}
+		restarted, err := broker.NewCoordinator(store, ledger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := client.request("queue.second-dispatch")
+		request := broker.RecoveryRequest{Authority: authority, Now: now, EffectID: dispatch.EffectID, InvocationID: dispatch.InvocationID,
+			RequestDigest: dispatch.RequestDigest, OperationKey: body["operationKey"].(string), OperationDigest: d.digest(body["operationDigest"]),
+			ProviderRequestID: dispatch.ProviderRequestID, ProviderRouteDigest: dispatch.ProviderRouteDigest, Deadline: d.time(body["deadlineUnixMs"])}
+		for range 2 {
+			decision, err := restarted.RecoverEffect(ctx, request)
+			if err != nil || decision.Action != broker.RecoveryReplay || decision.DispatchPermit == nil ||
+				decision.DispatchPermit.DispatchAttempt != 2 || client.current != "queue.redispatched" || ledger.calls != 1 {
+				t.Fatalf("replaying a reserved retry: %v, action=%s, reads=%d", err, decision.Action, ledger.calls)
+			}
+		}
+		return
 	}
 	claimRequest := broker.DispatchStartRequest{Authority: authority, Now: now, Dispatch: dispatch, CommandDigest: d.digest(client.request(scenario + ".start")["commandDigest"])}
 	claim, err := coordinator.ClaimDispatchStart(ctx, claimRequest)

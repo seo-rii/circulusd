@@ -118,7 +118,7 @@ const sessionAdapter: AggregateAdapter<
   validate: validateSessionState,
   apply: (state, command, context) => applySessionCommand(state, command, context),
   materializeOutcome: async (outcome, { readBlob }) => {
-    if (outcome.kind === "broker_result") return { kind: "broker_result", result: await materializeSessionBrokerReceipt(outcome.receipt, readBlob, outcome.replayedClaim) };
+    if (outcome.kind === "broker_result") return { kind: "broker_result", result: await materializeSessionBrokerReceipt(outcome.receipt, readBlob, outcome.replayedClaim, outcome.replayedGrant) };
     if (outcome.kind !== "effect_settled") return outcome;
     const settlement = outcome.settlement;
     if (settlement.kind !== "success") return { ...outcome, settlement };

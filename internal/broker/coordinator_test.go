@@ -969,6 +969,7 @@ type fakeStore struct {
 	operationLookups     []OperationLookup
 	readTurnCalls        int
 	retryPreparedAttempt uint64
+	retryCurrentThrough  uint64
 	issuedDispatch       *DispatchPermit
 
 	eventSequence                      uint64
@@ -1140,6 +1141,9 @@ func (store *fakeStore) ReadTurn(ctx context.Context, session identity.ID) (Turn
 	copy := store.snapshot
 	if store.snapshot.ActiveEffect != nil {
 		effect := *store.snapshot.ActiveEffect
+		if store.retryPreparedAttempt != 0 && store.snapshot.EventSequence != store.retryCurrentThrough {
+			effect.PreparationPermit = nil
+		}
 		if effect.PreparationPermit != nil {
 			preparation := *effect.PreparationPermit
 			effect.PreparationPermit = &preparation
@@ -1285,10 +1289,11 @@ func (store *fakeStore) MarkDispatched(ctx context.Context, command MarkDispatch
 		return DispatchPermit{}, ErrInvalidEffectState
 	}
 	// Retry dispatch compares the snapshot from before the reservation, while
-	// the authoritative state must still be exactly at the reservation event.
+	// the owner checks that only queue events followed the reservation.
 	if store.retryPreparedAttempt != 0 && (command.PreparationPermit.EventSequence == 0 ||
 		command.Snapshot.EventSequence != command.PreparationPermit.EventSequence-1 ||
-		store.snapshot.EventSequence != command.PreparationPermit.EventSequence ||
+		store.snapshot.EventSequence != store.retryCurrentThrough || store.snapshot.ActiveEffect.PreparationPermit == nil ||
+		*store.snapshot.ActiveEffect.PreparationPermit != command.PreparationPermit ||
 		command.Snapshot.CheckpointDigest != store.snapshot.CheckpointDigest || command.Snapshot.Generations != store.snapshot.Generations) {
 		return DispatchPermit{}, ErrStaleGeneration
 	}
@@ -1298,6 +1303,7 @@ func (store *fakeStore) MarkDispatched(ctx context.Context, command MarkDispatch
 	store.snapshot.ActiveEffect.Generations = command.Snapshot.Generations
 	store.snapshot.ActiveEffect.LastDispatch = &DispatchMetadata{DispatchAttempt: store.snapshot.ActiveEffect.DispatchAttempt, Generations: command.Snapshot.Generations, ProviderRequestID: command.ProviderRequestID, ProviderRouteDigest: command.ProviderRouteDigest, Deadline: command.Deadline}
 	store.retryPreparedAttempt = 0
+	store.snapshot.ActiveEffect.PreparationPermit = nil
 	store.snapshot.EventSequence = store.eventSequence
 	store.markDispatchTransitions++
 	permit := DispatchPermit{
@@ -1434,11 +1440,12 @@ func (store *fakeStore) PrepareRetry(ctx context.Context, command PrepareRetryCo
 	store.applyReceiptRouteCorruption(&permit.TenantID, &permit.WorkspaceID)
 	if initial {
 		permit.Opaque = opaque(byte(store.eventSequence + 50))
-		persisted := permit
-		store.snapshot.ActiveEffect.PreparationPermit = &persisted
 	} else {
 		store.retryPreparedAttempt = permit.DispatchAttempt
+		store.retryCurrentThrough = permit.EventSequence
 	}
+	persisted := permit
+	store.snapshot.ActiveEffect.PreparationPermit = &persisted
 	store.preparations[command.OperationKey] = storedPreparation{digest: command.OperationDigest, permit: permit}
 	if store.losePrepareRetryResponseOnce {
 		store.losePrepareRetryResponseOnce = false

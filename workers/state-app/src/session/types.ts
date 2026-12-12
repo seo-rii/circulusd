@@ -9,7 +9,7 @@ import type {
   ExternalizedAgentCheckpoint,
   NormalizedValue,
 } from "@circulusd/protocol-types";
-import type { SessionBrokerCommand, SessionBrokerReceiptValue, SessionBrokerState, SessionBrokerStoredReceipt } from "./broker-types.ts";
+import type { SessionBrokerCommand, SessionBrokerEngineGrant, SessionBrokerReceiptValue, SessionBrokerState, SessionBrokerStoredReceipt } from "./broker-types.ts";
 
 // Schema v7 adds optional broker grants/reservations and bounded receipt history.
 // Legacy inline fields and v6 typed blob references need no bulk rewrite.
@@ -724,7 +724,7 @@ export type SessionCommandOutcome =
 
 export type StoredSessionCommandOutcome =
   | Exclude<SessionCommandOutcome, { readonly kind: "effect_settled" | "broker_result" }>
-  | { readonly kind: "broker_result"; readonly receipt: SessionBrokerStoredReceipt; readonly replayedClaim: boolean }
+  | { readonly kind: "broker_result"; readonly receipt: SessionBrokerStoredReceipt; readonly replayedClaim: boolean; readonly replayedGrant?: SessionBrokerEngineGrant }
   | {
       readonly kind: "effect_settled";
       readonly effectId: string;
