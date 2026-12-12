@@ -83,10 +83,11 @@ func blockingRecordingServer() *recordingServer {
 }
 
 func TestPlatformdProductionDependenciesExcludeReferenceProviders(t *testing.T) {
-	command := exec.Command("go", "list", "-deps", ".")
+	// Inspect imports only. VCS stamping can fail in a linked worktree.
+	command := exec.Command("go", "list", "-buildvcs=false", "-deps", ".")
 	output, err := command.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go list -deps: %v\n%s", err, output)
+		t.Fatalf("%s: %v\n%s", command, err, output)
 	}
 	forbidden := map[string]struct{}{
 		"github.com/hancomac/circulusd/internal/fakeeffect":  {},
