@@ -140,7 +140,7 @@ test("ollama spec resolves against the Ollama tag listing without a real server"
     reasoning: true,
     input: ["text"],
     contextWindow: 40960,
-    maxTokens: 8192,
+    maxTokens: 4096,
   });
   const description = provider.describe();
   assert.equal(description.kind, "ollama");
@@ -154,6 +154,7 @@ test("ollama spec resolves against the Ollama tag listing without a real server"
   });
   assert.equal(noTools.describe().supportsTools, false);
   assert.equal(noTools.configuration.contextWindow, 2048);
+  assert.equal(noTools.configuration.maxTokens, 2048);
   assert.equal(requested.at(-1), "http://gpu-box:11434/api/tags");
   assert.match(warnings[0] ?? "", /does not advertise the "tools" capability/);
 
@@ -163,6 +164,35 @@ test("ollama spec resolves against the Ollama tag listing without a real server"
   );
   const mock = await resolveModelProvider(undefined);
   assert.equal(mock.describe().kind, "mock");
+});
+
+test("an Ollama tag without a context length leaves room for the previous turn", async () => {
+  const provider = await resolveModelProvider("ollama:local", {
+    fetch: async () => Response.json({ models: [{ name: "local:latest" }] }),
+  });
+  assert.equal(provider.configuration.contextWindow, 8192);
+  const context: Context = { messages: [{ role: "user", content: "continue", timestamp: 1 }] };
+  const history: TranscriptEntry[] = [
+    { role: "user", text: "remember this", turnId: "first" },
+    { role: "assistant", text: "ok", turnId: "first" },
+  ];
+  const budget = historyBudgetChars(context, provider.configuration);
+  assert.deepEqual(fitHistory(history, budget), history);
+  assert.equal(budget, (8192 - 4096) * 4 - JSON.stringify(context).length);
+});
+
+test("the configured output limit is capped by the model and context window", () => {
+  for (const [maxOutputTokens, expected] of [[1024, 1024], [12000, 8192]] as const) {
+    const provider = new PiAiModelProvider({
+      kind: "openai-compatible",
+      modelId: "local",
+      baseUrl: "http://127.0.0.1:1234/v1",
+      apiKeyEnv: "TEST_KEY",
+      apiKeyRequired: false,
+      maxOutputTokens,
+    });
+    assert.equal(provider.configuration.maxTokens, expected);
+  }
 });
 
 test("credentials in a provider base URL are not shown in the description or in startup errors", async () => {

@@ -90,7 +90,13 @@ export class PiAiModelProvider implements ModelProvider {
       reasoning: this.#model.reasoning,
       input: [...this.#model.input],
       contextWindow: this.#model.contextWindow,
-      maxTokens: Math.min(this.#model.maxTokens, this.#model.contextWindow),
+      // History injection reserves this many tokens for the reply. Use the
+      // same output limit here and on the wire, including the default cap.
+      maxTokens: Math.min(
+        this.#model.maxTokens,
+        this.#model.contextWindow,
+        options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      ),
     });
   }
 
@@ -139,10 +145,7 @@ export class PiAiModelProvider implements ModelProvider {
       const events = stream(this.#model, requestContext, {
         ...(apiKey ? { apiKey } : {}),
         signal: AbortSignal.any([signal, stall.signal]),
-        maxTokens: Math.min(
-          this.configuration.maxTokens,
-          this.#options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
-        ),
+        maxTokens: this.configuration.maxTokens,
       });
       for await (const event of events) {
         armStallTimer();
