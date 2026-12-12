@@ -639,6 +639,10 @@ func (manager *Manager) waitForLaunch(ctx context.Context, pending *launchPendin
 		claimErr = ErrInvalidConfig
 	} else if channelClosed(pending.result.exited) {
 		claimErr = fmt.Errorf("launch workerd shard: %w: process exited before placement", ErrShardLost)
+	} else if !manager.now().Before(pending.spec.CreatedAt.Add(manager.limits.MaximumLifetime)) {
+		// Launch time counts toward the shard lifetime. No placement has
+		// been admitted yet, so the caller may retry the same generation.
+		claimErr = fmt.Errorf("launch workerd shard: %w: lifetime elapsed before placement", ErrCapacity)
 	}
 	if claimErr != nil {
 		if pending.waiters == 0 {
