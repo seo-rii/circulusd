@@ -48,11 +48,19 @@ export function frontend() {
     },
     window: { addEventListener(type, handler) { listeners.set(type, handler); } },
     history: { replaceState(_state, _title, hash) { location.hash = hash; } },
-    location, EventSource, console,
+    location, EventSource, console, AbortController,
     crypto: { randomUUID },
     requestAnimationFrame() {},
     // Timers are collected, not run: a test runs the ones it expects.
-    setTimeout(run, delay) { timers.push({ run, delay }); return timers.length; },
+    setTimeout(run, delay) {
+      const timer = { run, delay };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout(timer) {
+      const index = timers.indexOf(timer);
+      if (index !== -1) timers.splice(index, 1);
+    },
     fetch(url, init) {
       // Keep startup suspended so each test selects its own initial session.
       if (url === "/v1/capabilities") return capabilities.promise;

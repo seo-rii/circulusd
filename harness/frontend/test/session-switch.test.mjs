@@ -36,6 +36,47 @@ for (const status of [503, 404, null, 200]) {
   });
 }
 
+for (const stall of ["lookup headers", "creation body"]) {
+  test(`a timeout waiting for ${stall} preserves the current chat and allows retry`, async () => {
+    const app = frontend();
+    await app.create("A");
+    const source = app.state.source;
+    const lookup = stall === "lookup headers";
+    if (lookup) app.location.hash = "#B";
+    const pending = lookup ? app.resumeOrCreate() : app.newSession();
+    const request = app.requests.shift();
+    const { signal } = request.init;
+    assert.equal(signal?.aborted, false);
+    if (lookup) {
+      signal.addEventListener("abort", () => request.reject(signal.reason));
+    } else {
+      request.resolve({
+        ok: true,
+        status: 201,
+        text: () => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+      });
+      await settle();
+    }
+    assert.deepEqual(app.timers.map(({ delay }) => delay), [30_000]);
+    app.timers.shift().run();
+    await pending;
+    assert.equal(signal.aborted, true);
+    assert.equal(app.state.source, source);
+    assert.equal(source.closed, false);
+    assert.equal(app.location.hash, lookup ? "#B" : "#A");
+    assert.equal(app.ui.newSession.disabled, false);
+    assert.equal(app.ui.send.disabled, lookup);
+    assert.equal(app.ui.retrySession.hidden, false);
+    click(app.ui.retrySession);
+    const retry = app.requests.shift();
+    assert.equal(retry.url, request.url);
+    app.respond(retry, session("B"));
+    await settle();
+    assert.equal(app.state.sessionId, "B");
+    assert.equal(app.timers.length, 0);
+  });
+}
+
 test("a confirmed missing session creates a replacement", async () => {
   const app = frontend();
   app.location.hash = "#gone";

@@ -43,6 +43,7 @@ const MAX_LOG_ROWS = 300;
 const EVENT_SOURCE_CLOSED = 2;
 // Waits before reopening a stream the browser gave up on; the last one repeats.
 const STREAM_REOPEN_DELAYS_MS = [1_000, 2_000, 5_000, 10_000];
+const SESSION_SWITCH_TIMEOUT_MS = 30_000;
 const THINKING_PREVIEW_CHARS = 160;
 
 const state = {
@@ -545,11 +546,15 @@ async function switchSession(wanted) {
   const request = { wanted, hash: location.hash, pending: true };
   const current = () => state.sessionRequest === request && location.hash === request.hash;
   showSessionRequest(request, wanted ? "세션을 불러오는 중…" : "새 세션을 만드는 중…");
+  // Keep the deadline active while api() reads the response body too.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SESSION_SWITCH_TIMEOUT_MS);
+  const { signal } = controller;
   let session;
   try {
     session = wanted
-      ? await api(`/v1/sessions/${encodeURIComponent(wanted)}`)
-      : await api("/v1/sessions", { method: "POST", body: "{}" });
+      ? await api(`/v1/sessions/${encodeURIComponent(wanted)}`, { signal })
+      : await api("/v1/sessions", { method: "POST", body: "{}", signal });
     if (!current()) return;
     if (typeof session?.sessionId !== "string" || !/^[A-Za-z0-9_-]+$/.test(session.sessionId) ||
         (wanted && session.sessionId !== wanted) || typeof session.runtimeRevisionDigest !== "string") {
@@ -560,8 +565,11 @@ async function switchSession(wanted) {
     if (wanted && sessionMissing(error)) return newSession();
     request.pending = false;
     const action = wanted ? "세션을 불러오지 못했습니다." : "새 세션을 만들지 못했습니다.";
-    showSessionRequest(request, `${action} ${error.message}`);
+    const reason = signal.aborted ? "응답 대기 시간이 초과되었습니다." : error.message;
+    showSessionRequest(request, `${action} ${reason}`);
     return;
+  } finally {
+    clearTimeout(timer);
   }
 
   state.viewEpoch += 1;
