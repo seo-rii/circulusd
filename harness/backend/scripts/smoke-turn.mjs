@@ -5,51 +5,58 @@ const base = process.argv[2] ?? "http://127.0.0.1:8090";
 const prompts = process.argv.length > 3 ? process.argv.slice(3) : ["12*(3+4) 계산해줘"];
 const timeoutMs = Number(process.env.SMOKE_TIMEOUT_MS ?? "180000");
 
-const capabilities = await (await fetch(`${base}/v1/capabilities`)).json();
+async function request(path, options = {}) {
+  const response = await fetch(base + path, { signal: AbortSignal.timeout(timeoutMs), ...options });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`${path} returned HTTP ${response.status}`);
+  }
+  return response;
+}
+
+const capabilities = await (await request("/v1/capabilities")).json();
 console.log(`model: ${capabilities.model.kind} ${capabilities.model.modelId} @ ${capabilities.model.baseUrl ?? "-"}`);
-const session = await (await fetch(`${base}/v1/sessions`, {
+const session = await (await request("/v1/sessions", {
   method: "POST",
   headers: { "content-type": "application/json" },
   body: "{}",
 })).json();
+if (typeof session.sessionId !== "string" || !session.sessionId) throw new Error("Missing session ID");
 console.log(`session: ${session.sessionId}`);
 
 for (const prompt of prompts) {
-  const accepted = await (
-    await fetch(`${base}/v1/sessions/${session.sessionId}/turns`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
-      body: JSON.stringify({ messages: [{ role: "user", content: prompt }] }),
-    })
-  ).json();
-  if (accepted.turnId === undefined) {
-    console.error("turn rejected:", JSON.stringify(accepted));
-    process.exit(1);
-  }
+  const accepted = await (await request(`/v1/sessions/${session.sessionId}/turns`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+    body: JSON.stringify({ messages: [{ role: "user", content: prompt }] }),
+  })).json();
+  if (typeof accepted.turnId !== "string" || !accepted.turnId) throw new Error("Missing turn ID");
   console.log(`\n> ${prompt}   (${accepted.turnId})`);
+  await watchTurn(accepted.turnId);
+}
+
+async function watchTurn(turnId) {
   const started = Date.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const response = await fetch(`${base}/v1/sessions/${session.sessionId}/events`, { signal: controller.signal });
-  const reader = response.body.getReader();
+  const response = await request(`/v1/sessions/${session.sessionId}/events`);
+  const mediaType = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (mediaType !== "text/event-stream" || !response.body) {
+    await response.body?.cancel();
+    throw new Error(`Expected a text/event-stream body for ${turnId}`);
+  }
   const decoder = new TextDecoder();
   let buffer = "";
   let thinking = 0;
   let deltas = 0;
-  let done = false;
-  while (!done) {
-    const { value, done: closed } = await reader.read();
-    if (closed) break;
+  // Leaving the async iterator also cancels the still-open SSE response.
+  for await (const value of response.body) {
     buffer += decoder.decode(value, { stream: true });
-    let index = buffer.indexOf("\n\n");
-    while (index !== -1) {
-      const block = buffer.slice(0, index);
-      buffer = buffer.slice(index + 2);
-      index = buffer.indexOf("\n\n");
-      const data = block.split("\n").find((line) => line.startsWith("data: "));
-      if (!data) continue;
-      const event = JSON.parse(data.slice(6));
-      if (event.turnId !== accepted.turnId && event.type !== "stream.open") continue;
+    const blocks = buffer.split(/\r?\n\r?\n/);
+    buffer = blocks.pop();
+    for (const block of blocks) {
+      const data = block.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5));
+      if (data.length === 0) continue;
+      const event = JSON.parse(data.join("\n"));
+      if (event.turnId !== turnId) continue;
       const d = event.data ?? {};
       const elapsed = `${((Date.now() - started) / 1000).toFixed(1)}s`;
       switch (event.type) {
@@ -66,18 +73,13 @@ for (const prompt of prompts) {
         case "turn.completed":
           console.log(`  [${elapsed}] turn.completed steps=${d.steps} checkpoint#${d.checkpoint?.sequence}`);
           console.log(`  answer: ${JSON.stringify(d.message?.text)}`);
-          done = true;
-          break;
+          return;
         case "turn.failed":
         case "turn.aborted":
-          console.log(`  [${elapsed}] ${event.type} ${JSON.stringify(d.error)}`);
-          done = true;
-          break;
+          throw new Error(`${event.type} for ${turnId}: ${JSON.stringify(d.error)}`);
         default: break;
       }
-      if (done) break;
     }
   }
-  clearTimeout(timer);
-  controller.abort();
+  throw new Error(`Event stream closed before turn.completed for ${turnId}`);
 }
