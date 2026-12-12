@@ -16,7 +16,7 @@ import {
 } from "./broker-validation.ts";
 import {
   type SessionBrokerCommand, type SessionBrokerEngineGrant,
-  type SessionBrokerPreparationPermit, type SessionBrokerReceiptKind, type SessionBrokerReceiptValue,
+  type SessionBrokerPreparation, type SessionBrokerPreparationPermit, type SessionBrokerReceiptKind, type SessionBrokerReceiptValue,
   type SessionBrokerStoredReceipt, type SessionBrokerState, type SessionBrokerSnapshot,
   type SessionBrokerTurn, type SessionBrokerPolicy, type SessionBrokerEffectKey,
   type SessionBrokerMutation, type SessionBrokerDispatchPermit,
@@ -108,11 +108,11 @@ function assertStartClosable(effect: SessionEffect, now: number): void {
   }
 }
 
-// Whether every command committed after `sequence` only queued or cancelled a
-// waiting turn. Such commands leave the active turn, its effect and its
-// checkpoint untouched. Receipts that already left the hot window cannot be
-// inspected, so the answer is then no.
-function onlyQueueCommandsSince(state: SessionAggregateState, sequence: number): boolean {
+// Each verified queue change advances queueThrough before receipts leave
+// the hot window. Older reservations can resume from the issuance event
+// only while all intervening receipts are still available.
+function retryIsCurrent(state: SessionAggregateState, reservation: SessionBrokerPreparation): boolean {
+  const sequence = reservation.queueThrough ?? reservation.permit.eventSequence;
   if (sequence < (state.history?.commandThrough ?? 0)) return false;
   return state.commandReceipts.every(({ committedEventSequence, outcome }) => committedEventSequence <= sequence ||
     outcome.kind === "queued_turn_cancelled" || (outcome.kind === "turn_enqueued" && !outcome.activated));
@@ -231,7 +231,12 @@ export function assertSessionBrokerState(state: SessionAggregateState): void {
   }
   if (broker.preparation !== null) {
     const preparation = broker.preparation;
-    brokerExact(preparation, ["permit", "sourceEventSequence", "sourceDispatchAttempt", "sourceCheckpointDigest", "retry"], "effect preparation");
+    brokerExact(preparation, ["permit", "sourceEventSequence", "sourceDispatchAttempt", "sourceCheckpointDigest", "retry",
+      ...(preparation.queueThrough === undefined ? [] : ["queueThrough"])], "effect preparation");
+    if (preparation.queueThrough !== undefined) {
+      brokerInteger(preparation.queueThrough, "queueThrough", preparation.permit.eventSequence);
+      if (!preparation.retry || preparation.queueThrough > state.eventSequence) sessionError("FAILED_PRECONDITION", "retry queue progress is invalid");
+    }
     brokerInteger(preparation.sourceEventSequence, "sourceEventSequence"); brokerInteger(preparation.sourceDispatchAttempt, "sourceDispatchAttempt");
     parseDigest(preparation.sourceCheckpointDigest);
     const effect = activeEffect(state)!;
@@ -261,6 +266,11 @@ export function reconcileSessionBrokerState(state: SessionAggregateState): void 
   } else {
     if (broker.preparation !== null && (broker.preparation.permit.effectId !== effect.effectId ||
       broker.preparation.sourceDispatchAttempt !== effect.dispatchAttempt || !same(broker.preparation.permit.fence, fence(state)))) broker.preparation = null;
+    // Carry queue-only progress across history compaction without changing
+    // the original receipt or the source snapshot used for dispatch.
+    const retry = broker.preparation;
+    if (retry?.retry && retry.permit.eventSequence < state.eventSequence &&
+      retryIsCurrent(state, retry)) retry.queueThrough = state.eventSequence;
     if (broker.dispatch !== null && (broker.dispatch.effectId !== effect.effectId || broker.dispatch.dispatchAttempt !== effect.dispatchAttempt)) {
       broker.dispatch = null; broker.start = null;
     }
@@ -310,25 +320,37 @@ async function storedEffect(effect: SessionEffect, blobs: BlobMap): Promise<Sess
 
 export async function readSessionBrokerTurn(state: SessionAggregateState, policy: SessionBrokerPolicy): Promise<SessionBrokerTurn> {
   const effect = activeEffect(state);
+  const preparation = state.broker?.preparation;
+  const superseded = preparation?.retry && !retryIsCurrent(state, preparation);
   return { tenantId: state.tenantId, workspaceId: state.workspaceId, userId: state.userId, sessionId: state.sessionId,
     turnId: state.activeTurn?.turnId ?? null, active: state.activeTurn !== null,
     abortRequested: state.activeTurn?.abortRequested ?? false, leaseExpiresAt: state.activeTurn?.leaseExpiresAt ?? null,
     fence: fence(state), eventSequence: state.eventSequence, engineStepLimits: structuredClone(policy.engineStepLimits),
     checkpointDigest: state.activeTurn === null ? null : await chainDigest(state), checkpoint: state.activeTurn?.checkpoint ?? null,
-    activeEffect: effect, preparation: state.broker?.preparation?.permit ?? null, dispatch: state.broker?.dispatch ?? null,
+    activeEffect: effect, preparation: superseded ? null : preparation?.permit ?? null, dispatch: state.broker?.dispatch ?? null,
     start: state.broker?.start ?? null,
     unconsumedSettlement: effect?.settlement === null || effect?.settlement === undefined ? null :
       { effect: structuredClone(effect), settlement: structuredClone(effect.settlement) } };
 }
 
 export async function materializeSessionBrokerReceipt(receipt: SessionBrokerStoredReceipt,
-  readBlob: (digest: Digest) => Promise<Uint8Array | undefined>, replayedClaim = false): Promise<SessionBrokerReceiptValue> {
+  readBlob: (digest: Digest) => Promise<Uint8Array | undefined>, replayedClaim = false,
+  replayedGrant?: SessionBrokerEngineGrant): Promise<SessionBrokerReceiptValue> {
   assertSessionBrokerReceipt(receipt);
   const value = await readSessionPayload(receipt.resultPayloadRef, readBlob);
   if (value === null || typeof value !== "object" || Array.isArray(value) || value instanceof Uint8Array) {
     sessionError("FAILED_PRECONDITION", "stored broker receipt is not an object");
   }
   const result = value as unknown as SessionBrokerReceiptValue;
+  if (replayedGrant !== undefined) {
+    // Queue changes advance only the grant's CAS position. Verify all other
+    // fields against the immutable receipt, including its proof and deadline.
+    if (receipt.kind !== "acquire" || !("expectedEventSequence" in result) || result.expectedEventSequence >= replayedGrant.expectedEventSequence ||
+      !same({ ...result, expectedEventSequence: replayedGrant.expectedEventSequence }, replayedGrant)) {
+      sessionError("FAILED_PRECONDITION", "active grant differs from its original receipt");
+    }
+    return structuredClone(replayedGrant);
+  }
   if (receipt.kind === "claim" && replayedClaim) return { ...result, fresh: false } as SessionBrokerReceiptValue;
   return result;
 }
@@ -413,6 +435,18 @@ export async function applySessionBrokerCommand(state: SessionAggregateState, co
   if (original !== undefined) {
     assertSessionBrokerReceipt(original);
     if (original.operationKey !== identity.operationKey || original.kind !== identity.kind) sessionError("FAILED_PRECONDITION", "broker receipt key binding is invalid");
+    const grant = state.broker?.engineGrant;
+    if (request.operation === "acquire-step" && original.requestDigest !== requestDigest &&
+      grant?.operationKey === identity.operationKey && same(grant.budget, request.body.budget)) {
+      // A restarted executor knows the current snapshot only. The owner moves
+      // an outstanding grant with enqueue/cancel and invalidates it otherwise.
+      assertLive(state, now);
+      await assertSnapshot(state, request.body.snapshot);
+      if (grant.deadline <= now || request.body.nowUnixMs > now ||
+        grant.deadline > request.body.nowUnixMs + grant.budget.maximumWallClockMs) sessionError("FAILED_PRECONDITION", "engine grant is outside the admission window");
+      return { state, outcome: { kind: "broker_result", receipt: original, replayedClaim: false, replayedGrant: grant },
+        commandDigest: requestDigest, replayed: true };
+    }
     if (original.operationDigest !== operationDigest || original.requestDigest !== requestDigest) sessionError("IDEMPOTENCY_CONFLICT", "broker operation key was reused with another request");
     return { state, outcome: { kind: "broker_result", receipt: original, replayedClaim: identity.kind === "claim" }, commandDigest: requestDigest, replayed: true };
   }
@@ -421,11 +455,14 @@ export async function applySessionBrokerCommand(state: SessionAggregateState, co
   }
   const reservation = state.broker?.preparation;
   const dispatchReservation = request.operation === "dispatch" && reservation?.retry === true ? reservation : null;
-  await assertSnapshot(state, request.body.snapshot, dispatchReservation?.sourceEventSequence);
+  // A retry can carry its original source snapshot or a fresh authoritative
+  // snapshot after restart. Intermediate snapshots still fail the comparison.
+  const source = request.body.snapshot.eventSequence === state.eventSequence ? undefined : dispatchReservation?.sourceEventSequence;
+  await assertSnapshot(state, request.body.snapshot, source);
   if (command.expectedEventSequence !== request.body.snapshot.eventSequence) sessionError("INVALID_ARGUMENT", "broker command snapshot sequence mismatch");
   // A retry reservation is bound to the event its own receipt committed. Queue
   // commands for other turns may follow it; anything else supersedes it.
-  const reservationSuperseded = reservation?.retry === true && !onlyQueueCommandsSince(state, reservation.permit.eventSequence);
+  const reservationSuperseded = reservation?.retry === true && !retryIsCurrent(state, reservation);
   if (dispatchReservation !== null && (reservationSuperseded ||
     dispatchReservation.sourceCheckpointDigest !== request.body.snapshot.checkpointDigest)) sessionError("CONFLICT", "retry preparation was superseded before dispatch");
   // A superseded reservation can never be dispatched, so it need not expire

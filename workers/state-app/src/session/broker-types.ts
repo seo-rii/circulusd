@@ -361,6 +361,8 @@ export interface SessionBrokerStoredReceipt {
 export interface SessionBrokerPreparation {
   permit: SessionBrokerPreparationPermit;
   sourceEventSequence: number;
+  // Queue-only progress verified before earlier command receipts were archived.
+  queueThrough?: number;
   sourceDispatchAttempt: number;
   sourceCheckpointDigest: Digest;
   retry: boolean;

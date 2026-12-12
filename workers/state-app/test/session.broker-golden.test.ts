@@ -71,6 +71,15 @@ async function vectors() {
       checkpointDigest: turn.checkpointDigest!, fence: turn.fence, activeEffect: turn.activeEffect === null ? null : {
         effectId: turn.activeEffect.effectId, invocationId: turn.activeEffect.invocationId, requestDigest: turn.activeEffect.requestDigest,
         phase: turn.activeEffect.phase, dispatchAttempt: turn.activeEffect.dispatchAttempt } });
+    if (label === "queue") {
+      const before = await read("before-queue");
+      await call("original-grant", { operation: "acquire-step", body: { snapshot: snapshot(before),
+        operationKey: "queue-acquire", nowUnixMs: NOW, budget: policy.engineStepLimits } });
+      await rpc("session.execute", { kind: "enqueue_turn", commandId: "queue-waiting", expectedEventSequence: before.eventSequence,
+        transactionTime: NOW, turnId: "waiting", input, inputDigest: await turnInputDigest(input),
+        genesisCheckpoint: { ...genesis, turnId: "waiting" }, turnLeaseGeneration: 2, leaseExpiresAt: NOW + 120_000 },
+      (request) => cell.executeSessionCommand(request));
+    }
     const active = await read("active");
     const grant = await call<SessionBrokerEngineGrant>("acquire", { operation: "acquire-step", body: { snapshot: snapshot(active), operationKey: `${label}-acquire`, nowUnixMs: NOW, budget: policy.engineStepLimits } });
     let step = decode(pi.boundaries[0]!.wireHex) as unknown as EngineStepResult;
@@ -93,7 +102,11 @@ async function vectors() {
       operationKey: `${label}-dispatch`, operationDigest: digest("e"), preparationOpaque: committed.preparation!.opaque, providerRequestId: id("req"),
       providerRouteDigest: digest("f"), nowUnixMs: NOW, deadlineUnixMs: committed.preparation!.deadline } }) : null;
     const current = dispatchNow ? await read("dispatched") : prepared;
-    return { call, read, snapshot, key, dispatch: dispatch!, current, abort, preparation: committed.preparation!, advance: (elapsed: number) => { clock += elapsed; } };
+    async function cancelWaiting() {
+      await rpc("session.execute", { authority, operation: "request-abort", body: { turnId: "waiting", operationKey: "cancel-waiting", abortReason: "cancel" } },
+        (request) => cell.brokerSession(request));
+    }
+    return { call, read, snapshot, key, dispatch: dispatch!, current, abort, cancelWaiting, preparation: committed.preparation!, advance: (elapsed: number) => { clock += elapsed; } };
   }
   const main = await scenario("success");
   const claimBody = { snapshot: main.snapshot(main.current), key: main.key, dispatchOpaque: main.dispatch.opaque as Uint8Array, commandDigest: digest("7"), nowUnixMs: NOW };
@@ -175,6 +188,22 @@ async function vectors() {
   await renewal.call("start", { operation: "claim-start", body: start });
   await renewal.call("start-replay", { operation: "claim-start", body: start });
   await renewal.read("started");
+  // Record exactly what a restarted Go coordinator sees: a fresh turn read,
+  // the old reservation receipt, and a dispatch comparing its source event.
+  const queued = await scenario("queue", "safe");
+  const retryBody = { key: queued.key, operationKey: "queue-retry:prepare", operationDigest: digest("1"),
+    nowUnixMs: NOW, deadlineUnixMs: NOW + 60_000, userConfirmed: false };
+  const first = await queued.call<SessionBrokerPreparationPermit>("original-preparation", { operation: "prepare-retry", body: {
+    ...retryBody, snapshot: queued.snapshot(queued.current) } });
+  await queued.cancelWaiting();
+  const current = await queued.read("reserved");
+  const recovered = await queued.call<SessionBrokerPreparationPermit>("preparation", { operation: "prepare-retry", body: {
+    ...retryBody, snapshot: queued.snapshot(current) } });
+  expect(recovered).toEqual(first);
+  await queued.call("second-dispatch", { operation: "dispatch", body: { snapshot: queued.snapshot(queued.current), key: queued.key,
+    operationKey: "queue-retry", operationDigest: retryBody.operationDigest, preparationOpaque: recovered.opaque, providerRequestId: id("req"),
+    providerRouteDigest: digest("f"), nowUnixMs: NOW, deadlineUnixMs: recovered.deadline } });
+  await queued.read("redispatched");
   return { version: 1, authority, policy, responses, blobs: [...blobs.values()].sort((a, b) => a.digest.localeCompare(b.digest)) };
 }
 

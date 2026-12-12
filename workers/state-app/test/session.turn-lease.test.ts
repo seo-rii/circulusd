@@ -22,9 +22,10 @@ async function fixture(admissionPolicy: unknown = { turnLeaseTTLms: TTL }) {
   const storage = new RestartableDurableStorage();
   let now = START;
   const id = (name: string) => ({ toString: () => name, equals: (other: unknown) => String(other) === name });
-  const cell = new SessionCell({ storage, id: id(sessionCellName("tenant", "session")) } as never,
+  const create = () => new SessionCell({ storage, id: id(sessionCellName("tenant", "session")) } as never,
     { SESSION_CELL: { idFromName: id }, CIRCULUSD_STATE_BROKER_POLICY: brokerPolicy,
       ...(admissionPolicy === null ? {} : { CIRCULUSD_STATE_ADMISSION_POLICY: admissionPolicy }) } as never, () => now);
+  let cell = create();
   async function rpc<Result>(operation: HostRpcOperation, payload: unknown, invoke: (request: unknown) => Promise<HostRpcResponse<Result>>) {
     const response = await invoke({ protocol: "circulus.v1alpha1", major: 1, minor: 0, schemaDigest: HOST_RPC_CONTRACTS[operation].schemaDigest,
       requestId: "lease-test", payload });
@@ -93,7 +94,7 @@ async function fixture(admissionPolicy: unknown = { turnLeaseTTLms: TTL }) {
     return commit(grant, step, "prepare-commit");
   }
   return { call, read, state, executeRaw, snapshot, checkpoint, admit, acquire, commit, complete, renew, abort, finalize, prepare, storage,
-    advance: (elapsed: number) => { now += elapsed; }, now: () => now };
+    restart: () => { cell = create(); }, advance: (elapsed: number) => { now += elapsed; }, now: () => now };
 }
 
 describe("trusted turn lease policy", () => {
@@ -335,6 +336,84 @@ describe("queued turn lease and cancellation", () => {
 });
 
 describe("queue commands and the active turn's grants", () => {
+  it("recovers a lost engine grant from the latest snapshot after queue changes and restart", async () => {
+    const f = await fixture();
+    await f.admit("active");
+    f.storage.injectCrashOnce("after-commit-before-result");
+    await expect(f.acquire("lost-grant")).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    const original = (await f.state()).broker!.engineGrant!;
+    await f.admit("queued");
+    await f.abort("queued", "cancel-queued");
+    f.advance(100);
+    f.restart();
+    const snapshot = f.snapshot(await f.read());
+    const revision = f.storage.durableRevision;
+    const body = { operationKey: "lost-grant", snapshot, budget: original.budget, nowUnixMs: f.now() };
+    await expect(f.call({ operation: "acquire-step", body: { ...body, budget: { ...body.budget, maximumEphemeralBytes: 2048 } } }))
+      .rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+    await expect(f.call({ operation: "acquire-step", body: { ...body, snapshot: { ...snapshot, checkpointDigest: d("a") } } }))
+      .rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(f.call({ operation: "acquire-step", body: { ...body, snapshot: { ...snapshot, fence: { ...snapshot.fence, turnLeaseGeneration: 1 } } } }))
+      .rejects.toMatchObject({ code: "STALE_GENERATION" });
+    const resumed = await f.acquire("lost-grant");
+    expect(resumed).toEqual({ ...original, expectedEventSequence: snapshot.eventSequence });
+    expect(await f.acquire("lost-grant")).toEqual(resumed);
+    expect(f.storage.durableRevision).toBe(revision);
+    const step = { kind: "checkpoint" as const, checkpoint: await f.checkpoint("active", await f.read()) };
+    await f.commit(resumed, step, "resume-commit");
+    await expect(f.acquire("lost-grant")).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+    await expect(f.commit(resumed, step, "commit-again")).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    expect((await f.read()).checkpoint!.checkpointSequence).toBe(1);
+  });
+
+  it("never extends an engine grant during queue replay", async () => {
+    const f = await fixture();
+    await f.admit("active");
+    const grant = await f.acquire("expires");
+    await f.admit("queued");
+    f.advance(grant.deadline - f.now());
+    f.restart();
+    await expect(f.acquire("expires")).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    expect((await f.acquire("new-key")).opaque).not.toEqual(grant.opaque);
+  });
+
+  it("recovers a lost retry with only the current snapshot after queue changes and restart", async () => {
+    const f = await fixture();
+    await f.admit("turn");
+    const prepared = await f.prepare("safe");
+    const effect = (await f.read()).activeEffect!;
+    const key = { turnId: "turn", effectId: effect.effectId, invocationId: effect.invocationId, requestDigest: effect.requestDigest };
+    const dispatch = async (operationKey: string, permit: SessionBrokerPreparationPermit) =>
+      f.call<SessionBrokerDispatchPermit>({ operation: "dispatch", body: { snapshot: f.snapshot(await f.read()), key, operationKey,
+        operationDigest: d("7"), preparationOpaque: permit.opaque, providerRequestId: null, providerRouteDigest: d("8"),
+        nowUnixMs: f.now(), deadlineUnixMs: permit.deadline } });
+    await dispatch("first", prepared.preparation!);
+    const reserve = async (deadlineUnixMs = START + MINUTE) =>
+      f.call<SessionBrokerPreparationPermit>({ operation: "prepare-retry", body: { snapshot: f.snapshot(await f.read()), key,
+        operationKey: "retry:prepare", operationDigest: d("9"), nowUnixMs: f.now(), deadlineUnixMs, userConfirmed: false } });
+    f.storage.injectCrashOnce("after-commit-before-result");
+    await expect(reserve()).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    const original = (await f.read()).preparation!;
+    // The first queue events have left the hot receipt window by restart.
+    for (let index = 0; index < 18; index += 1) {
+      await f.admit(`queued-${index}`);
+      await f.abort(`queued-${index}`, `cancel-queued-${index}`);
+    }
+    expect((await f.state()).history!.commandThrough).toBeGreaterThan(original.eventSequence);
+    f.advance(100);
+    f.restart();
+    const revision = f.storage.durableRevision;
+    await expect(reserve(START + MINUTE + 1)).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+    const restored = await reserve();
+    expect(restored).toEqual(original);
+    expect(f.storage.durableRevision).toBe(revision);
+    const sent = await dispatch("retry", restored);
+    expect(sent.dispatchAttempt).toBe(2);
+    expect(await dispatch("retry", restored)).toEqual(sent);
+    await expect(dispatch("another-key", restored)).rejects.toMatchObject({ code: "FAILED_PRECONDITION" });
+    expect((await f.read()).activeEffect!.dispatchAttempt).toBe(2);
+  }, 90_000);
+
   it("keeps the active turn's engine grant when another turn is queued or a queued turn is cancelled", async () => {
     const f = await fixture();
     await f.admit("active");
@@ -381,6 +460,7 @@ describe("queue commands and the active turn's grants", () => {
     // Another command that is not a queue command supersedes the reservation.
     const superseded = await reserve("retry-1");
     await f.executeRaw({ kind: "stage_runtime_revision", commandId: "stage", expectedEventSequence: (await f.read()).eventSequence, candidateRevision: d("c") });
+    expect((await f.read()).preparation).toBeNull();
     await expect(redispatch("dispatch-superseded", superseded)).rejects.toMatchObject({ code: "CONFLICT" });
     // It is replaced at once, long before its four-minute deadline.
     await f.executeRaw({ kind: "discard_runtime_candidate", commandId: "discard", expectedEventSequence: (await f.read()).eventSequence,
