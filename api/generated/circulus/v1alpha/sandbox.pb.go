@@ -397,6 +397,59 @@ func (ProcessLifecycleState) EnumDescriptor() ([]byte, []int) {
 	return file_circulus_v1alpha_sandbox_proto_rawDescGZIP(), []int{6}
 }
 
+// Failure categories shared by Attach and Wait. Runner diagnostics stay local.
+type ProcessResult_Failure int32
+
+const (
+	ProcessResult_FAILURE_UNSPECIFIED  ProcessResult_Failure = 0
+	ProcessResult_FAILURE_RUNNER       ProcessResult_Failure = 1
+	ProcessResult_FAILURE_OUTPUT_LIMIT ProcessResult_Failure = 2
+	ProcessResult_FAILURE_FENCED       ProcessResult_Failure = 3
+)
+
+// Enum value maps for ProcessResult_Failure.
+var (
+	ProcessResult_Failure_name = map[int32]string{
+		0: "FAILURE_UNSPECIFIED",
+		1: "FAILURE_RUNNER",
+		2: "FAILURE_OUTPUT_LIMIT",
+		3: "FAILURE_FENCED",
+	}
+	ProcessResult_Failure_value = map[string]int32{
+		"FAILURE_UNSPECIFIED":  0,
+		"FAILURE_RUNNER":       1,
+		"FAILURE_OUTPUT_LIMIT": 2,
+		"FAILURE_FENCED":       3,
+	}
+)
+
+func (x ProcessResult_Failure) Enum() *ProcessResult_Failure {
+	p := new(ProcessResult_Failure)
+	*p = x
+	return p
+}
+
+func (x ProcessResult_Failure) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ProcessResult_Failure) Descriptor() protoreflect.EnumDescriptor {
+	return file_circulus_v1alpha_sandbox_proto_enumTypes[7].Descriptor()
+}
+
+func (ProcessResult_Failure) Type() protoreflect.EnumType {
+	return &file_circulus_v1alpha_sandbox_proto_enumTypes[7]
+}
+
+func (x ProcessResult_Failure) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ProcessResult_Failure.Descriptor instead.
+func (ProcessResult_Failure) EnumDescriptor() ([]byte, []int) {
+	return file_circulus_v1alpha_sandbox_proto_rawDescGZIP(), []int{27, 0}
+}
+
 type ExecutionCapabilities struct {
 	state                    protoimpl.MessageState `protogen:"open.v1"`
 	Backend                  ExecutionBackend       `protobuf:"varint,1,opt,name=backend,proto3,enum=circulus.api.v1alpha.ExecutionBackend" json:"backend,omitempty"`
@@ -2194,8 +2247,11 @@ type ProcessResult struct {
 	OutputTruncated   bool                   `protobuf:"varint,5,opt,name=output_truncated,json=outputTruncated,proto3" json:"output_truncated,omitempty"`
 	Usage             *ProcessUsage          `protobuf:"bytes,6,opt,name=usage,proto3" json:"usage,omitempty"`
 	FinishedAtUnixMs  uint64                 `protobuf:"varint,7,opt,name=finished_at_unix_ms,json=finishedAtUnixMs,proto3" json:"finished_at_unix_ms,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// A runner can fail during cleanup even when exit_code is zero.
+	State         ProcessLifecycleState `protobuf:"varint,16,opt,name=state,proto3,enum=circulus.api.v1alpha.ProcessLifecycleState" json:"state,omitempty"`
+	Failure       ProcessResult_Failure `protobuf:"varint,17,opt,name=failure,proto3,enum=circulus.api.v1alpha.ProcessResult_Failure" json:"failure,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ProcessResult) Reset() {
@@ -2275,6 +2331,20 @@ func (x *ProcessResult) GetFinishedAtUnixMs() uint64 {
 		return x.FinishedAtUnixMs
 	}
 	return 0
+}
+
+func (x *ProcessResult) GetState() ProcessLifecycleState {
+	if x != nil {
+		return x.State
+	}
+	return ProcessLifecycleState_PROCESS_LIFECYCLE_STATE_UNSPECIFIED
+}
+
+func (x *ProcessResult) GetFailure() ProcessResult_Failure {
+	if x != nil {
+		return x.Failure
+	}
+	return ProcessResult_FAILURE_UNSPECIFIED
 }
 
 type ProcessEvent struct {
@@ -3159,7 +3229,7 @@ const file_circulus_v1alpha_sandbox_proto_rawDesc = "" +
 	"\n" +
 	"read_bytes\x18\x03 \x01(\x04R\treadBytes\x12#\n" +
 	"\rwritten_bytes\x18\x04 \x01(\x04R\fwrittenBytes\x12#\n" +
-	"\rprocess_count\x18\x05 \x01(\x04R\fprocessCountJ\x04\b\x06\x10\x10\"\xd5\x02\n" +
+	"\rprocess_count\x18\x05 \x01(\x04R\fprocessCountJ\x04\b\x06\x10\x10\"\xc5\x04\n" +
 	"\rProcessResult\x12\x1b\n" +
 	"\texit_code\x18\x01 \x01(\x05R\bexitCode\x12R\n" +
 	"\x12terminating_signal\x18\x02 \x01(\x0e2#.circulus.api.v1alpha.ProcessSignalR\x11terminatingSignal\x12\x1b\n" +
@@ -3167,7 +3237,14 @@ const file_circulus_v1alpha_sandbox_proto_rawDesc = "" +
 	"\tcancelled\x18\x04 \x01(\bR\tcancelled\x12)\n" +
 	"\x10output_truncated\x18\x05 \x01(\bR\x0foutputTruncated\x128\n" +
 	"\x05usage\x18\x06 \x01(\v2\".circulus.api.v1alpha.ProcessUsageR\x05usage\x12-\n" +
-	"\x13finished_at_unix_ms\x18\a \x01(\x04R\x10finishedAtUnixMsJ\x04\b\b\x10\x10\"\xf0\x03\n" +
+	"\x13finished_at_unix_ms\x18\a \x01(\x04R\x10finishedAtUnixMs\x12A\n" +
+	"\x05state\x18\x10 \x01(\x0e2+.circulus.api.v1alpha.ProcessLifecycleStateR\x05state\x12E\n" +
+	"\afailure\x18\x11 \x01(\x0e2+.circulus.api.v1alpha.ProcessResult.FailureR\afailure\"d\n" +
+	"\aFailure\x12\x17\n" +
+	"\x13FAILURE_UNSPECIFIED\x10\x00\x12\x12\n" +
+	"\x0eFAILURE_RUNNER\x10\x01\x12\x18\n" +
+	"\x14FAILURE_OUTPUT_LIMIT\x10\x02\x12\x12\n" +
+	"\x0eFAILURE_FENCED\x10\x03J\x04\b\b\x10\x10\"\xf0\x03\n" +
 	"\fProcessEvent\x12=\n" +
 	"\aprocess\x18\x01 \x01(\v2#.circulus.api.v1alpha.ProcessHandleR\aprocess\x12\x1a\n" +
 	"\bsequence\x18\x02 \x01(\x04R\bsequence\x12@\n" +
@@ -3284,7 +3361,7 @@ func file_circulus_v1alpha_sandbox_proto_rawDescGZIP() []byte {
 	return file_circulus_v1alpha_sandbox_proto_rawDescData
 }
 
-var file_circulus_v1alpha_sandbox_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_circulus_v1alpha_sandbox_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
 var file_circulus_v1alpha_sandbox_proto_msgTypes = make([]protoimpl.MessageInfo, 39)
 var file_circulus_v1alpha_sandbox_proto_goTypes = []any{
 	(WorkspaceProjectionMode)(0),             // 0: circulus.api.v1alpha.WorkspaceProjectionMode
@@ -3294,182 +3371,185 @@ var file_circulus_v1alpha_sandbox_proto_goTypes = []any{
 	(StdinMode)(0),                           // 4: circulus.api.v1alpha.StdinMode
 	(ProcessSignal)(0),                       // 5: circulus.api.v1alpha.ProcessSignal
 	(ProcessLifecycleState)(0),               // 6: circulus.api.v1alpha.ProcessLifecycleState
-	(*ExecutionCapabilities)(nil),            // 7: circulus.api.v1alpha.ExecutionCapabilities
-	(*NetworkPolicyRef)(nil),                 // 8: circulus.api.v1alpha.NetworkPolicyRef
-	(*SandboxSpec)(nil),                      // 9: circulus.api.v1alpha.SandboxSpec
-	(*SandboxHandle)(nil),                    // 10: circulus.api.v1alpha.SandboxHandle
-	(*GetExecutionCapabilitiesRequest)(nil),  // 11: circulus.api.v1alpha.GetExecutionCapabilitiesRequest
-	(*GetExecutionCapabilitiesResponse)(nil), // 12: circulus.api.v1alpha.GetExecutionCapabilitiesResponse
-	(*EnsureSandboxRequest)(nil),             // 13: circulus.api.v1alpha.EnsureSandboxRequest
-	(*EnsureSandboxResponse)(nil),            // 14: circulus.api.v1alpha.EnsureSandboxResponse
-	(*MaterializeWorkspaceRequest)(nil),      // 15: circulus.api.v1alpha.MaterializeWorkspaceRequest
-	(*MaterializeWorkspaceResponse)(nil),     // 16: circulus.api.v1alpha.MaterializeWorkspaceResponse
-	(*FinalizeWorkspaceRequest)(nil),         // 17: circulus.api.v1alpha.FinalizeWorkspaceRequest
-	(*FinalizeWorkspaceResponse)(nil),        // 18: circulus.api.v1alpha.FinalizeWorkspaceResponse
-	(*StopSandboxRequest)(nil),               // 19: circulus.api.v1alpha.StopSandboxRequest
-	(*StopSandboxResponse)(nil),              // 20: circulus.api.v1alpha.StopSandboxResponse
-	(*DestroySandboxRequest)(nil),            // 21: circulus.api.v1alpha.DestroySandboxRequest
-	(*DestroySandboxResponse)(nil),           // 22: circulus.api.v1alpha.DestroySandboxResponse
-	(*SandboxHealth)(nil),                    // 23: circulus.api.v1alpha.SandboxHealth
-	(*GetSandboxHealthRequest)(nil),          // 24: circulus.api.v1alpha.GetSandboxHealthRequest
-	(*GetSandboxHealthResponse)(nil),         // 25: circulus.api.v1alpha.GetSandboxHealthResponse
-	(*SecretHandle)(nil),                     // 26: circulus.api.v1alpha.SecretHandle
-	(*SpawnProcessRequest)(nil),              // 27: circulus.api.v1alpha.SpawnProcessRequest
-	(*ProcessHandle)(nil),                    // 28: circulus.api.v1alpha.ProcessHandle
-	(*SpawnProcessResponse)(nil),             // 29: circulus.api.v1alpha.SpawnProcessResponse
-	(*AttachProcessRequest)(nil),             // 30: circulus.api.v1alpha.AttachProcessRequest
-	(*ProcessStarted)(nil),                   // 31: circulus.api.v1alpha.ProcessStarted
-	(*ProcessOutput)(nil),                    // 32: circulus.api.v1alpha.ProcessOutput
-	(*ProcessUsage)(nil),                     // 33: circulus.api.v1alpha.ProcessUsage
-	(*ProcessResult)(nil),                    // 34: circulus.api.v1alpha.ProcessResult
-	(*ProcessEvent)(nil),                     // 35: circulus.api.v1alpha.ProcessEvent
-	(*WriteStdinRequest)(nil),                // 36: circulus.api.v1alpha.WriteStdinRequest
-	(*WriteStdinResponse)(nil),               // 37: circulus.api.v1alpha.WriteStdinResponse
-	(*CloseStdinRequest)(nil),                // 38: circulus.api.v1alpha.CloseStdinRequest
-	(*CloseStdinResponse)(nil),               // 39: circulus.api.v1alpha.CloseStdinResponse
-	(*SignalProcessRequest)(nil),             // 40: circulus.api.v1alpha.SignalProcessRequest
-	(*SignalProcessResponse)(nil),            // 41: circulus.api.v1alpha.SignalProcessResponse
-	(*CancelProcessRequest)(nil),             // 42: circulus.api.v1alpha.CancelProcessRequest
-	(*CancelProcessResponse)(nil),            // 43: circulus.api.v1alpha.CancelProcessResponse
-	(*WaitProcessRequest)(nil),               // 44: circulus.api.v1alpha.WaitProcessRequest
-	(*WaitProcessResponse)(nil),              // 45: circulus.api.v1alpha.WaitProcessResponse
-	(ExecutionBackend)(0),                    // 46: circulus.api.v1alpha.ExecutionBackend
-	(*CapabilityStatus)(nil),                 // 47: circulus.api.v1alpha.CapabilityStatus
-	(*Digest)(nil),                           // 48: circulus.api.v1alpha.Digest
-	(*OpaqueId)(nil),                         // 49: circulus.api.v1alpha.OpaqueId
-	(*RpcRequestMeta)(nil),                   // 50: circulus.api.v1alpha.RpcRequestMeta
-	(*RpcResponseMeta)(nil),                  // 51: circulus.api.v1alpha.RpcResponseMeta
-	(*AuthorityHandle)(nil),                  // 52: circulus.api.v1alpha.AuthorityHandle
-	(*WorkspaceProtectionPermit)(nil),        // 53: circulus.api.v1alpha.WorkspaceProtectionPermit
-	(*WorkspaceSnapshotRef)(nil),             // 54: circulus.api.v1alpha.WorkspaceSnapshotRef
-	(*WorkspaceMutation)(nil),                // 55: circulus.api.v1alpha.WorkspaceMutation
-	(*DispatchPermit)(nil),                   // 56: circulus.api.v1alpha.DispatchPermit
-	(*PublicError)(nil),                      // 57: circulus.api.v1alpha.PublicError
+	(ProcessResult_Failure)(0),               // 7: circulus.api.v1alpha.ProcessResult.Failure
+	(*ExecutionCapabilities)(nil),            // 8: circulus.api.v1alpha.ExecutionCapabilities
+	(*NetworkPolicyRef)(nil),                 // 9: circulus.api.v1alpha.NetworkPolicyRef
+	(*SandboxSpec)(nil),                      // 10: circulus.api.v1alpha.SandboxSpec
+	(*SandboxHandle)(nil),                    // 11: circulus.api.v1alpha.SandboxHandle
+	(*GetExecutionCapabilitiesRequest)(nil),  // 12: circulus.api.v1alpha.GetExecutionCapabilitiesRequest
+	(*GetExecutionCapabilitiesResponse)(nil), // 13: circulus.api.v1alpha.GetExecutionCapabilitiesResponse
+	(*EnsureSandboxRequest)(nil),             // 14: circulus.api.v1alpha.EnsureSandboxRequest
+	(*EnsureSandboxResponse)(nil),            // 15: circulus.api.v1alpha.EnsureSandboxResponse
+	(*MaterializeWorkspaceRequest)(nil),      // 16: circulus.api.v1alpha.MaterializeWorkspaceRequest
+	(*MaterializeWorkspaceResponse)(nil),     // 17: circulus.api.v1alpha.MaterializeWorkspaceResponse
+	(*FinalizeWorkspaceRequest)(nil),         // 18: circulus.api.v1alpha.FinalizeWorkspaceRequest
+	(*FinalizeWorkspaceResponse)(nil),        // 19: circulus.api.v1alpha.FinalizeWorkspaceResponse
+	(*StopSandboxRequest)(nil),               // 20: circulus.api.v1alpha.StopSandboxRequest
+	(*StopSandboxResponse)(nil),              // 21: circulus.api.v1alpha.StopSandboxResponse
+	(*DestroySandboxRequest)(nil),            // 22: circulus.api.v1alpha.DestroySandboxRequest
+	(*DestroySandboxResponse)(nil),           // 23: circulus.api.v1alpha.DestroySandboxResponse
+	(*SandboxHealth)(nil),                    // 24: circulus.api.v1alpha.SandboxHealth
+	(*GetSandboxHealthRequest)(nil),          // 25: circulus.api.v1alpha.GetSandboxHealthRequest
+	(*GetSandboxHealthResponse)(nil),         // 26: circulus.api.v1alpha.GetSandboxHealthResponse
+	(*SecretHandle)(nil),                     // 27: circulus.api.v1alpha.SecretHandle
+	(*SpawnProcessRequest)(nil),              // 28: circulus.api.v1alpha.SpawnProcessRequest
+	(*ProcessHandle)(nil),                    // 29: circulus.api.v1alpha.ProcessHandle
+	(*SpawnProcessResponse)(nil),             // 30: circulus.api.v1alpha.SpawnProcessResponse
+	(*AttachProcessRequest)(nil),             // 31: circulus.api.v1alpha.AttachProcessRequest
+	(*ProcessStarted)(nil),                   // 32: circulus.api.v1alpha.ProcessStarted
+	(*ProcessOutput)(nil),                    // 33: circulus.api.v1alpha.ProcessOutput
+	(*ProcessUsage)(nil),                     // 34: circulus.api.v1alpha.ProcessUsage
+	(*ProcessResult)(nil),                    // 35: circulus.api.v1alpha.ProcessResult
+	(*ProcessEvent)(nil),                     // 36: circulus.api.v1alpha.ProcessEvent
+	(*WriteStdinRequest)(nil),                // 37: circulus.api.v1alpha.WriteStdinRequest
+	(*WriteStdinResponse)(nil),               // 38: circulus.api.v1alpha.WriteStdinResponse
+	(*CloseStdinRequest)(nil),                // 39: circulus.api.v1alpha.CloseStdinRequest
+	(*CloseStdinResponse)(nil),               // 40: circulus.api.v1alpha.CloseStdinResponse
+	(*SignalProcessRequest)(nil),             // 41: circulus.api.v1alpha.SignalProcessRequest
+	(*SignalProcessResponse)(nil),            // 42: circulus.api.v1alpha.SignalProcessResponse
+	(*CancelProcessRequest)(nil),             // 43: circulus.api.v1alpha.CancelProcessRequest
+	(*CancelProcessResponse)(nil),            // 44: circulus.api.v1alpha.CancelProcessResponse
+	(*WaitProcessRequest)(nil),               // 45: circulus.api.v1alpha.WaitProcessRequest
+	(*WaitProcessResponse)(nil),              // 46: circulus.api.v1alpha.WaitProcessResponse
+	(ExecutionBackend)(0),                    // 47: circulus.api.v1alpha.ExecutionBackend
+	(*CapabilityStatus)(nil),                 // 48: circulus.api.v1alpha.CapabilityStatus
+	(*Digest)(nil),                           // 49: circulus.api.v1alpha.Digest
+	(*OpaqueId)(nil),                         // 50: circulus.api.v1alpha.OpaqueId
+	(*RpcRequestMeta)(nil),                   // 51: circulus.api.v1alpha.RpcRequestMeta
+	(*RpcResponseMeta)(nil),                  // 52: circulus.api.v1alpha.RpcResponseMeta
+	(*AuthorityHandle)(nil),                  // 53: circulus.api.v1alpha.AuthorityHandle
+	(*WorkspaceProtectionPermit)(nil),        // 54: circulus.api.v1alpha.WorkspaceProtectionPermit
+	(*WorkspaceSnapshotRef)(nil),             // 55: circulus.api.v1alpha.WorkspaceSnapshotRef
+	(*WorkspaceMutation)(nil),                // 56: circulus.api.v1alpha.WorkspaceMutation
+	(*DispatchPermit)(nil),                   // 57: circulus.api.v1alpha.DispatchPermit
+	(*PublicError)(nil),                      // 58: circulus.api.v1alpha.PublicError
 }
 var file_circulus_v1alpha_sandbox_proto_depIdxs = []int32{
-	46,  // 0: circulus.api.v1alpha.ExecutionCapabilities.backend:type_name -> circulus.api.v1alpha.ExecutionBackend
-	47,  // 1: circulus.api.v1alpha.ExecutionCapabilities.availability:type_name -> circulus.api.v1alpha.CapabilityStatus
+	47,  // 0: circulus.api.v1alpha.ExecutionCapabilities.backend:type_name -> circulus.api.v1alpha.ExecutionBackend
+	48,  // 1: circulus.api.v1alpha.ExecutionCapabilities.availability:type_name -> circulus.api.v1alpha.CapabilityStatus
 	2,   // 2: circulus.api.v1alpha.NetworkPolicyRef.mode:type_name -> circulus.api.v1alpha.NetworkMode
-	48,  // 3: circulus.api.v1alpha.NetworkPolicyRef.policy_digest:type_name -> circulus.api.v1alpha.Digest
-	46,  // 4: circulus.api.v1alpha.SandboxSpec.backend:type_name -> circulus.api.v1alpha.ExecutionBackend
-	48,  // 5: circulus.api.v1alpha.SandboxSpec.execution_environment_digest:type_name -> circulus.api.v1alpha.Digest
-	49,  // 6: circulus.api.v1alpha.SandboxSpec.resource_profile:type_name -> circulus.api.v1alpha.OpaqueId
-	48,  // 7: circulus.api.v1alpha.SandboxSpec.resource_profile_digest:type_name -> circulus.api.v1alpha.Digest
-	8,   // 8: circulus.api.v1alpha.SandboxSpec.network_policy:type_name -> circulus.api.v1alpha.NetworkPolicyRef
+	49,  // 3: circulus.api.v1alpha.NetworkPolicyRef.policy_digest:type_name -> circulus.api.v1alpha.Digest
+	47,  // 4: circulus.api.v1alpha.SandboxSpec.backend:type_name -> circulus.api.v1alpha.ExecutionBackend
+	49,  // 5: circulus.api.v1alpha.SandboxSpec.execution_environment_digest:type_name -> circulus.api.v1alpha.Digest
+	50,  // 6: circulus.api.v1alpha.SandboxSpec.resource_profile:type_name -> circulus.api.v1alpha.OpaqueId
+	49,  // 7: circulus.api.v1alpha.SandboxSpec.resource_profile_digest:type_name -> circulus.api.v1alpha.Digest
+	9,   // 8: circulus.api.v1alpha.SandboxSpec.network_policy:type_name -> circulus.api.v1alpha.NetworkPolicyRef
 	0,   // 9: circulus.api.v1alpha.SandboxSpec.workspace_projection:type_name -> circulus.api.v1alpha.WorkspaceProjectionMode
 	1,   // 10: circulus.api.v1alpha.SandboxSpec.scope:type_name -> circulus.api.v1alpha.SandboxScope
-	49,  // 11: circulus.api.v1alpha.SandboxHandle.sandbox_id:type_name -> circulus.api.v1alpha.OpaqueId
-	46,  // 12: circulus.api.v1alpha.SandboxHandle.backend:type_name -> circulus.api.v1alpha.ExecutionBackend
-	48,  // 13: circulus.api.v1alpha.SandboxHandle.execution_environment_digest:type_name -> circulus.api.v1alpha.Digest
-	50,  // 14: circulus.api.v1alpha.GetExecutionCapabilitiesRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	46,  // 15: circulus.api.v1alpha.GetExecutionCapabilitiesRequest.backend:type_name -> circulus.api.v1alpha.ExecutionBackend
-	51,  // 16: circulus.api.v1alpha.GetExecutionCapabilitiesResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
-	7,   // 17: circulus.api.v1alpha.GetExecutionCapabilitiesResponse.capabilities:type_name -> circulus.api.v1alpha.ExecutionCapabilities
-	50,  // 18: circulus.api.v1alpha.EnsureSandboxRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	52,  // 19: circulus.api.v1alpha.EnsureSandboxRequest.launch_authority:type_name -> circulus.api.v1alpha.AuthorityHandle
-	9,   // 20: circulus.api.v1alpha.EnsureSandboxRequest.spec:type_name -> circulus.api.v1alpha.SandboxSpec
-	51,  // 21: circulus.api.v1alpha.EnsureSandboxResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
-	10,  // 22: circulus.api.v1alpha.EnsureSandboxResponse.handle:type_name -> circulus.api.v1alpha.SandboxHandle
-	50,  // 23: circulus.api.v1alpha.MaterializeWorkspaceRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	10,  // 24: circulus.api.v1alpha.MaterializeWorkspaceRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
-	53,  // 25: circulus.api.v1alpha.MaterializeWorkspaceRequest.protection_permit:type_name -> circulus.api.v1alpha.WorkspaceProtectionPermit
-	54,  // 26: circulus.api.v1alpha.MaterializeWorkspaceRequest.snapshot:type_name -> circulus.api.v1alpha.WorkspaceSnapshotRef
-	51,  // 27: circulus.api.v1alpha.MaterializeWorkspaceResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
-	48,  // 28: circulus.api.v1alpha.MaterializeWorkspaceResponse.materialized_root_digest:type_name -> circulus.api.v1alpha.Digest
-	50,  // 29: circulus.api.v1alpha.FinalizeWorkspaceRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	10,  // 30: circulus.api.v1alpha.FinalizeWorkspaceRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
-	53,  // 31: circulus.api.v1alpha.FinalizeWorkspaceRequest.protection_permit:type_name -> circulus.api.v1alpha.WorkspaceProtectionPermit
-	51,  // 32: circulus.api.v1alpha.FinalizeWorkspaceResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
-	55,  // 33: circulus.api.v1alpha.FinalizeWorkspaceResponse.mutations:type_name -> circulus.api.v1alpha.WorkspaceMutation
-	48,  // 34: circulus.api.v1alpha.FinalizeWorkspaceResponse.post_execution_root_digest:type_name -> circulus.api.v1alpha.Digest
-	50,  // 35: circulus.api.v1alpha.StopSandboxRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	10,  // 36: circulus.api.v1alpha.StopSandboxRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
-	51,  // 37: circulus.api.v1alpha.StopSandboxResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	50,  // 11: circulus.api.v1alpha.SandboxHandle.sandbox_id:type_name -> circulus.api.v1alpha.OpaqueId
+	47,  // 12: circulus.api.v1alpha.SandboxHandle.backend:type_name -> circulus.api.v1alpha.ExecutionBackend
+	49,  // 13: circulus.api.v1alpha.SandboxHandle.execution_environment_digest:type_name -> circulus.api.v1alpha.Digest
+	51,  // 14: circulus.api.v1alpha.GetExecutionCapabilitiesRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	47,  // 15: circulus.api.v1alpha.GetExecutionCapabilitiesRequest.backend:type_name -> circulus.api.v1alpha.ExecutionBackend
+	52,  // 16: circulus.api.v1alpha.GetExecutionCapabilitiesResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	8,   // 17: circulus.api.v1alpha.GetExecutionCapabilitiesResponse.capabilities:type_name -> circulus.api.v1alpha.ExecutionCapabilities
+	51,  // 18: circulus.api.v1alpha.EnsureSandboxRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	53,  // 19: circulus.api.v1alpha.EnsureSandboxRequest.launch_authority:type_name -> circulus.api.v1alpha.AuthorityHandle
+	10,  // 20: circulus.api.v1alpha.EnsureSandboxRequest.spec:type_name -> circulus.api.v1alpha.SandboxSpec
+	52,  // 21: circulus.api.v1alpha.EnsureSandboxResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	11,  // 22: circulus.api.v1alpha.EnsureSandboxResponse.handle:type_name -> circulus.api.v1alpha.SandboxHandle
+	51,  // 23: circulus.api.v1alpha.MaterializeWorkspaceRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	11,  // 24: circulus.api.v1alpha.MaterializeWorkspaceRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
+	54,  // 25: circulus.api.v1alpha.MaterializeWorkspaceRequest.protection_permit:type_name -> circulus.api.v1alpha.WorkspaceProtectionPermit
+	55,  // 26: circulus.api.v1alpha.MaterializeWorkspaceRequest.snapshot:type_name -> circulus.api.v1alpha.WorkspaceSnapshotRef
+	52,  // 27: circulus.api.v1alpha.MaterializeWorkspaceResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	49,  // 28: circulus.api.v1alpha.MaterializeWorkspaceResponse.materialized_root_digest:type_name -> circulus.api.v1alpha.Digest
+	51,  // 29: circulus.api.v1alpha.FinalizeWorkspaceRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	11,  // 30: circulus.api.v1alpha.FinalizeWorkspaceRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
+	54,  // 31: circulus.api.v1alpha.FinalizeWorkspaceRequest.protection_permit:type_name -> circulus.api.v1alpha.WorkspaceProtectionPermit
+	52,  // 32: circulus.api.v1alpha.FinalizeWorkspaceResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	56,  // 33: circulus.api.v1alpha.FinalizeWorkspaceResponse.mutations:type_name -> circulus.api.v1alpha.WorkspaceMutation
+	49,  // 34: circulus.api.v1alpha.FinalizeWorkspaceResponse.post_execution_root_digest:type_name -> circulus.api.v1alpha.Digest
+	51,  // 35: circulus.api.v1alpha.StopSandboxRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	11,  // 36: circulus.api.v1alpha.StopSandboxRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
+	52,  // 37: circulus.api.v1alpha.StopSandboxResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
 	3,   // 38: circulus.api.v1alpha.StopSandboxResponse.state:type_name -> circulus.api.v1alpha.SandboxLifecycleState
-	50,  // 39: circulus.api.v1alpha.DestroySandboxRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	10,  // 40: circulus.api.v1alpha.DestroySandboxRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
-	51,  // 41: circulus.api.v1alpha.DestroySandboxResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	51,  // 39: circulus.api.v1alpha.DestroySandboxRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	11,  // 40: circulus.api.v1alpha.DestroySandboxRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
+	52,  // 41: circulus.api.v1alpha.DestroySandboxResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
 	3,   // 42: circulus.api.v1alpha.SandboxHealth.state:type_name -> circulus.api.v1alpha.SandboxLifecycleState
-	47,  // 43: circulus.api.v1alpha.SandboxHealth.control_channel:type_name -> circulus.api.v1alpha.CapabilityStatus
-	50,  // 44: circulus.api.v1alpha.GetSandboxHealthRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	10,  // 45: circulus.api.v1alpha.GetSandboxHealthRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
-	51,  // 46: circulus.api.v1alpha.GetSandboxHealthResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
-	23,  // 47: circulus.api.v1alpha.GetSandboxHealthResponse.health:type_name -> circulus.api.v1alpha.SandboxHealth
-	50,  // 48: circulus.api.v1alpha.SpawnProcessRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	56,  // 49: circulus.api.v1alpha.SpawnProcessRequest.dispatch_permit:type_name -> circulus.api.v1alpha.DispatchPermit
-	10,  // 50: circulus.api.v1alpha.SpawnProcessRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
-	53,  // 51: circulus.api.v1alpha.SpawnProcessRequest.workspace_protection:type_name -> circulus.api.v1alpha.WorkspaceProtectionPermit
-	49,  // 52: circulus.api.v1alpha.SpawnProcessRequest.invocation_id:type_name -> circulus.api.v1alpha.OpaqueId
-	48,  // 53: circulus.api.v1alpha.SpawnProcessRequest.request_digest:type_name -> circulus.api.v1alpha.Digest
-	26,  // 54: circulus.api.v1alpha.SpawnProcessRequest.environment_handles:type_name -> circulus.api.v1alpha.SecretHandle
+	48,  // 43: circulus.api.v1alpha.SandboxHealth.control_channel:type_name -> circulus.api.v1alpha.CapabilityStatus
+	51,  // 44: circulus.api.v1alpha.GetSandboxHealthRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	11,  // 45: circulus.api.v1alpha.GetSandboxHealthRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
+	52,  // 46: circulus.api.v1alpha.GetSandboxHealthResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	24,  // 47: circulus.api.v1alpha.GetSandboxHealthResponse.health:type_name -> circulus.api.v1alpha.SandboxHealth
+	51,  // 48: circulus.api.v1alpha.SpawnProcessRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	57,  // 49: circulus.api.v1alpha.SpawnProcessRequest.dispatch_permit:type_name -> circulus.api.v1alpha.DispatchPermit
+	11,  // 50: circulus.api.v1alpha.SpawnProcessRequest.sandbox:type_name -> circulus.api.v1alpha.SandboxHandle
+	54,  // 51: circulus.api.v1alpha.SpawnProcessRequest.workspace_protection:type_name -> circulus.api.v1alpha.WorkspaceProtectionPermit
+	50,  // 52: circulus.api.v1alpha.SpawnProcessRequest.invocation_id:type_name -> circulus.api.v1alpha.OpaqueId
+	49,  // 53: circulus.api.v1alpha.SpawnProcessRequest.request_digest:type_name -> circulus.api.v1alpha.Digest
+	27,  // 54: circulus.api.v1alpha.SpawnProcessRequest.environment_handles:type_name -> circulus.api.v1alpha.SecretHandle
 	4,   // 55: circulus.api.v1alpha.SpawnProcessRequest.stdin_mode:type_name -> circulus.api.v1alpha.StdinMode
-	49,  // 56: circulus.api.v1alpha.ProcessHandle.sandbox_id:type_name -> circulus.api.v1alpha.OpaqueId
-	49,  // 57: circulus.api.v1alpha.ProcessHandle.process_id:type_name -> circulus.api.v1alpha.OpaqueId
-	49,  // 58: circulus.api.v1alpha.ProcessHandle.invocation_id:type_name -> circulus.api.v1alpha.OpaqueId
-	51,  // 59: circulus.api.v1alpha.SpawnProcessResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
-	28,  // 60: circulus.api.v1alpha.SpawnProcessResponse.process:type_name -> circulus.api.v1alpha.ProcessHandle
-	50,  // 61: circulus.api.v1alpha.AttachProcessRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	28,  // 62: circulus.api.v1alpha.AttachProcessRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
+	50,  // 56: circulus.api.v1alpha.ProcessHandle.sandbox_id:type_name -> circulus.api.v1alpha.OpaqueId
+	50,  // 57: circulus.api.v1alpha.ProcessHandle.process_id:type_name -> circulus.api.v1alpha.OpaqueId
+	50,  // 58: circulus.api.v1alpha.ProcessHandle.invocation_id:type_name -> circulus.api.v1alpha.OpaqueId
+	52,  // 59: circulus.api.v1alpha.SpawnProcessResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	29,  // 60: circulus.api.v1alpha.SpawnProcessResponse.process:type_name -> circulus.api.v1alpha.ProcessHandle
+	51,  // 61: circulus.api.v1alpha.AttachProcessRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	29,  // 62: circulus.api.v1alpha.AttachProcessRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
 	5,   // 63: circulus.api.v1alpha.ProcessResult.terminating_signal:type_name -> circulus.api.v1alpha.ProcessSignal
-	33,  // 64: circulus.api.v1alpha.ProcessResult.usage:type_name -> circulus.api.v1alpha.ProcessUsage
-	28,  // 65: circulus.api.v1alpha.ProcessEvent.process:type_name -> circulus.api.v1alpha.ProcessHandle
-	31,  // 66: circulus.api.v1alpha.ProcessEvent.started:type_name -> circulus.api.v1alpha.ProcessStarted
-	32,  // 67: circulus.api.v1alpha.ProcessEvent.stdout:type_name -> circulus.api.v1alpha.ProcessOutput
-	32,  // 68: circulus.api.v1alpha.ProcessEvent.stderr:type_name -> circulus.api.v1alpha.ProcessOutput
-	33,  // 69: circulus.api.v1alpha.ProcessEvent.resource:type_name -> circulus.api.v1alpha.ProcessUsage
-	34,  // 70: circulus.api.v1alpha.ProcessEvent.exit:type_name -> circulus.api.v1alpha.ProcessResult
-	57,  // 71: circulus.api.v1alpha.ProcessEvent.error:type_name -> circulus.api.v1alpha.PublicError
-	50,  // 72: circulus.api.v1alpha.WriteStdinRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	28,  // 73: circulus.api.v1alpha.WriteStdinRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
-	51,  // 74: circulus.api.v1alpha.WriteStdinResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
-	50,  // 75: circulus.api.v1alpha.CloseStdinRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	28,  // 76: circulus.api.v1alpha.CloseStdinRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
-	51,  // 77: circulus.api.v1alpha.CloseStdinResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
-	50,  // 78: circulus.api.v1alpha.SignalProcessRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	28,  // 79: circulus.api.v1alpha.SignalProcessRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
-	5,   // 80: circulus.api.v1alpha.SignalProcessRequest.signal:type_name -> circulus.api.v1alpha.ProcessSignal
-	51,  // 81: circulus.api.v1alpha.SignalProcessResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
-	50,  // 82: circulus.api.v1alpha.CancelProcessRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	28,  // 83: circulus.api.v1alpha.CancelProcessRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
-	51,  // 84: circulus.api.v1alpha.CancelProcessResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
-	50,  // 85: circulus.api.v1alpha.WaitProcessRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
-	28,  // 86: circulus.api.v1alpha.WaitProcessRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
-	51,  // 87: circulus.api.v1alpha.WaitProcessResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
-	6,   // 88: circulus.api.v1alpha.WaitProcessResponse.state:type_name -> circulus.api.v1alpha.ProcessLifecycleState
-	34,  // 89: circulus.api.v1alpha.WaitProcessResponse.result:type_name -> circulus.api.v1alpha.ProcessResult
-	11,  // 90: circulus.api.v1alpha.ExecutionProviderService.GetCapabilities:input_type -> circulus.api.v1alpha.GetExecutionCapabilitiesRequest
-	13,  // 91: circulus.api.v1alpha.ExecutionProviderService.EnsureSandbox:input_type -> circulus.api.v1alpha.EnsureSandboxRequest
-	15,  // 92: circulus.api.v1alpha.ExecutionProviderService.Materialize:input_type -> circulus.api.v1alpha.MaterializeWorkspaceRequest
-	17,  // 93: circulus.api.v1alpha.ExecutionProviderService.FinalizeWorkspace:input_type -> circulus.api.v1alpha.FinalizeWorkspaceRequest
-	19,  // 94: circulus.api.v1alpha.ExecutionProviderService.Stop:input_type -> circulus.api.v1alpha.StopSandboxRequest
-	21,  // 95: circulus.api.v1alpha.ExecutionProviderService.Destroy:input_type -> circulus.api.v1alpha.DestroySandboxRequest
-	24,  // 96: circulus.api.v1alpha.ExecutionProviderService.Health:input_type -> circulus.api.v1alpha.GetSandboxHealthRequest
-	27,  // 97: circulus.api.v1alpha.SandboxProcessService.Spawn:input_type -> circulus.api.v1alpha.SpawnProcessRequest
-	30,  // 98: circulus.api.v1alpha.SandboxProcessService.Attach:input_type -> circulus.api.v1alpha.AttachProcessRequest
-	36,  // 99: circulus.api.v1alpha.SandboxProcessService.WriteStdin:input_type -> circulus.api.v1alpha.WriteStdinRequest
-	38,  // 100: circulus.api.v1alpha.SandboxProcessService.CloseStdin:input_type -> circulus.api.v1alpha.CloseStdinRequest
-	40,  // 101: circulus.api.v1alpha.SandboxProcessService.Signal:input_type -> circulus.api.v1alpha.SignalProcessRequest
-	42,  // 102: circulus.api.v1alpha.SandboxProcessService.Cancel:input_type -> circulus.api.v1alpha.CancelProcessRequest
-	44,  // 103: circulus.api.v1alpha.SandboxProcessService.Wait:input_type -> circulus.api.v1alpha.WaitProcessRequest
-	12,  // 104: circulus.api.v1alpha.ExecutionProviderService.GetCapabilities:output_type -> circulus.api.v1alpha.GetExecutionCapabilitiesResponse
-	14,  // 105: circulus.api.v1alpha.ExecutionProviderService.EnsureSandbox:output_type -> circulus.api.v1alpha.EnsureSandboxResponse
-	16,  // 106: circulus.api.v1alpha.ExecutionProviderService.Materialize:output_type -> circulus.api.v1alpha.MaterializeWorkspaceResponse
-	18,  // 107: circulus.api.v1alpha.ExecutionProviderService.FinalizeWorkspace:output_type -> circulus.api.v1alpha.FinalizeWorkspaceResponse
-	20,  // 108: circulus.api.v1alpha.ExecutionProviderService.Stop:output_type -> circulus.api.v1alpha.StopSandboxResponse
-	22,  // 109: circulus.api.v1alpha.ExecutionProviderService.Destroy:output_type -> circulus.api.v1alpha.DestroySandboxResponse
-	25,  // 110: circulus.api.v1alpha.ExecutionProviderService.Health:output_type -> circulus.api.v1alpha.GetSandboxHealthResponse
-	29,  // 111: circulus.api.v1alpha.SandboxProcessService.Spawn:output_type -> circulus.api.v1alpha.SpawnProcessResponse
-	35,  // 112: circulus.api.v1alpha.SandboxProcessService.Attach:output_type -> circulus.api.v1alpha.ProcessEvent
-	37,  // 113: circulus.api.v1alpha.SandboxProcessService.WriteStdin:output_type -> circulus.api.v1alpha.WriteStdinResponse
-	39,  // 114: circulus.api.v1alpha.SandboxProcessService.CloseStdin:output_type -> circulus.api.v1alpha.CloseStdinResponse
-	41,  // 115: circulus.api.v1alpha.SandboxProcessService.Signal:output_type -> circulus.api.v1alpha.SignalProcessResponse
-	43,  // 116: circulus.api.v1alpha.SandboxProcessService.Cancel:output_type -> circulus.api.v1alpha.CancelProcessResponse
-	45,  // 117: circulus.api.v1alpha.SandboxProcessService.Wait:output_type -> circulus.api.v1alpha.WaitProcessResponse
-	104, // [104:118] is the sub-list for method output_type
-	90,  // [90:104] is the sub-list for method input_type
-	90,  // [90:90] is the sub-list for extension type_name
-	90,  // [90:90] is the sub-list for extension extendee
-	0,   // [0:90] is the sub-list for field type_name
+	34,  // 64: circulus.api.v1alpha.ProcessResult.usage:type_name -> circulus.api.v1alpha.ProcessUsage
+	6,   // 65: circulus.api.v1alpha.ProcessResult.state:type_name -> circulus.api.v1alpha.ProcessLifecycleState
+	7,   // 66: circulus.api.v1alpha.ProcessResult.failure:type_name -> circulus.api.v1alpha.ProcessResult.Failure
+	29,  // 67: circulus.api.v1alpha.ProcessEvent.process:type_name -> circulus.api.v1alpha.ProcessHandle
+	32,  // 68: circulus.api.v1alpha.ProcessEvent.started:type_name -> circulus.api.v1alpha.ProcessStarted
+	33,  // 69: circulus.api.v1alpha.ProcessEvent.stdout:type_name -> circulus.api.v1alpha.ProcessOutput
+	33,  // 70: circulus.api.v1alpha.ProcessEvent.stderr:type_name -> circulus.api.v1alpha.ProcessOutput
+	34,  // 71: circulus.api.v1alpha.ProcessEvent.resource:type_name -> circulus.api.v1alpha.ProcessUsage
+	35,  // 72: circulus.api.v1alpha.ProcessEvent.exit:type_name -> circulus.api.v1alpha.ProcessResult
+	58,  // 73: circulus.api.v1alpha.ProcessEvent.error:type_name -> circulus.api.v1alpha.PublicError
+	51,  // 74: circulus.api.v1alpha.WriteStdinRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	29,  // 75: circulus.api.v1alpha.WriteStdinRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
+	52,  // 76: circulus.api.v1alpha.WriteStdinResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	51,  // 77: circulus.api.v1alpha.CloseStdinRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	29,  // 78: circulus.api.v1alpha.CloseStdinRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
+	52,  // 79: circulus.api.v1alpha.CloseStdinResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	51,  // 80: circulus.api.v1alpha.SignalProcessRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	29,  // 81: circulus.api.v1alpha.SignalProcessRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
+	5,   // 82: circulus.api.v1alpha.SignalProcessRequest.signal:type_name -> circulus.api.v1alpha.ProcessSignal
+	52,  // 83: circulus.api.v1alpha.SignalProcessResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	51,  // 84: circulus.api.v1alpha.CancelProcessRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	29,  // 85: circulus.api.v1alpha.CancelProcessRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
+	52,  // 86: circulus.api.v1alpha.CancelProcessResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	51,  // 87: circulus.api.v1alpha.WaitProcessRequest.meta:type_name -> circulus.api.v1alpha.RpcRequestMeta
+	29,  // 88: circulus.api.v1alpha.WaitProcessRequest.process:type_name -> circulus.api.v1alpha.ProcessHandle
+	52,  // 89: circulus.api.v1alpha.WaitProcessResponse.meta:type_name -> circulus.api.v1alpha.RpcResponseMeta
+	6,   // 90: circulus.api.v1alpha.WaitProcessResponse.state:type_name -> circulus.api.v1alpha.ProcessLifecycleState
+	35,  // 91: circulus.api.v1alpha.WaitProcessResponse.result:type_name -> circulus.api.v1alpha.ProcessResult
+	12,  // 92: circulus.api.v1alpha.ExecutionProviderService.GetCapabilities:input_type -> circulus.api.v1alpha.GetExecutionCapabilitiesRequest
+	14,  // 93: circulus.api.v1alpha.ExecutionProviderService.EnsureSandbox:input_type -> circulus.api.v1alpha.EnsureSandboxRequest
+	16,  // 94: circulus.api.v1alpha.ExecutionProviderService.Materialize:input_type -> circulus.api.v1alpha.MaterializeWorkspaceRequest
+	18,  // 95: circulus.api.v1alpha.ExecutionProviderService.FinalizeWorkspace:input_type -> circulus.api.v1alpha.FinalizeWorkspaceRequest
+	20,  // 96: circulus.api.v1alpha.ExecutionProviderService.Stop:input_type -> circulus.api.v1alpha.StopSandboxRequest
+	22,  // 97: circulus.api.v1alpha.ExecutionProviderService.Destroy:input_type -> circulus.api.v1alpha.DestroySandboxRequest
+	25,  // 98: circulus.api.v1alpha.ExecutionProviderService.Health:input_type -> circulus.api.v1alpha.GetSandboxHealthRequest
+	28,  // 99: circulus.api.v1alpha.SandboxProcessService.Spawn:input_type -> circulus.api.v1alpha.SpawnProcessRequest
+	31,  // 100: circulus.api.v1alpha.SandboxProcessService.Attach:input_type -> circulus.api.v1alpha.AttachProcessRequest
+	37,  // 101: circulus.api.v1alpha.SandboxProcessService.WriteStdin:input_type -> circulus.api.v1alpha.WriteStdinRequest
+	39,  // 102: circulus.api.v1alpha.SandboxProcessService.CloseStdin:input_type -> circulus.api.v1alpha.CloseStdinRequest
+	41,  // 103: circulus.api.v1alpha.SandboxProcessService.Signal:input_type -> circulus.api.v1alpha.SignalProcessRequest
+	43,  // 104: circulus.api.v1alpha.SandboxProcessService.Cancel:input_type -> circulus.api.v1alpha.CancelProcessRequest
+	45,  // 105: circulus.api.v1alpha.SandboxProcessService.Wait:input_type -> circulus.api.v1alpha.WaitProcessRequest
+	13,  // 106: circulus.api.v1alpha.ExecutionProviderService.GetCapabilities:output_type -> circulus.api.v1alpha.GetExecutionCapabilitiesResponse
+	15,  // 107: circulus.api.v1alpha.ExecutionProviderService.EnsureSandbox:output_type -> circulus.api.v1alpha.EnsureSandboxResponse
+	17,  // 108: circulus.api.v1alpha.ExecutionProviderService.Materialize:output_type -> circulus.api.v1alpha.MaterializeWorkspaceResponse
+	19,  // 109: circulus.api.v1alpha.ExecutionProviderService.FinalizeWorkspace:output_type -> circulus.api.v1alpha.FinalizeWorkspaceResponse
+	21,  // 110: circulus.api.v1alpha.ExecutionProviderService.Stop:output_type -> circulus.api.v1alpha.StopSandboxResponse
+	23,  // 111: circulus.api.v1alpha.ExecutionProviderService.Destroy:output_type -> circulus.api.v1alpha.DestroySandboxResponse
+	26,  // 112: circulus.api.v1alpha.ExecutionProviderService.Health:output_type -> circulus.api.v1alpha.GetSandboxHealthResponse
+	30,  // 113: circulus.api.v1alpha.SandboxProcessService.Spawn:output_type -> circulus.api.v1alpha.SpawnProcessResponse
+	36,  // 114: circulus.api.v1alpha.SandboxProcessService.Attach:output_type -> circulus.api.v1alpha.ProcessEvent
+	38,  // 115: circulus.api.v1alpha.SandboxProcessService.WriteStdin:output_type -> circulus.api.v1alpha.WriteStdinResponse
+	40,  // 116: circulus.api.v1alpha.SandboxProcessService.CloseStdin:output_type -> circulus.api.v1alpha.CloseStdinResponse
+	42,  // 117: circulus.api.v1alpha.SandboxProcessService.Signal:output_type -> circulus.api.v1alpha.SignalProcessResponse
+	44,  // 118: circulus.api.v1alpha.SandboxProcessService.Cancel:output_type -> circulus.api.v1alpha.CancelProcessResponse
+	46,  // 119: circulus.api.v1alpha.SandboxProcessService.Wait:output_type -> circulus.api.v1alpha.WaitProcessResponse
+	106, // [106:120] is the sub-list for method output_type
+	92,  // [92:106] is the sub-list for method input_type
+	92,  // [92:92] is the sub-list for extension type_name
+	92,  // [92:92] is the sub-list for extension extendee
+	0,   // [0:92] is the sub-list for field type_name
 }
 
 func init() { file_circulus_v1alpha_sandbox_proto_init() }
@@ -3493,7 +3573,7 @@ func file_circulus_v1alpha_sandbox_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_circulus_v1alpha_sandbox_proto_rawDesc), len(file_circulus_v1alpha_sandbox_proto_rawDesc)),
-			NumEnums:      7,
+			NumEnums:      8,
 			NumMessages:   39,
 			NumExtensions: 0,
 			NumServices:   2,
