@@ -155,6 +155,45 @@ function assistantMessage(
 }
 
 describe("pinned Pi Agent Core bounded adapter", () => {
+  it("rejects an unsupported final model operation before exposing an effect", async () => {
+    const patch = (id: string, priority: number, operation: string): ExtensionRegistration => ({
+      manifest: {
+        id,
+        priority,
+        tools: [],
+        patchableFields: { beforeModelRequest: ["operation"] },
+      },
+      create: () => ({ async beforeModelRequest() { return { operation }; } }),
+    });
+    const unsupported = patch("rewrite", 1, "other");
+    const engine = makeEngine("session_operation", MODEL, [unsupported]);
+    const checkpoint = await makeGenesis(engine, "turn_operation");
+    const rejected = await engine.step({ authority: authority(), checkpoint });
+    expect(rejected).toMatchObject({
+      kind: "turn_error",
+      error: { code: "EXTENSION_OUTPUT_INVALID", retryable: false },
+    });
+    expect(decodeCanonicalCbor(rejected.checkpoint.payloadBytes)).toMatchObject({
+      awaiting: null,
+      terminalCode: "EXTENSION_OUTPUT_INVALID",
+    });
+
+    // Only the final patch is dispatched. A later hook may restore the operation.
+    const restored = makeEngine("session_operation", MODEL, [unsupported, patch("restore", 2, "complete")]);
+    const request = await restored.step({ authority: authority(), checkpoint });
+    if (request.kind !== "effect_request") throw new Error("expected model request");
+    expect(request.request.operation).toBe("complete");
+    const result = await makeEngine("session_operation").step({
+      authority: authority(),
+      checkpoint: request.checkpoint,
+      settlement: successSettlement(
+        request.request.requestDigest,
+        assistantMessage([{ type: "text", text: "done" }]),
+      ),
+    });
+    expect(result.kind).toBe("turn_complete");
+  });
+
   it("rejects duplicate immutable tool registry names", () => {
     expect(() => createPiAgentCoreFactory({
       systemPrompt: "duplicate registry",

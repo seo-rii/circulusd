@@ -1141,6 +1141,12 @@ export class LowLevelPiAgentEngine {
             "beforeModelRequest cannot change the model service",
           );
         }
+        if (core.modelOperation !== undefined && patched.operation !== core.modelOperation) {
+          throw new BoundaryFault(
+            "EXTENSION_OUTPUT_INVALID",
+            "beforeModelRequest selected an operation this core cannot settle",
+          );
+        }
         const request = await this.#intent(patched);
         return {
           boundary: { kind: "effect_request", request },

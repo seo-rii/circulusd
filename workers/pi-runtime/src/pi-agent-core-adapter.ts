@@ -54,6 +54,7 @@ export const PI_AGENT_CORE_PACKAGE_VERSION = "1.8.0" as const;
 export const PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2 as const;
 export const PI_AGENT_CORE_STATE_VERSION = 2 as const;
 
+const modelOperation = "complete";
 const maximumAdapterValueBytes = 4 << 20;
 const maximumErrorMessageBytes = 256;
 
@@ -429,6 +430,7 @@ export function createPiAgentCoreFactory(
       );
     }
     return {
+    modelOperation,
     async advance(context): Promise<AgentCoreTransition> {
       const stateRecord = exactRecord(
         context.state,
@@ -563,7 +565,7 @@ export function createPiAgentCoreFactory(
           },
           request: {
             service: "model",
-            operation: "complete",
+            operation: modelOperation,
             replayPolicy: "never",
             payload: {
               protocol: "pi-agent-core",
@@ -580,7 +582,7 @@ export function createPiAgentCoreFactory(
         if (
           state.phase !== "waiting_model" ||
           context.input.request.service !== "model" ||
-          context.input.request.operation !== "complete"
+          context.input.request.operation !== modelOperation
         ) {
           return {
             kind: "turn_error",
@@ -1293,7 +1295,7 @@ export function createPiAgentCoreFactory(
           },
           request: {
             service: "model",
-            operation: "complete",
+            operation: modelOperation,
             replayPolicy: "never",
             payload: {
               protocol: "pi-agent-core",

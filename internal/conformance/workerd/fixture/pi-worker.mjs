@@ -5903,6 +5903,12 @@ var LowLevelPiAgentEngine = class {
             "beforeModelRequest cannot change the model service"
           );
         }
+        if (core.modelOperation !== void 0 && patched.operation !== core.modelOperation) {
+          throw new BoundaryFault(
+            "EXTENSION_OUTPUT_INVALID",
+            "beforeModelRequest selected an operation this core cannot settle"
+          );
+        }
         const request = await this.#intent(patched);
         return {
           boundary: { kind: "effect_request", request },
@@ -10231,6 +10237,7 @@ function normalizePiAgentCoreSettlement(value, request) {
 var PI_AGENT_CORE_PACKAGE_VERSION = "1.8.0";
 var PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2;
 var PI_AGENT_CORE_STATE_VERSION = 2;
+var modelOperation = "complete";
 var maximumAdapterValueBytes = 4 << 20;
 var maximumErrorMessageBytes = 256;
 function boundedPiErrorMessage(value, fallback) {
@@ -10496,6 +10503,7 @@ function createPiAgentCoreFactory(configuration) {
       );
     }
     return {
+      modelOperation,
       async advance(context) {
         const stateRecord = exactRecord2(
           context.state,
@@ -10616,7 +10624,7 @@ function createPiAgentCoreFactory(configuration) {
             },
             request: {
               service: "model",
-              operation: "complete",
+              operation: modelOperation,
               replayPolicy: "never",
               payload: {
                 protocol: "pi-agent-core",
@@ -10629,7 +10637,7 @@ function createPiAgentCoreFactory(configuration) {
           };
         }
         if (context.input.kind === "effect_settlement") {
-          if (state.phase !== "waiting_model" || context.input.request.service !== "model" || context.input.request.operation !== "complete") {
+          if (state.phase !== "waiting_model" || context.input.request.service !== "model" || context.input.request.operation !== modelOperation) {
             return {
               kind: "turn_error",
               state: { ...state, phase: "failed" },
@@ -11239,7 +11247,7 @@ function createPiAgentCoreFactory(configuration) {
             },
             request: {
               service: "model",
-              operation: "complete",
+              operation: modelOperation,
               replayPolicy: "never",
               payload: {
                 protocol: "pi-agent-core",
