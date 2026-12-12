@@ -21,6 +21,7 @@ import {
   type UserMessage,
 } from "@earendil-works/pi-ai";
 import {
+  encodeCanonicalCbor,
   normalizeProtocolValue,
   type NormalizedValue,
   type ReplayPolicy,
@@ -54,6 +55,7 @@ export const PI_AGENT_CORE_PACKAGE_VERSION = "1.8.0" as const;
 export const PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2 as const;
 export const PI_AGENT_CORE_STATE_VERSION = 2 as const;
 
+const modelOperation = "complete";
 const maximumAdapterValueBytes = 4 << 20;
 const maximumErrorMessageBytes = 256;
 
@@ -96,6 +98,36 @@ interface PiAgentCoreState {
   readonly messages: NormalizedValue[];
   readonly pendingToolCalls: NormalizedValue[];
 }
+
+function isRecord(value: NormalizedValue | undefined): value is Record<string, NormalizedValue> {
+  return value !== undefined && value !== null && typeof value === "object" &&
+    !Array.isArray(value) && !(value instanceof Uint8Array);
+}
+
+// The public request, its digest, and coreState.messages always refer to their
+// full values. Only an explicitly tagged waiting checkpoint omits the duplicate
+// array. A hook may have substituted an entirely different model transcript.
+const modelPayloadCodec: NonNullable<AgentCoreFactory["modelPayloadCodec"]> = {
+  compact(state, payload) {
+    if (!isRecord(state) || state.phase !== "waiting_model" || !Array.isArray(state.messages) ||
+        !isRecord(payload) || !isRecord(payload.context) || !Array.isArray(payload.context.messages)) {
+      return undefined;
+    }
+    const stored = encodeCanonicalCbor(state.messages);
+    const sent = encodeCanonicalCbor(payload.context.messages);
+    if (stored.length !== sent.length || !stored.every((byte, index) => byte === sent[index])) {
+      return undefined;
+    }
+    return { ...payload, context: { ...payload.context, messages: null } };
+  },
+  expand(state, payload) {
+    if (!isRecord(state) || state.phase !== "waiting_model" || !Array.isArray(state.messages) ||
+        !isRecord(payload) || !isRecord(payload.context) || payload.context.messages !== null) {
+      throw new PiRuntimeError("INVALID_CHECKPOINT", "invalid shared Pi model transcript");
+    }
+    return { ...payload, context: { ...payload.context, messages: state.messages } };
+  },
+};
 
 export function createPiAgentCoreInitialState(): NormalizedValue {
   return {
@@ -429,6 +461,7 @@ export function createPiAgentCoreFactory(
       );
     }
     return {
+    modelOperation,
     async advance(context): Promise<AgentCoreTransition> {
       const stateRecord = exactRecord(
         context.state,
@@ -563,7 +596,7 @@ export function createPiAgentCoreFactory(
           },
           request: {
             service: "model",
-            operation: "complete",
+            operation: modelOperation,
             replayPolicy: "never",
             payload: {
               protocol: "pi-agent-core",
@@ -580,7 +613,7 @@ export function createPiAgentCoreFactory(
         if (
           state.phase !== "waiting_model" ||
           context.input.request.service !== "model" ||
-          context.input.request.operation !== "complete"
+          context.input.request.operation !== modelOperation
         ) {
           return {
             kind: "turn_error",
@@ -1293,7 +1326,7 @@ export function createPiAgentCoreFactory(
           },
           request: {
             service: "model",
-            operation: "complete",
+            operation: modelOperation,
             replayPolicy: "never",
             payload: {
               protocol: "pi-agent-core",
@@ -1318,6 +1351,7 @@ export function createPiAgentCoreFactory(
     },
     };
   };
+  Object.defineProperty(factory, "modelPayloadCodec", { value: Object.freeze(modelPayloadCodec) });
   Object.defineProperty(factory, "normalizeSettlement", { value: normalizePiAgentCoreSettlement });
   return factory;
 }

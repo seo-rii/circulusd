@@ -3,6 +3,7 @@ import {
   digestBytes,
   digestStructuredValue,
   encodeCanonicalCbor,
+  normalizeProtocolValue,
   parseAgentCheckpoint,
   validateAgentCheckpoint,
   validateEngineStepResult,
@@ -187,6 +188,7 @@ function parseIdentity(value: EngineIdentity): EngineIdentity {
 function parseAdapterState(
   value: unknown,
   budgets: EngineBudgets,
+  codec?: AgentCoreFactory["modelPayloadCodec"],
 ): AdapterState {
   const record = exactRecord(
     value,
@@ -240,18 +242,27 @@ function parseAdapterState(
       "checkpoint.state.awaiting",
       "INVALID_CHECKPOINT",
     );
-    if (awaitingRecord.kind !== "model" && awaitingRecord.kind !== "tool") {
+    const request = parseEffectIntent(
+      awaitingRecord.request,
+      budgets.maxCheckpointBytes,
+      "checkpoint.state.awaiting.request",
+      "INVALID_CHECKPOINT",
+    );
+    if (awaitingRecord.kind === "model_compact" && codec !== undefined && request.service === "model") {
+      awaiting = {
+        kind: "model",
+        request: parseEffectIntent(
+          { ...request, payload: codec.expand(coreState, request.payload) },
+          budgets.maxCheckpointBytes,
+          "checkpoint.state.awaiting.request",
+          "INVALID_CHECKPOINT",
+        ),
+      };
+    } else if (awaitingRecord.kind === "model" || awaitingRecord.kind === "tool") {
+      awaiting = { kind: awaitingRecord.kind, request };
+    } else {
       throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint awaiting kind is unsupported");
     }
-    awaiting = {
-      kind: awaitingRecord.kind,
-      request: parseEffectIntent(
-        awaitingRecord.request,
-        budgets.maxCheckpointBytes,
-        "checkpoint.state.awaiting.request",
-        "INVALID_CHECKPOINT",
-      ),
-    };
   }
   if (!Array.isArray(record.pendingTools) || !Array.isArray(record.completedTools)) {
     throw new PiRuntimeError(
@@ -344,8 +355,9 @@ function parseAdapterState(
     completedTools,
     terminalCode,
   };
+  // Charge the stored representation. The expanded request was bounded separately.
   boundedProtocolValue(
-    state,
+    value,
     budgets.maxCheckpointBytes,
     "checkpoint.state",
     "INVALID_CHECKPOINT",
@@ -353,9 +365,23 @@ function parseAdapterState(
   return state;
 }
 
+// Only a byte overflow may be retried with a shared transcript. The complete
+// envelope must still satisfy the canonical shape and nesting limits, including
+// the messages at their original depth within the request.
+function canCompactModelEnvelope(value: unknown, error: Error): boolean {
+  if (!(error.cause instanceof ProtocolValidationError)) return false;
+  try {
+    normalizeProtocolValue(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function parseCoreTransition(
   value: unknown,
   budgets: EngineBudgets,
+  codec?: AgentCoreFactory["modelPayloadCodec"],
 ): AgentCoreTransition {
   const preliminary = exactRecord(
     value,
@@ -364,12 +390,16 @@ function parseCoreTransition(
     "core.output",
     "CORE_OUTPUT_INVALID",
   );
-  boundedProtocolValue(
-    value,
-    budgets.maxCoreOutputBytes,
-    "core.output",
-    "CORE_OUTPUT_INVALID",
-  );
+  const checkSize = (output: unknown) =>
+    boundedProtocolValue(output, budgets.maxCoreOutputBytes, "core.output", "CORE_OUTPUT_INVALID");
+  let overflow: BoundaryFault | undefined;
+  try {
+    checkSize(value);
+  } catch (error) {
+    if (preliminary.kind !== "model_request" || codec === undefined ||
+        !(error instanceof BoundaryFault) || !canCompactModelEnvelope(value, error)) throw error;
+    overflow = error;
+  }
   const state = boundedProtocolValue(
     preliminary.state,
     budgets.maxCoreOutputBytes,
@@ -418,6 +448,11 @@ function parseCoreTransition(
       );
       if (request.service !== "model") {
         throw new BoundaryFault("CORE_OUTPUT_INVALID", "model_request must target model service");
+      }
+      if (overflow !== undefined) {
+        const payload = codec?.compact(state, request.payload);
+        if (payload === undefined) throw overflow;
+        checkSize({ ...preliminary, request: { ...request, payload } });
       }
       return { kind: "model_request", ...common, request };
     }
@@ -732,9 +767,17 @@ export class LowLevelPiAgentEngine {
         this.#budgets.maxCheckpointBytes,
       ),
       this.#budgets,
+      this.#coreFactory.modelPayloadCodec,
     );
     if (state.status === "terminal") {
       throw new PiRuntimeError("ENGINE_TERMINAL", "checkpoint is already terminal");
+    }
+    // A restored payload must identify exactly the effect that was dispatched.
+    if (state.awaiting?.kind === "model" && this.#coreFactory.modelPayloadCodec !== undefined) {
+      const request = state.awaiting.request;
+      if ((await this.#intent(request)).requestDigest !== request.requestDigest) {
+        throw new PiRuntimeError("INVALID_CHECKPOINT", "model request digest does not match its payload");
+      }
     }
     const hasSettlement = Object.prototype.hasOwnProperty.call(contextRecord, "settlement");
     if (state.status === "waiting_effect" && !hasSettlement) {
@@ -970,6 +1013,7 @@ export class LowLevelPiAgentEngine {
     const state = parseAdapterState(
       decodeCanonicalCheckpointPayload(parsed.payloadBytes, this.#budgets.maxCheckpointBytes),
       this.#budgets,
+      this.#coreFactory.modelPayloadCodec,
     );
     return this.#prepareSettlement(state, value);
   }
@@ -1109,7 +1153,7 @@ export class LowLevelPiAgentEngine {
       });
     }
     this.#throwIfAborted(signal);
-    const transition = parseCoreTransition(rawTransition, this.#budgets);
+    const transition = parseCoreTransition(rawTransition, this.#budgets, this.#coreFactory.modelPayloadCodec);
     coreState = transition.state;
     if (transition.assistantDeltas !== undefined && emitDelta !== undefined) {
       for (const delta of transition.assistantDeltas) {
@@ -1139,6 +1183,12 @@ export class LowLevelPiAgentEngine {
           throw new BoundaryFault(
             "EXTENSION_OUTPUT_INVALID",
             "beforeModelRequest cannot change the model service",
+          );
+        }
+        if (core.modelOperation !== undefined && patched.operation !== core.modelOperation) {
+          throw new BoundaryFault(
+            "EXTENSION_OUTPUT_INVALID",
+            "beforeModelRequest selected an operation this core cannot settle",
           );
         }
         const request = await this.#intent(patched);
@@ -1325,9 +1375,24 @@ export class LowLevelPiAgentEngine {
     predecessor: AgentCheckpoint,
     state: AdapterState,
   ): Promise<AgentCheckpoint> {
-    parseAdapterState(state, this.#budgets);
+    let stored: unknown = state;
+    try {
+      parseAdapterState(state, this.#budgets);
+    } catch (error) {
+      // Preserve the exact existing checkpoint bytes whenever they fit. Recheck
+      // the final patched payload before sharing anything with the transcript.
+      const codec = this.#coreFactory.modelPayloadCodec;
+      if (!(error instanceof PiRuntimeError) || error.code !== "INVALID_CHECKPOINT" ||
+          state.awaiting?.kind !== "model" || codec === undefined ||
+          !canCompactModelEnvelope(state, error)) throw error;
+      const { request } = state.awaiting;
+      const payload = codec.compact(state.coreState, request.payload);
+      if (payload === undefined) throw error;
+      stored = { ...state, awaiting: { kind: "model_compact", request: { ...request, payload } } };
+      parseAdapterState(stored, this.#budgets, codec);
+    }
     if (state.status !== "terminal") this.#requireTerminalHeadroom(state);
-    const payloadBytes = encodeCanonicalCbor(state, {
+    const payloadBytes = encodeCanonicalCbor(stored, {
       maxBytes: this.#budgets.maxCheckpointBytes,
     });
     const checkpoint: AgentCheckpoint = {

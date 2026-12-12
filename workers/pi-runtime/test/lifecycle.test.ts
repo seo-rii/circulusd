@@ -74,7 +74,7 @@ describe("deterministic extension lifecycle", () => {
         priority,
         tools: [],
         patchableFields: {
-          beforeModelRequest: ["payload"],
+          beforeModelRequest: ["payload", "operation"],
           beforeToolCall: ["payload"],
           afterModelResponse: ["result"],
           afterToolCall: ["result"],
@@ -93,7 +93,7 @@ describe("deterministic extension lifecycle", () => {
         async beforeModelRequest(event) {
           calls.push(`${id}:beforeModelRequest`);
           expect(event.request.payload).toMatchObject({ original: true });
-          return { payload: { original: true, touchedBy: id } };
+          return { operation: "custom", payload: { original: true, touchedBy: id } };
         },
         async afterModelResponse(event) {
           calls.push(`${id}:afterModelResponse`);
@@ -131,6 +131,7 @@ describe("deterministic extension lifecycle", () => {
       if (call === 2) {
         expect(context.input).toMatchObject({
           kind: "effect_settlement",
+          request: { operation: "custom" },
           settlement: { kind: "success", result: { model: true, touchedBy: "ext-z" } },
         });
         return {
@@ -173,6 +174,7 @@ describe("deterministic extension lifecycle", () => {
 
     const model = await engine.step({ authority: authority(), checkpoint: await genesis(engine) });
     if (model.kind !== "effect_request") throw new Error("expected model request");
+    expect(model.request.operation).toBe("custom");
     expect(model.request.payload).toEqual({ original: true, touchedBy: "ext-z" });
     const tool = await engine.step({
       authority: authority(),

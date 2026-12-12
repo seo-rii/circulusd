@@ -1,5 +1,8 @@
 import {
   decodeCanonicalCbor,
+  digestBytes,
+  digestStructuredValue,
+  encodeCanonicalCbor,
   normalizeCanonicalText,
   type NormalizedValue,
 } from "@circulusd/protocol-types";
@@ -13,7 +16,9 @@ import {
   type ExtensionRegistration,
   type PiAgentCoreModelConfiguration,
 } from "../src/index.ts";
+import { PiGenesisGenerator } from "../src/genesis.ts";
 import { decodePiJson } from "../src/pi-json-codec.ts";
+import { CONFIGURATION, environment, request as genesisRequest } from "./genesis-fixtures.ts";
 import { identity, successSettlement } from "./helpers.ts";
 
 const MODEL = {
@@ -155,6 +160,163 @@ function assistantMessage(
 }
 
 describe("pinned Pi Agent Core bounded adapter", () => {
+  it("rejects an unsupported final model operation before exposing an effect", async () => {
+    const patch = (id: string, priority: number, operation: string): ExtensionRegistration => ({
+      manifest: {
+        id,
+        priority,
+        tools: [],
+        patchableFields: { beforeModelRequest: ["operation"] },
+      },
+      create: () => ({ async beforeModelRequest() { return { operation }; } }),
+    });
+    const unsupported = patch("rewrite", 1, "other");
+    const engine = makeEngine("session_operation", MODEL, [unsupported]);
+    const checkpoint = await makeGenesis(engine, "turn_operation");
+    const rejected = await engine.step({ authority: authority(), checkpoint });
+    expect(rejected).toMatchObject({
+      kind: "turn_error",
+      error: { code: "EXTENSION_OUTPUT_INVALID", retryable: false },
+    });
+    expect(decodeCanonicalCbor(rejected.checkpoint.payloadBytes)).toMatchObject({
+      awaiting: null,
+      terminalCode: "EXTENSION_OUTPUT_INVALID",
+    });
+
+    // Only the final patch is dispatched. A later hook may restore the operation.
+    const restored = makeEngine("session_operation", MODEL, [unsupported, patch("restore", 2, "complete")]);
+    const request = await restored.step({ authority: authority(), checkpoint });
+    if (request.kind !== "effect_request") throw new Error("expected model request");
+    expect(request.request.operation).toBe("complete");
+    const result = await makeEngine("session_operation").step({
+      authority: authority(),
+      checkpoint: request.checkpoint,
+      settlement: successSettlement(
+        request.request.requestDigest,
+        assistantMessage([{ type: "text", text: "done" }]),
+      ),
+    });
+    expect(result.kind).toBe("turn_complete");
+  });
+
+  it("stores a large transcript once across cold model and tool continuations", async () => {
+    const initial = await genesisRequest();
+    const observed: unknown[] = [];
+    const inspect: ExtensionRegistration = {
+      manifest: { id: "inspect", priority: 0, tools: [], patchableFields: {} },
+      create: () => ({
+        async afterModelResponse({ request }) { observed.push(request); },
+      }),
+    };
+    const engine = () => new LowLevelPiAgentEngine(
+      { ...identity(initial.sessionId), adapterAbiVersion: 2, checkpointSchemaVersion: 2 },
+      createPiAgentCoreFactory(CONFIGURATION),
+      { extensions: [inspect] },
+    );
+    const content = "x".repeat(520 * 1024);
+    const input = { messages: [{ role: "user", content }] };
+    const generator = await PiGenesisGenerator.create(await environment());
+    const genesis = await generator.createGenesis({
+      ...initial, input, inputDigest: await digestStructuredValue("circulusd.session.turn-input", 1, input),
+    });
+    const first = await engine().step({ authority: authority(), checkpoint: genesis.checkpoint });
+    expect(first.kind).toBe("effect_request");
+    if (first.kind !== "effect_request") throw new Error("expected model request");
+    const tool = await engine().step({
+      authority: authority(),
+      checkpoint: first.checkpoint,
+      settlement: successSettlement(
+        first.request.requestDigest,
+        assistantMessage(
+          [{ type: "toolCall", id: "call_large", name: "echo", arguments: { value: 1 } }],
+          "toolUse", CONFIGURATION.model.id,
+        ),
+      ),
+    });
+    if (tool.kind !== "effect_request") throw new Error("expected tool request");
+    const second = await engine().step({
+      authority: authority(),
+      checkpoint: tool.checkpoint,
+      settlement: successSettlement(tool.request.requestDigest, {
+        version: 1, toolCallId: "call_large", toolName: "echo",
+        content: [{ type: "text", text: "hi" }], isError: false, timestamp: 2,
+      }),
+    });
+    if (second.kind !== "effect_request") throw new Error("expected second model request");
+    for (const { request, checkpoint } of [first, second]) {
+      const { requestDigest, ...draft } = request;
+      expect(requestDigest).toBe(await digestStructuredValue("circulusd.session.effect-request", 1, draft));
+      const payload = draft.payload as { context: { messages: NormalizedValue[] } };
+      expect(payload.context.messages[0]).toEqual({ role: "user", content, timestamp: 0 });
+      const stored = decodeCanonicalCbor(checkpoint.payloadBytes) as { coreState: { messages: NormalizedValue[] } };
+      expect(stored.coreState.messages).toEqual(payload.context.messages);
+      expect(checkpoint.payloadBytes.byteLength).toBeLessThan(content.length + 4096);
+    }
+    const final = await engine().step({
+      authority: authority(),
+      checkpoint: second.checkpoint,
+      settlement: successSettlement(
+        second.request.requestDigest,
+        assistantMessage([{ type: "text", text: "done" }], "stop", CONFIGURATION.model.id),
+      ),
+    });
+    expect(final.kind).toBe("turn_complete");
+    expect(observed).toEqual([first.request, second.request]);
+
+    // A valid outer checksum cannot substitute for the digest of the sent request.
+    const altered = decodeCanonicalCbor(first.checkpoint.payloadBytes) as {
+      coreState: { messages: NormalizedValue[] };
+    };
+    altered.coreState.messages[0] = { role: "user", content: "changed", timestamp: 0 };
+    const payloadBytes = encodeCanonicalCbor(altered);
+    await expect(engine().step({
+      authority: authority(),
+      checkpoint: { ...first.checkpoint, payloadBytes, payloadDigest: await digestBytes(payloadBytes) },
+      settlement: successSettlement(first.request.requestDigest, null),
+    })).rejects.toMatchObject({ code: "INVALID_CHECKPOINT" });
+    expect(observed).toHaveLength(2);
+  }, 30_000);
+
+  it("still bounds the complete model request including configuration and tools", async () => {
+    const engine = new LowLevelPiAgentEngine(
+      { ...identity("session_over_budget"), adapterAbiVersion: 2, checkpointSchemaVersion: 2 },
+      createPiAgentCoreFactory({ systemPrompt: "large".repeat(512), model: MODEL, tools: TOOL_REGISTRY }),
+      { budgets: { maxCoreOutputBytes: 2048 } },
+    );
+    const rejected = await engine.step({
+      authority: authority(), checkpoint: await makeGenesis(engine, "turn_over_budget"),
+    });
+    expect(rejected).toMatchObject({ kind: "turn_error", error: { code: "CORE_OUTPUT_INVALID" } });
+  });
+
+  it("keeps the original large transcript independent of a replacement model payload", async () => {
+    const sessionId = "session_large_patch";
+    const replacement = { context: { messages: [{ role: "user", content: "shorter" }] } };
+    const engine = makeEngine(sessionId, MODEL, [{
+      manifest: {
+        id: "replace", priority: 0, tools: [], patchableFields: { beforeModelRequest: ["payload"] },
+      },
+      create: () => ({ async beforeModelRequest() { return { payload: replacement }; } }),
+    }]);
+    const content = "x".repeat(520 * 1024);
+    const checkpoint = await engine.createGenesisCheckpoint({
+      turnId: "turn_large_patch",
+      input: { messages: [{ role: "user", content }] },
+      initialCoreState: createPiAgentCoreInitialState(),
+    });
+    const first = await engine.step({ authority: authority(), checkpoint });
+    if (first.kind !== "effect_request") throw new Error("expected model request");
+    expect(first.request.payload).toEqual(replacement);
+    const result = await makeEngine(sessionId).step({
+      authority: authority(),
+      checkpoint: first.checkpoint,
+      settlement: successSettlement(first.request.requestDigest, assistantMessage([{ type: "text", text: "ok" }])),
+    });
+    expect(result.kind).toBe("turn_complete");
+    const state = decodeCanonicalCbor(result.checkpoint.payloadBytes) as { coreState: { messages: NormalizedValue[] } };
+    expect(state.coreState.messages[0]).toEqual({ role: "user", content, timestamp: 0 });
+  }, 30_000);
+
   it("rejects duplicate immutable tool registry names", () => {
     expect(() => createPiAgentCoreFactory({
       systemPrompt: "duplicate registry",

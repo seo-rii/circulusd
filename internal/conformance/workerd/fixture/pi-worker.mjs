@@ -5055,7 +5055,7 @@ function parseIdentity(value) {
     )
   });
 }
-function parseAdapterState(value, budgets) {
+function parseAdapterState(value, budgets, codec) {
   const record = exactRecord2(
     value,
     [
@@ -5106,18 +5106,27 @@ function parseAdapterState(value, budgets) {
       "checkpoint.state.awaiting",
       "INVALID_CHECKPOINT"
     );
-    if (awaitingRecord.kind !== "model" && awaitingRecord.kind !== "tool") {
+    const request = parseEffectIntent(
+      awaitingRecord.request,
+      budgets.maxCheckpointBytes,
+      "checkpoint.state.awaiting.request",
+      "INVALID_CHECKPOINT"
+    );
+    if (awaitingRecord.kind === "model_compact" && codec !== void 0 && request.service === "model") {
+      awaiting = {
+        kind: "model",
+        request: parseEffectIntent(
+          { ...request, payload: codec.expand(coreState, request.payload) },
+          budgets.maxCheckpointBytes,
+          "checkpoint.state.awaiting.request",
+          "INVALID_CHECKPOINT"
+        )
+      };
+    } else if (awaitingRecord.kind === "model" || awaitingRecord.kind === "tool") {
+      awaiting = { kind: awaitingRecord.kind, request };
+    } else {
       throw new PiRuntimeError("INVALID_CHECKPOINT", "checkpoint awaiting kind is unsupported");
     }
-    awaiting = {
-      kind: awaitingRecord.kind,
-      request: parseEffectIntent(
-        awaitingRecord.request,
-        budgets.maxCheckpointBytes,
-        "checkpoint.state.awaiting.request",
-        "INVALID_CHECKPOINT"
-      )
-    };
   }
   if (!Array.isArray(record.pendingTools) || !Array.isArray(record.completedTools)) {
     throw new PiRuntimeError(
@@ -5193,14 +5202,23 @@ function parseAdapterState(value, budgets) {
     terminalCode
   };
   boundedProtocolValue(
-    state,
+    value,
     budgets.maxCheckpointBytes,
     "checkpoint.state",
     "INVALID_CHECKPOINT"
   );
   return state;
 }
-function parseCoreTransition(value, budgets) {
+function canCompactModelEnvelope(value, error) {
+  if (!(error.cause instanceof ProtocolValidationError)) return false;
+  try {
+    normalizeProtocolValue(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function parseCoreTransition(value, budgets, codec) {
   const preliminary = exactRecord2(
     value,
     ["kind", "state"],
@@ -5208,12 +5226,14 @@ function parseCoreTransition(value, budgets) {
     "core.output",
     "CORE_OUTPUT_INVALID"
   );
-  boundedProtocolValue(
-    value,
-    budgets.maxCoreOutputBytes,
-    "core.output",
-    "CORE_OUTPUT_INVALID"
-  );
+  const checkSize = (output) => boundedProtocolValue(output, budgets.maxCoreOutputBytes, "core.output", "CORE_OUTPUT_INVALID");
+  let overflow;
+  try {
+    checkSize(value);
+  } catch (error) {
+    if (preliminary.kind !== "model_request" || codec === void 0 || !(error instanceof BoundaryFault) || !canCompactModelEnvelope(value, error)) throw error;
+    overflow = error;
+  }
   const state = boundedProtocolValue(
     preliminary.state,
     budgets.maxCoreOutputBytes,
@@ -5262,6 +5282,11 @@ function parseCoreTransition(value, budgets) {
       );
       if (request.service !== "model") {
         throw new BoundaryFault("CORE_OUTPUT_INVALID", "model_request must target model service");
+      }
+      if (overflow !== void 0) {
+        const payload = codec?.compact(state, request.payload);
+        if (payload === void 0) throw overflow;
+        checkSize({ ...preliminary, request: { ...request, payload } });
       }
       return { kind: "model_request", ...common, request };
     }
@@ -5539,10 +5564,17 @@ var LowLevelPiAgentEngine = class {
           checkpoint.payloadBytes,
           this.#budgets.maxCheckpointBytes
         ),
-        this.#budgets
+        this.#budgets,
+        this.#coreFactory.modelPayloadCodec
       );
       if (state.status === "terminal") {
         throw new PiRuntimeError("ENGINE_TERMINAL", "checkpoint is already terminal");
+      }
+      if (state.awaiting?.kind === "model" && this.#coreFactory.modelPayloadCodec !== void 0) {
+        const request = state.awaiting.request;
+        if ((await this.#intent(request)).requestDigest !== request.requestDigest) {
+          throw new PiRuntimeError("INVALID_CHECKPOINT", "model request digest does not match its payload");
+        }
       }
       const hasSettlement = Object.prototype.hasOwnProperty.call(contextRecord, "settlement");
       if (state.status === "waiting_effect" && !hasSettlement) {
@@ -5748,7 +5780,8 @@ var LowLevelPiAgentEngine = class {
     const parsed = parseAgentCheckpoint(checkpoint);
     const state = parseAdapterState(
       decodeCanonicalCheckpointPayload(parsed.payloadBytes, this.#budgets.maxCheckpointBytes),
-      this.#budgets
+      this.#budgets,
+      this.#coreFactory.modelPayloadCodec
     );
     return this.#prepareSettlement(state, value);
   }
@@ -5872,7 +5905,7 @@ var LowLevelPiAgentEngine = class {
       });
     }
     this.#throwIfAborted(signal);
-    const transition = parseCoreTransition(rawTransition, this.#budgets);
+    const transition = parseCoreTransition(rawTransition, this.#budgets, this.#coreFactory.modelPayloadCodec);
     coreState = transition.state;
     if (transition.assistantDeltas !== void 0 && emitDelta !== void 0) {
       for (const delta of transition.assistantDeltas) {
@@ -5901,6 +5934,12 @@ var LowLevelPiAgentEngine = class {
           throw new BoundaryFault(
             "EXTENSION_OUTPUT_INVALID",
             "beforeModelRequest cannot change the model service"
+          );
+        }
+        if (core.modelOperation !== void 0 && patched.operation !== core.modelOperation) {
+          throw new BoundaryFault(
+            "EXTENSION_OUTPUT_INVALID",
+            "beforeModelRequest selected an operation this core cannot settle"
           );
         }
         const request = await this.#intent(patched);
@@ -6062,9 +6101,20 @@ var LowLevelPiAgentEngine = class {
     }
   }
   async #createSuccessorCheckpoint(predecessor, state) {
-    parseAdapterState(state, this.#budgets);
+    let stored = state;
+    try {
+      parseAdapterState(state, this.#budgets);
+    } catch (error) {
+      const codec = this.#coreFactory.modelPayloadCodec;
+      if (!(error instanceof PiRuntimeError) || error.code !== "INVALID_CHECKPOINT" || state.awaiting?.kind !== "model" || codec === void 0 || !canCompactModelEnvelope(state, error)) throw error;
+      const { request } = state.awaiting;
+      const payload = codec.compact(state.coreState, request.payload);
+      if (payload === void 0) throw error;
+      stored = { ...state, awaiting: { kind: "model_compact", request: { ...request, payload } } };
+      parseAdapterState(stored, this.#budgets, codec);
+    }
     if (state.status !== "terminal") this.#requireTerminalHeadroom(state);
-    const payloadBytes = encodeCanonicalCbor(state, {
+    const payloadBytes = encodeCanonicalCbor(stored, {
       maxBytes: this.#budgets.maxCheckpointBytes
     });
     const checkpoint = {
@@ -10231,11 +10281,34 @@ function normalizePiAgentCoreSettlement(value, request) {
 var PI_AGENT_CORE_PACKAGE_VERSION = "1.8.0";
 var PI_AGENT_CORE_ADAPTER_ABI_VERSION = 2;
 var PI_AGENT_CORE_STATE_VERSION = 2;
+var modelOperation = "complete";
 var maximumAdapterValueBytes = 4 << 20;
 var maximumErrorMessageBytes = 256;
 function boundedPiErrorMessage(value, fallback) {
   return boundedErrorText(value, fallback, maximumErrorMessageBytes);
 }
+function isRecord(value) {
+  return value !== void 0 && value !== null && typeof value === "object" && !Array.isArray(value) && !(value instanceof Uint8Array);
+}
+var modelPayloadCodec = {
+  compact(state, payload) {
+    if (!isRecord(state) || state.phase !== "waiting_model" || !Array.isArray(state.messages) || !isRecord(payload) || !isRecord(payload.context) || !Array.isArray(payload.context.messages)) {
+      return void 0;
+    }
+    const stored = encodeCanonicalCbor(state.messages);
+    const sent = encodeCanonicalCbor(payload.context.messages);
+    if (stored.length !== sent.length || !stored.every((byte, index) => byte === sent[index])) {
+      return void 0;
+    }
+    return { ...payload, context: { ...payload.context, messages: null } };
+  },
+  expand(state, payload) {
+    if (!isRecord(state) || state.phase !== "waiting_model" || !Array.isArray(state.messages) || !isRecord(payload) || !isRecord(payload.context) || payload.context.messages !== null) {
+      throw new PiRuntimeError("INVALID_CHECKPOINT", "invalid shared Pi model transcript");
+    }
+    return { ...payload, context: { ...payload.context, messages: state.messages } };
+  }
+};
 function createPiAgentCoreInitialState() {
   return {
     version: PI_AGENT_CORE_STATE_VERSION,
@@ -10496,6 +10569,7 @@ function createPiAgentCoreFactory(configuration) {
       );
     }
     return {
+      modelOperation,
       async advance(context) {
         const stateRecord = exactRecord2(
           context.state,
@@ -10616,7 +10690,7 @@ function createPiAgentCoreFactory(configuration) {
             },
             request: {
               service: "model",
-              operation: "complete",
+              operation: modelOperation,
               replayPolicy: "never",
               payload: {
                 protocol: "pi-agent-core",
@@ -10629,7 +10703,7 @@ function createPiAgentCoreFactory(configuration) {
           };
         }
         if (context.input.kind === "effect_settlement") {
-          if (state.phase !== "waiting_model" || context.input.request.service !== "model" || context.input.request.operation !== "complete") {
+          if (state.phase !== "waiting_model" || context.input.request.service !== "model" || context.input.request.operation !== modelOperation) {
             return {
               kind: "turn_error",
               state: { ...state, phase: "failed" },
@@ -11239,7 +11313,7 @@ function createPiAgentCoreFactory(configuration) {
             },
             request: {
               service: "model",
-              operation: "complete",
+              operation: modelOperation,
               replayPolicy: "never",
               payload: {
                 protocol: "pi-agent-core",
@@ -11263,6 +11337,7 @@ function createPiAgentCoreFactory(configuration) {
       }
     };
   };
+  Object.defineProperty(factory, "modelPayloadCodec", { value: Object.freeze(modelPayloadCodec) });
   Object.defineProperty(factory, "normalizeSettlement", { value: normalizePiAgentCoreSettlement });
   return factory;
 }

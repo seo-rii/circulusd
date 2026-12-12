@@ -90,6 +90,8 @@ export type AgentCoreTransition =
     });
 
 export interface AgentCore {
+  /** Set by cores that can settle only one model operation after request hooks. */
+  readonly modelOperation?: string;
   advance(context: Readonly<AgentCoreStepContext>): Promise<unknown>;
   abortTurn?(turnId: string): Promise<void>;
 }
@@ -108,6 +110,11 @@ export interface AgentCoreFactoryContext {
  */
 export interface AgentCoreFactory {
   (context: Readonly<AgentCoreFactoryContext>): AgentCore;
+  /** Losslessly omit data already in the core state when a model boundary would overflow. */
+  readonly modelPayloadCodec?: {
+    compact(state: NormalizedValue, payload: NormalizedValue): NormalizedValue | undefined;
+    expand(state: NormalizedValue, payload: NormalizedValue): NormalizedValue;
+  };
   /** Adapter-specific conversion before the shared integer-only wire parser. */
   readonly normalizeSettlement?: (value: unknown, request: EffectIntent | null) => unknown;
 }
