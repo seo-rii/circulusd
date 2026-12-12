@@ -45,6 +45,10 @@ export const WORKSPACE_HOT_RETENTION = Object.freeze({
    * with `RESOURCE_EXHAUSTED` until one expires.
    */
   liveReadOnlyTickets: 32,
+  /** Live write materializations of the single active lease. */
+  liveWriteTickets: 32,
+  /** Combined write tickets and settlement IDs awaiting an archive slot. */
+  unarchivedWriteTickets: 64,
   /**
    * Terminal invocations without a commit (released, expired, canceled, timed out,
    * admission expired, or only fail-policy conflict receipts). Active and queued
@@ -57,9 +61,9 @@ export const WORKSPACE_HOT_RETENTION = Object.freeze({
   knownMaterializationTicketIds: 64,
   /**
    * Archive index insertions one command may perform. A command adds at most one
-   * revision with its invocation (two insertions), one lease ID and one ticket ID,
-   * so this drains a backlog (for example after a schema migration) while staying
-   * inside the 128-key transaction budget. The host halves it on budget overflow.
+   * revision with its invocation (two insertions), one lease ID and one ticket ID.
+   * Existing tickets can expire together, so excess settlement receipts wait for
+   * later commands. The host halves this limit on transaction budget overflow.
    */
   archiveMovesPerCommand: 16,
 });
@@ -379,6 +383,12 @@ export interface WorkspaceAggregateState {
   leaseHistory: WorkspaceLeaseHistoryRecord[];
   leaseConflicts: WorkspaceLeaseConflictRecord[];
   materializationTickets: WorkspaceMaterializationTicket[];
+  /** Expired write tickets can settle their exact lease but never materialize again. */
+  pendingWriteSettlements?: {
+    leaseId: string;
+    leaseGeneration: number;
+    ticketIds: string[];
+  };
   knownLeaseIds: string[];
   knownMaterializationTicketIds: string[];
   invocationLedger: WorkspaceInvocationRecord[];

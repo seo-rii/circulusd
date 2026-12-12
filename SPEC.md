@@ -2141,6 +2141,8 @@ interface WorkspaceWriteLease {
 - lease 획득에는 현재 TurnAuthority와 그 effect의 현재 dispatch permit이 필요하다(§35.1.1). workspace와 tenant identity는 authority에서 얻고 요청 본문에서 받지 않는다.
 - 같은 invocation ID와 request digest의 획득 요청은 멱등이다. 다른 request digest는 거부한다.
 - 대기열은 Workspace DO가 할당한 `enqueueSequence`의 strict FIFO다([ADR-009]). timestamp나 caller priority는 순서를 정하지 않는다. queue token을 가진 재시도는 원래 위치를 유지하며 새 순번을 할당하지 않는다. 취소되었거나 timeout된 head는 transaction 안에서 건너뛴다.
+- 대기 중인 동일 요청이 같은 turn lease generation에서 더 긴 `turnLeaseExpiresAt`을 제시하면, 현재 유효한 admission을 검증하고 같은 트랜잭션에서 대기자의 authority를 교체한다. 기존 `enqueueSequence`와 `acquireDeadline`을 유지한다. 같거나 더 짧은 기한을 제시한 재시도는 저장된 기한을 줄이지 않는다.
+- 대기열 선두에 쓰기 임대를 발급할 때 요청의 `turnLeaseExpiresAt`이 저장된 기한보다 이르면 `FAILED_PRECONDITION`으로 거부하고 순번을 유지한다. 요청자는 현재 기한으로 다시 시도한다.
 - read-only invocation은 writer queue에 들어가지 않는다(§18.6).
 - 대기열은 최대 64개 waiter를 담는다(아직 head에 이르지 않은 취소·timeout waiter 포함). 대기열이 가득 차면 새 `queue` admission은 상태를 바꾸지 않고 `RESOURCE_EXHAUSTED`로 거부한다. 이미 대기 중인 invocation의 재시도와 `fail` policy의 conflict receipt는 영향을 받지 않는다.
 
@@ -2219,7 +2221,8 @@ Workspace DO hot state는 command마다 decode·검증하는 하나의 host reco
 | `pinnedSnapshots` | 최근 32개 revision 중 연속 구간 밖에서 읽기용 ticket이 고정한 revision당 한 항목 | hot state에 revision, root digest, commit한 invocation ID를 남긴다. revision 0의 invocation ID는 null이다. |
 | commit 없이 종결된 invocation | 32개 | released, expired, canceled, timed out, admission expired, fail policy conflict receipt만 있는 invocation. active·queued invocation은 archive하지 않는다 |
 | 예약된 lease ID | 64개 | active lease와 queue가 참조하지 않는 ID |
-| 예약된 materialization ticket ID | 64개 | live ticket이 참조하지 않는 ID |
+| 예약된 materialization ticket ID | 64개 | live ticket이나 보관 대기 중인 정산 근거가 참조하지 않는 ID |
+| 쓰기용 materialization ticket | 임대당 유효한 ticket 32개 | archive로 옮기기 전의 정산용 ID와 쓰기용 ticket을 합쳐 최대 64개까지 새 발급을 허용한다. |
 
 - archive된 invocation도 commit replay, ledger 조회, 복구(§18.4)에 hot record와 같이 응답한다. archive된 lease, ticket, commit ID의 재사용은 계속 거부한다.
 - commit되지 않은 archive invocation은 다음 attempt에서 hot state로 돌아온다.
@@ -2227,6 +2230,10 @@ Workspace DO hot state는 command마다 decode·검증하는 하나의 host reco
 - 읽기용 ticket이 고정한 revision이 연속 구간을 벗어날 때 같은 트랜잭션에서 `pinnedSnapshots`에 참조를 추가한다. mutation마다 trusted 시각 기준으로 만료된 ticket을 제거하고 마지막 ticket이 사라진 참조를 해제한다. archive의 ledger와 ID 예약은 유지한다.
 - read-only ticket은 현재 revision을 포함한 최근 32개 revision에만 발급하고, revision이 그 범위를 벗어나면 mutation이 그 ticket을 회수한다. `workspace.read`만 가진 principal이 오래된 revision을 고정해 hot window를 키우거나 writer를 막을 수 없게 하기 위해서다. 회수된 ticket ID는 재사용할 수 없다.
 - live read-only ticket은 workspace당 최대 32개다. 그 이상은 하나가 만료될 때까지 `RESOURCE_EXHAUSTED`로 거부한다.
+- 유효한 쓰기용 ticket은 같은 lease fence와 원래 발급 입력(권한 범위, invocation, revision, sandbox, backend, projection generation, 요청 TTL)이 모두 일치하는 경우에만 재생한다. 한도에 도달해도 같은 요청은 기존 ticket을 반환하며 만료 시각을 연장하지 않는다. 읽기용 한도와 쓰기용 한도는 독립적이다. 한도에 걸린 새 쓰기용 ticket 요청은 상태를 변경하지 않고 `RESOURCE_EXHAUSTED`로 거부한다.
+- ticket의 TTL은 materialization을 시작할 수 있는 기간이다. 만료된 ticket은 다시 발급하거나 재생할 수 없다. 이미 시작한 작업은 같은 `leaseId`와 `leaseGeneration`이 유효하면 원래 ticket ID로 정산할 수 있다. 기존 lease fence, settlement authority, base revision 검사를 모두 적용한다.
+- mutation과 `reconcile_write_queue`는 신뢰하는 시각을 기준으로 만료된 쓰기용 ticket을 정리한다. 아직 유효한 임대의 정산 근거는 ticket ID, 임대 ID, 임대 세대를 묶어 인증된 archive에 저장한다. 명령당 보관 한도를 넘는 ID는 선택 필드 `pendingWriteSettlements`에 최대 64개까지 보관한다. 임대를 해제하거나 다음 세대가 시작되면 이전 정산 근거는 ticket ID 재사용 방지에만 쓰인다.
+- 기존 상태에 한도를 넘는 ticket이 있으면 유효한 ticket의 재생과 정산은 유지한다. 기존 초과분은 새 발급을 제한하고 만료된 항목부터 여러 명령에 걸쳐 정리한다.
 - 연속 구간 밖 revision은 유효한 ticket이 고정 중인 snapshot에 한해 읽기 전용으로 materialize할 수 있다. 마지막 ticket이 만료되면 참조를 정리하기 전에도 새 발급을 거부한다(`FAILED_PRECONDITION`).
 - commit 하나의 revision과 ledger record는 revision 크기 한도의 절반(24,000 item, 1 MiB)을 넘을 수 없다. 넘는 commit은 state를 바꾸지 않고 `RESOURCE_EXHAUSTED`로 거부한다. 따라서 window에는 현재 revision과 그 parent가 항상 들어간다.
 - 한 command의 archive index 삽입은 최대 16개다. 그보다 큰 backlog(예: schema migration 직후)는 이후 command가 차례로 비운다. state schema 5는 schema 3과 4의 기존 revision 구간을 유지하고 빈 `pinnedSnapshots`로 시작한다. schema 4의 archive anchor를 보존하며 schema 3은 빈 archive로 시작한다.
