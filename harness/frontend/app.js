@@ -13,6 +13,9 @@ const ui = {
   send: $("send"),
   abort: $("abort"),
   newSession: $("new-session"),
+  sessionStatus: $("session-status"),
+  retrySession: $("retry-session"),
+  currentSession: $("current-session"),
   eventList: $("event-list"),
   eventCount: $("event-count"),
   lastId: $("last-id"),
@@ -40,10 +43,12 @@ const MAX_LOG_ROWS = 300;
 const EVENT_SOURCE_CLOSED = 2;
 // Waits before reopening a stream the browser gave up on; the last one repeats.
 const STREAM_REOPEN_DELAYS_MS = [1_000, 2_000, 5_000, 10_000];
+const SESSION_SWITCH_TIMEOUT_MS = 30_000;
 const THINKING_PREVIEW_CHARS = 160;
 
 const state = {
   sessionId: null,
+  sessionRequest: null, // pending or failed switch, independent of the displayed view
   viewEpoch: 0,
   source: null,
   activeTurnId: null,
@@ -57,29 +62,35 @@ const state = {
   lastEventId: 0,
 };
 
-async function api(path, init = {}) {
+async function readJson(response) {
+  const text = response.status === 204 ? "" : await response.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    // A proxy or a crashed backend may answer with HTML instead of JSON.
+    return null;
+  }
+}
+
+async function fetchResponse(path, init = {}) {
   const response = await fetch(path, {
     ...init,
     headers: { "content-type": "application/json", ...init.headers },
   });
-  // A proxy or a crashed backend may answer with HTML or nothing; report the
-  // status rather than a JSON parse error.
-  const text = response.status === 204 ? "" : await response.text();
-  let body = null;
-  if (text !== "") {
-    try {
-      body = JSON.parse(text);
-    } catch {
-      body = null;
-    }
-  }
   if (!response.ok) {
+    const body = await readJson(response);
     const message = body?.error?.message ?? `${response.status} ${response.statusText}`;
     const error = new Error(message);
     error.status = response.status;
+    error.code = body?.error?.code;
     throw error;
   }
-  return body;
+  return response;
+}
+
+async function api(path, init) {
+  return readJson(await fetchResponse(path, init));
 }
 
 function describePython(python) {
@@ -212,10 +223,21 @@ function ensureAssistantBubble(turnId) {
   return bubble;
 }
 
+function isSessionSelected() {
+  // A failed navigation can leave the previous conversation visible at the
+  // requested hash. Do not send a draft to the wrong conversation.
+  return state.sessionId !== null && (!location.hash || location.hash === `#${state.sessionId}`);
+}
+
+function canSubmit() {
+  return isSessionSelected() && !state.sessionRequest?.pending &&
+    state.activeTurnId === null && state.pendingSubmission === null;
+}
+
 function setActiveTurn(turnId) {
   state.activeTurnId = turnId;
   ui.abort.disabled = turnId === null;
-  ui.send.disabled = turnId !== null || state.pendingSubmission !== null;
+  ui.send.disabled = !canSubmit();
 }
 
 function logEvent(event, id) {
@@ -460,20 +482,14 @@ function openEvents(sessionId, attempt = 0) {
     // restarted, session deleted). Check once per error and start over then.
     if (probing || state.source !== source) return;
     probing = true;
-    fetch(`/v1/sessions/${sessionId}`)
-      .then((response) => {
-        if (response.status === 404 && state.source === source) {
-          source.close();
-          const element = document.createElement("div");
-          element.className = "bubble assistant error";
-          element.textContent = `세션 ${sessionId} 이(가) 더 이상 없습니다(백엔드 재시작 또는 삭제). 새 세션을 시작합니다.`;
-          ui.messages.append(element);
-          return newSession();
-        }
+    // A successful probe needs only the status, not the full transcript.
+    fetchResponse(`/v1/sessions/${sessionId}`)
+      .then(reopenIfClosed)
+      .catch((error) => {
+        if (state.source !== source || !isCurrentView(sessionId, viewEpoch)) return;
+        if (sessionMissing(error)) return replaceMissingSession();
         reopenIfClosed();
-        return undefined;
       })
-      .catch(() => reopenIfClosed())
       .finally(() => {
         probing = false;
       });
@@ -502,31 +518,82 @@ function resetView() {
   setActiveTurn(null);
 }
 
-async function newSession() {
-  const viewEpoch = ++state.viewEpoch;
-  if (state.source) state.source.close();
-  state.source = null;
-  state.sessionId = null;
-  resetView();
+function sessionMissing(error) {
+  return error.status === 404 && error.code === "SESSION_NOT_FOUND";
+}
+
+function replaceMissingSession() {
+  // A probe and a submission may both report the loss. A user navigation
+  // takes precedence even before the browser delivers its hashchange event.
+  if (!state.sessionRequest && isSessionSelected()) return newSession();
+}
+
+function showSessionRequest(request, message = "") {
+  state.sessionRequest = request;
+  const failed = request !== null && !request.pending;
+  ui.newSession.disabled = !!request?.pending;
+  ui.retrySession.hidden = !failed;
+  ui.sessionStatus.textContent = message;
+  ui.sessionStatus.className = failed ? "session-error" : "muted";
+  ui.currentSession.hidden = !failed || !state.sessionId || isSessionSelected();
+  if (!ui.currentSession.hidden) ui.currentSession.href = `#${state.sessionId}`;
+  ui.send.disabled = !canSubmit();
+}
+
+// The latest navigation owns its response. Keep the displayed session's
+// events, pending turn and connection live until a replacement is ready.
+async function switchSession(wanted) {
+  const request = { wanted, hash: location.hash, pending: true };
+  const current = () => state.sessionRequest === request && location.hash === request.hash;
+  showSessionRequest(request, wanted ? "세션을 불러오는 중…" : "새 세션을 만드는 중…");
+  // Keep the deadline active while api() reads the response body too.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SESSION_SWITCH_TIMEOUT_MS);
+  const { signal } = controller;
   let session;
   try {
-    session = await api("/v1/sessions", { method: "POST", body: "{}" });
+    session = wanted
+      ? await api(`/v1/sessions/${encodeURIComponent(wanted)}`, { signal })
+      : await api("/v1/sessions", { method: "POST", body: "{}", signal });
+    if (!current()) return;
+    if (typeof session?.sessionId !== "string" || !/^[A-Za-z0-9_-]+$/.test(session.sessionId) ||
+        (wanted && session.sessionId !== wanted) || typeof session.runtimeRevisionDigest !== "string") {
+      throw new Error("올바른 세션 정보가 없습니다.");
+    }
   } catch (error) {
-    if (state.viewEpoch !== viewEpoch) return;
-    throw error;
+    if (!current()) return;
+    if (wanted && sessionMissing(error)) return newSession();
+    request.pending = false;
+    const action = wanted ? "세션을 불러오지 못했습니다." : "새 세션을 만들지 못했습니다.";
+    const reason = signal.aborted ? "응답 대기 시간이 초과되었습니다." : error.message;
+    showSessionRequest(request, `${action} ${reason}`);
+    return;
+  } finally {
+    clearTimeout(timer);
   }
-  if (state.viewEpoch !== viewEpoch) return;
+
+  state.viewEpoch += 1;
   state.sessionId = session.sessionId;
+  resetView();
   ui.sessionId.textContent = session.sessionId;
   ui.revision.textContent = session.runtimeRevisionDigest;
   ui.revision.title = session.runtimeRevisionDigest;
-  history.replaceState(null, "", `#${session.sessionId}`);
+  if (!wanted) history.replaceState(null, "", `#${session.sessionId}`);
+  showSessionRequest(null);
   openEvents(session.sessionId);
+}
+
+function newSession() {
+  return switchSession("");
+}
+
+function resumeOrCreate() {
+  return switchSession(location.hash.slice(1));
 }
 
 async function submitPrompt() {
   const prompt = ui.prompt.value.trim();
-  if (prompt === "" || state.sessionId === null || state.activeTurnId !== null || state.pendingSubmission !== null) return;
+  if (prompt === "" || !canSubmit()) return;
   const sessionId = state.sessionId;
   const viewEpoch = state.viewEpoch;
   const submission = {};
@@ -558,11 +625,7 @@ async function submitPrompt() {
     element.className = "bubble assistant error";
     element.textContent = `turn 제출 실패: ${error.message}`;
     ui.messages.append(element);
-    if (error.status === 404) {
-      // The session is gone (backend restarted, evicted, deleted elsewhere).
-      element.textContent += " · 새 세션을 시작합니다.";
-      await newSession();
-    }
+    if (sessionMissing(error)) await replaceMissingSession();
   } finally {
     if (isCurrentView(sessionId, viewEpoch) && state.pendingSubmission === submission) {
       state.pendingSubmission = null;
@@ -586,30 +649,6 @@ async function abortTurn() {
   }
 }
 
-async function resumeOrCreate() {
-  const viewEpoch = ++state.viewEpoch;
-  if (state.source) state.source.close();
-  state.source = null;
-  state.sessionId = null;
-  resetView();
-  const wanted = location.hash.replace(/^#/, "");
-  if (wanted !== "") {
-    try {
-      const snapshot = await api(`/v1/sessions/${wanted}`);
-      if (state.viewEpoch !== viewEpoch) return;
-      state.sessionId = snapshot.sessionId;
-      ui.sessionId.textContent = snapshot.sessionId;
-      ui.revision.textContent = snapshot.runtimeRevisionDigest;
-      openEvents(snapshot.sessionId); // replays the durable log from id 0
-      return;
-    } catch {
-      if (state.viewEpoch !== viewEpoch) return;
-      // fall through: the backend restarted, or the session was deleted
-    }
-  }
-  await newSession();
-}
-
 ui.composer.addEventListener("submit", (event) => {
   event.preventDefault();
   void submitPrompt();
@@ -623,10 +662,20 @@ ui.prompt.addEventListener("keydown", (event) => {
 ui.abort.addEventListener("click", () => void abortTurn());
 // Browser back/forward (or a pasted #session) switches sessions.
 window.addEventListener("hashchange", () => {
-  const wanted = location.hash.replace(/^#/, "");
-  if (wanted !== "" && wanted !== state.sessionId) void resumeOrCreate();
+  if (state.sessionRequest?.hash === location.hash) return;
+  if (isSessionSelected()) {
+    showSessionRequest(null);
+    return;
+  }
+  void resumeOrCreate();
 });
-ui.newSession.addEventListener("click", () => void newSession());
+ui.newSession.addEventListener("click", () => {
+  if (!state.sessionRequest?.pending) void newSession();
+});
+ui.retrySession.addEventListener("click", () => {
+  const request = state.sessionRequest;
+  if (request && !request.pending) void switchSession(request.wanted);
+});
 ui.clearLog.addEventListener("click", () => {
   ui.eventList.innerHTML = "";
 });
@@ -634,8 +683,9 @@ ui.clearLog.addEventListener("click", () => {
 (async () => {
   try {
     renderCapabilities(await api("/v1/capabilities"));
-    await resumeOrCreate();
   } catch (error) {
     ui.caps.textContent = `backend 연결 실패: ${error.message}`;
+    if (!location.hash) return;
   }
+  if (!state.sessionRequest && !state.sessionId) await resumeOrCreate();
 })();

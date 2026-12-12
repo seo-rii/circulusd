@@ -94,6 +94,9 @@ button.small { padding: 2px 8px; font-size: 12px; }
 .chat { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--line); }
 .session-line { padding: 8px 16px; font-size: 12px; border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .session-line code { overflow: hidden; text-overflow: ellipsis; max-width: 40ch; white-space: nowrap; display: inline-block; vertical-align: bottom; }
+#session-status:empty { display: none; }
+.session-error { color: var(--error-text); overflow-wrap: anywhere; }
+#current-session { color: var(--accent); }
 .messages { flex: 1; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
 .bubble {
   max-width: 85%;
