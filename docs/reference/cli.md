@@ -382,7 +382,7 @@ the capability list as one JSON document on stdout. The document contains:
 
 ```text
 platformctl capabilities [--server-role ROLE] [--socket PATH] [--timeout DURATION]
-                         [--server-uid UID] [--socket-group GID]
+                         [--server-uid UID] [--socket-group GID] [--require NAME]...
 ```
 
 | Flag | Default | Meaning |
@@ -392,6 +392,19 @@ platformctl capabilities [--server-role ROLE] [--socket PATH] [--timeout DURATIO
 | `--timeout` | `30s` | Request timeout. Must be greater than 0 and at most `5m`. |
 | `--server-uid` | none | UID that must own the socket and serve it. Without it, the socket must be owned by the caller's UID or by root. |
 | `--socket-group` | none | GID the socket may be shared with. Without it, only a `0600` socket is accepted. |
+| `--require` | none | Require this capability to be available. Repeat for multiple names. |
+
+To check both the control protocol and the agent daemon in one query, run
+
+```sh
+platformctl capabilities --server-role agentd --require control.protocol --require daemon.agentd
+```
+
+Each name must contain 1 to 256 lowercase ASCII letters, digits or characters
+from `._:/-`. Repeating a name checks it once. A valid response always writes
+the complete JSON report, including capabilities you did not request. Each
+unmet requirement also gets a line on stderr, in argument order. Omitting
+`--require` keeps the command informational.
 
 **Server role.** The server must authenticate as the role given by
 `--server-role`. `platformd` and `platformd-dev` both identify as `platformd`.
@@ -399,9 +412,10 @@ Any other role value exits `2`.
 
 **Exit codes:**
 
-- `0`: success.
-- `1`: the query failed (stderr shows the Connect code) or the response was
-  invalid. When the client refused the socket before dialing, the code is
+- `0` indicates a valid report with all requirements met.
+- `1` indicates a missing, unavailable, degraded or forbidden requirement,
+  an invalid response, a report write failure or a failed query (stderr
+  shows the Connect code). When the client refused the socket before dialing, the code is
   `unknown` and stderr adds the cause: the socket does not exist, its mode or
   group is not accepted, it is not owned by `--server-uid`, or it failed the
   path and ownership checks.
@@ -424,13 +438,14 @@ platformctl doctor [--config PATH] [--profile NAME] [--release-manifest PATH]
                    [--agentd-socket PATH] [--executord-socket PATH]
                    [--uds-timeout DURATION] [--platformd-uid UID]
                    [--agentd-uid UID] [--executord-uid UID]
-                   [--control-socket-group GID]
+                   [--control-socket-group GID] [--unkernel-profile PATH]
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--config` | `/etc/pi-platform/config.yaml` | Platform configuration. Canonical and absolute. |
-| `--profile` | `full` | `lightweight`, `docker`, `full`, `firecracker` or `development`. |
+| `--profile` | `full` | `lightweight`, `docker`, `full`, `firecracker`, `unkernel`, `gvisor`, `kata` or `development`. |
+| `--unkernel-profile` | none | Private JSON profile for a live guest probe. Its settings must match the enabled unkernel executor. |
 | `--release-manifest` | `/usr/lib/pi-platform/release-manifest.json` | Release manifest. Canonical and absolute. |
 | `--release-trust-roots` | `/etc/pi-platform/release-trust-roots.json` | Offline release trust roots. Canonical and absolute. |
 | `--platformd-socket` | `/run/pi-platform/platformd.sock` | Socket expected to answer as `PLATFORMD`. |
@@ -451,9 +466,11 @@ bytes, and free of control characters.
 | `lightweight` | NsJail only |
 | `docker` | Docker only |
 | `firecracker` | Firecracker only |
-| `full` | NsJail or Docker; Firecracker optional |
+| `full` | NsJail or Docker as default. Strict installs require NsJail, Docker and Firecracker. |
 | `unkernel` | unkernel only |
-| `development` | NsJail, Docker or unkernel, without Firecracker |
+| `gvisor` | gVisor only |
+| `kata` | Kata only |
+| `development` | NsJail, Docker, unkernel or gVisor, without Firecracker or Kata |
 
 Every profile except `development` is a production profile. A release
 manifest that cannot be loaded or validated stops the command with exit `1`

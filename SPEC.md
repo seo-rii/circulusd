@@ -5480,7 +5480,9 @@ daemon이 `platformctl`과 다른 UID로 실행되는 구성에서는 `--platfor
 그 socket들이 공유될 수 있는 GID를 준다(§37.9). UID를 주지 않은 endpoint는 관측된 socket
 owner를 그대로 신뢰하고, group을 주지 않으면 owner-only(`0600`) socket만 받는다.
 `platformctl capabilities`는 한 endpoint에 대해 같은 의미의 `--server-role`, `--socket`,
-`--server-uid`, `--socket-group`을 받는다.
+`--server-uid`, `--socket-group`을 받는다. `--require NAME`을 반복하여 필요한 capability를
+지정할 수 있다. 정상 응답이면 전체 JSON을 출력하고, 요구한 항목이 누락되거나
+`available`이 아니면 해당 항목을 stderr에 표시하고 종료 코드 1을 반환한다.
 
 ## 45. 기본 설정 파일
 

@@ -400,10 +400,8 @@ func validateCapabilitiesResponse(response *v1.GetCapabilitiesResponse, requestI
 		!proto.Equal(response.GetMeta().GetDescriptorDigest(), response.GetDescriptorDigest()) {
 		return errors.New("capabilities response descriptor digest mismatch")
 	}
-	for index, capability := range response.GetCapabilities() {
-		if capability == nil {
-			return fmt.Errorf("capabilities response item %d is nil", index)
-		}
+	if _, ok := IndexCapabilities(response.GetCapabilities()); !ok {
+		return errors.New("invalid capability status list")
 	}
 	return nil
 }
