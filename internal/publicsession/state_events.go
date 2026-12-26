@@ -109,6 +109,9 @@ func (service *SessionEventService) ReadSessionEventPage(
 	ctx context.Context,
 	request ReadSessionEventPageRequest,
 ) (SessionPublicEventPage, error) {
+	if ctx == nil {
+		return SessionPublicEventPage{}, ErrInvalidRequest
+	}
 	if err := ctx.Err(); err != nil {
 		return SessionPublicEventPage{}, err
 	}
@@ -145,10 +148,10 @@ func (service *SessionEventService) ReadSessionEventPage(
 		Authorization: permit, SessionID: request.SessionID,
 		AfterSequence: request.AfterSequence, Limit: limit,
 	})
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return SessionPublicEventPage{}, ctxErr
+	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return SessionPublicEventPage{}, ctxErr
-		}
 		for _, known := range []error{
 			ErrAccessDenied, ErrSessionNotFound, ErrInvalidCursor, ErrStaleAuthority,
 		} {

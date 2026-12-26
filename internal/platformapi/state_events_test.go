@@ -139,6 +139,33 @@ func newStateEventService(
 	return service
 }
 
+type cancelingPageReader struct {
+	cancel context.CancelFunc
+}
+
+func (r cancelingPageReader) ReadSessionEventPage(context.Context, platformapi.AuthorizedSessionEventPageRequest) (platformapi.SessionPublicEventPage, error) {
+	r.cancel()
+	return emptyStateEventPage(), nil
+}
+
+func TestSessionEventServiceDiscardsAReadAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service := newStateEventService(t, cancelingPageReader{cancel}, &stateEventAuthorizer{})
+	page, err := service.ReadSessionEventPage(ctx, stateEventRequest(0, 1))
+	if !errors.Is(err, context.Canceled) || page.Snapshot.SessionID != "" {
+		t.Fatalf("late read returned %#v, %v", page, err)
+	}
+}
+
+func TestSessionEventServiceRejectsNilContextBeforeAuthorization(t *testing.T) {
+	authorizer := &stateEventAuthorizer{}
+	service := newStateEventService(t, &stateEventReader{}, authorizer)
+	if _, err := service.ReadSessionEventPage(nil, stateEventRequest(0, 1)); !errors.Is(err, platformapi.ErrInvalidRequest) || authorizer.calls != 0 {
+		t.Fatalf("nil context returned %v, authorizations %d", err, authorizer.calls)
+	}
+}
+
 func TestSessionEventServiceConfigRequiresVerifiedProductionReader(t *testing.T) {
 	t.Parallel()
 

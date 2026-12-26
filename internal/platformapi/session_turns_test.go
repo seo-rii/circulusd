@@ -270,6 +270,27 @@ func TestAuthoritativeTurnSnapshotsMessagesBeforeAuthorizationAndHonorsCancellat
 	}
 }
 
+func TestAuthoritativeTurnStopsWhenCanceledDuringIDAllocation(t *testing.T) {
+	_, _, candidate, config := admissionFixture(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	config.NewTurnID = func() (string, error) {
+		cancel()
+		return apiTurnID, nil
+	}
+	service, err := platformapi.NewSessionTurnService(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.CreateTurn(ctx, platformapi.CreateTurnRequest{
+		Principal: stateEventPrincipal, SessionID: apiSessionID, IdempotencyKey: "canceled-key",
+		Messages: []platformapi.Message{{Role: "user", Content: "hello"}},
+	})
+	if !errors.Is(err, context.Canceled) || len(candidate.admissions) != 0 {
+		t.Fatalf("canceled admission returned %v, writes %d", err, len(candidate.admissions))
+	}
+}
+
 func TestAuthoritativeTurnRejectsInvalidInputAndRedactsStoreFailures(t *testing.T) {
 	service, events, candidate, config := admissionFixture(t, nil)
 	handler := admissionHTTP(t, service, events, &requestAuthenticator{principal: stateEventPrincipal})
