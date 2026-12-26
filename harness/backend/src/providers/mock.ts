@@ -164,9 +164,14 @@ export function planToolCall(prompt: string): PlannedToolCall | null {
   if (inline?.[1] !== undefined && inline[1].trim() !== "") {
     return { name: "python", arguments: { code: inline[1].trim() } };
   }
-  const expression = /[\d(][\d\s+\-*/%^().]*[\d)]/.exec(prompt);
-  if (expression !== null && /\d\s*[+\-*/%^]\s*[\d(]/.test(expression[0])) {
-    return { name: "calculator", arguments: { expression: expression[0].trim() } };
+  // Scan whole expressions so a unary sign is never lost (e.g. -2^2).
+  // Skip standalone numbers such as a question number before the calculation.
+  // A period outside a decimal separates sentences or numbered questions.
+  for (const [span] of prompt.matchAll(/(?:[\d\s+\-*/%^()]|\.(?=\d))+/g)) {
+    const expression = span.trim().replace(/^\*{1,2}|\*{1,2}$/g, "").trim();
+    if (/\d/.test(expression) && /[\d)]\s*[+\-*/%^]\s*[\d(+-]/.test(expression)) {
+      return { name: "calculator", arguments: { expression } };
+    }
   }
   if (
     /(지금|현재)\s*(몇\s*시|시간|시각|날짜)|몇\s*시|what time|current time|today'?s date|\bdate\b|\btime\b/i.test(
