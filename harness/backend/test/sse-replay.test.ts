@@ -35,7 +35,8 @@ function readStream(
   port: number,
   session: Session,
   done: (events: readonly SessionEvent[]) => boolean,
-  afterEventId = 0,
+  afterEventId: number | null = 0,
+  query = "",
 ): Promise<StreamResult> {
   return new Promise((resolve, reject) => {
     let completed = false;
@@ -44,8 +45,8 @@ function readStream(
     const request = get({
       hostname: "127.0.0.1",
       port,
-      path: `/v1/sessions/${session.id}/events`,
-      headers: { "last-event-id": String(afterEventId) },
+      path: `/v1/sessions/${session.id}/events${query}`,
+      headers: afterEventId === null ? {} : { "last-event-id": String(afterEventId) },
     }, (response) => {
       assert.equal(response.statusCode, 200);
       response.setEncoding("utf8");
@@ -86,6 +87,71 @@ function readStream(
 
 function durableIds(events: readonly SessionEvent[]): number[] {
   return events.flatMap((event) => event.id === null ? [] : [event.id]);
+}
+
+test("SSE rejects malformed, ambiguous and future cursors before opening a stream", async () => {
+  const app = testApp();
+  const session = seed(app, 2);
+  const subscriptions = countSubscriptions(session);
+  const { port } = await app.listen("127.0.0.1", 0);
+  const url = `http://127.0.0.1:${port}/v1/sessions/${session.id}/events`;
+  const invalidCursor = async (response: Response) => {
+    assert.equal(response.status, 400);
+    const { error } = await response.json() as { error: { code: string; firstEventId: number; lastEventId: number } };
+    assert.equal(error.code, "INVALID_CURSOR");
+    assert.equal(error.firstEventId, 1);
+    assert.equal(error.lastEventId, 2);
+  };
+  try {
+    for (const value of ["", "-1", "01", "1.0", "1, 2", "3", "9007199254740992"]) {
+      await invalidCursor(await fetch(url, { headers: { "last-event-id": value } }));
+      await invalidCursor(await fetch(`${url}?lastEventId=${encodeURIComponent(value)}`));
+    }
+    await invalidCursor(await fetch(`${url}?lastEventId=0&lastEventId=1`));
+    assert.equal(subscriptions(), 0);
+  } finally {
+    await app.close();
+  }
+});
+
+test("EventSource reconnect header supersedes its original query cursor", async () => {
+  const app = testApp();
+  const session = seed(app, 3);
+  const { port } = await app.listen("127.0.0.1", 0);
+  try {
+    for (const header of [null, 2]) {
+      const result = await readStream(port, session, (events) => events.at(-1)?.id === 3, header, "?lastEventId=1");
+      assert.equal(result.error, null);
+      assert.deepEqual(durableIds(result.events), header === null ? [2, 3] : [3]);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+for (const phase of ["live", "replay"]) {
+  test(`SSE streams a single tool result over 4 MiB during ${phase} and reaches the terminal event`, async () => {
+    const app = testApp();
+    const session = seed(app, 0);
+    const text = "내용🙂".repeat(430_000);
+    const publish = () => {
+      session.commit("tool.completed", "turn_one", { text });
+      session.commit("turn.completed", "turn_one", {});
+    };
+    const { port } = await app.listen("127.0.0.1", 0);
+    try {
+      if (phase === "replay") publish();
+      const result = await readStream(port, session, (events) => {
+        if (phase === "live" && events.length === 1) publish();
+        return events.at(-1)?.type === "turn.completed";
+      });
+      assert.equal(result.error, null);
+      assert.deepEqual(durableIds(result.events), [1, 2]);
+      assert.deepEqual(result.events[1]?.data, { text });
+    } finally {
+      await app.close();
+    }
+  });
 }
 
 test("SSE replays 100 large retained events on one reading HTTP connection", { timeout: 10_000 }, async () => {

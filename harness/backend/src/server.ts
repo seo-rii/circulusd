@@ -61,6 +61,7 @@ const SSE_HEARTBEAT_MS = 15_000;
  * reconnects with Last-Event-ID and gets the durable events it missed.
  */
 const SSE_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+const SSE_WRITE_BYTES = 64 * 1024;
 const STATIC_CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -356,9 +357,16 @@ export function createApp(options: AppOptions): App {
     session: Session,
     url: URL,
   ): void => {
-    const header = request.headers["last-event-id"];
-    const raw = (Array.isArray(header) ? header[0] : header) ?? url.searchParams.get("lastEventId") ?? "0";
-    const lastEventId = /^\d{1,15}$/.test(raw) ? Number(raw) : 0;
+    // EventSource reconnects with a new header but retains its original URL.
+    const cursors = request.headersDistinct["last-event-id"] ?? url.searchParams.getAll("lastEventId");
+    const raw = cursors[0] ?? "0";
+    const lastEventId = Number(raw);
+    if (cursors.length > 1 || !/^(0|[1-9]\d*)$/.test(raw) ||
+        !Number.isSafeInteger(lastEventId) || lastEventId > session.lastEventId) {
+      throw new HttpError(400, "INVALID_CURSOR", "expected one decimal event ID within the session history", {
+        firstEventId: session.firstEventId, lastEventId: session.lastEventId,
+      });
+    }
     response.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
@@ -373,7 +381,7 @@ export function createApp(options: AppOptions): App {
     let replay: readonly DurableEvent[] = [];
     const pending: { readonly frame: string; readonly bytes: number }[] = [];
     let pendingBytes = 0;
-    let wakePump: (() => void) | null = null;
+    let wakePump: ((frame: string | null) => void) | null = null;
     let cancelDrain: (() => void) | null = null;
     const writable = (): boolean => !closed && !response.writableEnded && !response.destroyed;
     // Detaches from the session and ends the response. Idempotent, and safe
@@ -387,7 +395,8 @@ export function createApp(options: AppOptions): App {
       pending.length = 0;
       pendingBytes = 0;
       cancelDrain?.();
-      wakePump?.();
+      wakePump?.(null);
+      wakePump = null;
       const remaining = sseClients.get(session.id);
       if (remaining !== undefined) {
         remaining.delete(close);
@@ -419,16 +428,22 @@ export function createApp(options: AppOptions): App {
     };
     const enqueue = (frame: string): void => {
       if (!writable()) return;
+      // An idle pump can stream one frame directly. Only frames waiting
+      // behind that write (or replay) need space in the live backlog.
+      if (wakePump !== null) {
+        wakePump(frame);
+        wakePump = null;
+        return;
+      }
       const bytes = Buffer.byteLength(frame);
       if (!withinBudget(bytes)) return;
       pending.push({ frame, bytes });
       pendingBytes += bytes;
-      wakePump?.();
     };
-    const writeFrame = async (frame: string): Promise<boolean> => {
-      if (!writable() || !withinBudget(Buffer.byteLength(frame))) return false;
-      if (response.write(frame)) return true;
-      // write(false) accepted the frame. Do not write it again after drain.
+    const writeChunk = async (chunk: string | Buffer): Promise<boolean> => {
+      if (!writable() || !withinBudget(Buffer.byteLength(chunk))) return false;
+      if (response.write(chunk)) return true;
+      // write(false) accepted the chunk. Do not write it again after drain.
       // Only this pump writes, so a single drain waiter controls both replay
       // and live events, and close() can release it even without a drain.
       await new Promise<void>((resolveDrain) => {
@@ -442,6 +457,16 @@ export function createApp(options: AppOptions): App {
         if (!writable()) finish();
       });
       return writable();
+    };
+    const writeFrame = async (frame: string): Promise<boolean> => {
+      if (Buffer.byteLength(frame) <= SSE_WRITE_BYTES) return writeChunk(frame);
+      // A single tool result can exceed the backlog limit. Replaying the
+      // same frame must make progress, even across UTF-8 code point splits.
+      const bytes = Buffer.from(frame);
+      for (let offset = 0; offset < bytes.length; offset += SSE_WRITE_BYTES) {
+        if (!(await writeChunk(bytes.subarray(offset, offset + SSE_WRITE_BYTES)))) return false;
+      }
+      return true;
     };
     const heartbeat = setInterval(() => {
       enqueue(": ping\n\n");
@@ -477,16 +502,9 @@ export function createApp(options: AppOptions): App {
       replay = [];
       while (writable()) {
         const next = pending.shift();
-        if (next !== undefined) {
-          pendingBytes -= next.bytes;
-          if (!(await writeFrame(next.frame))) return;
-        } else {
-          await new Promise<void>((resolveWake) => {
-            wakePump = resolveWake;
-            if (!writable() || pending.length > 0) resolveWake();
-          });
-          wakePump = null;
-        }
+        if (next !== undefined) pendingBytes -= next.bytes;
+        const frame = next?.frame ?? await new Promise<string | null>((resolve) => { wakePump = resolve; });
+        if (frame === null || !(await writeFrame(frame))) return;
       }
     };
     void pump().catch((error: unknown) => {
