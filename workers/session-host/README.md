@@ -32,6 +32,8 @@ implementation is `src/index.ts`.
   checkpoint's `sessionId` and `turnId`) across all engines of the host, so a
   second engine object cannot drive the same turn concurrently. The host
   checks explicit turn and session identities before committing a checkpoint.
+  An engine admitted without a session ID cannot start emitting checkpoints
+  with a named session.
   Each pull counts toward `maximumEvents`, including dropped deltas. If the
   last allowed event is a checkpoint or delta, the host stops with
   `EVENT_BUDGET_EXCEEDED` before another pull can start a new step.

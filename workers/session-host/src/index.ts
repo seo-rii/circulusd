@@ -1391,7 +1391,9 @@ export class SessionHost {
           continue;
         }
         const nextSessionId = checkpointSessionId(cloned.checkpoint, options.turnId, "INVALID_AGENT_EVENT");
-        if (sessionId !== undefined && nextSessionId !== undefined && nextSessionId !== sessionId) {
+        // An opaque admission holds no named session's slot. It cannot
+        // acquire one implicitly by emitting a named checkpoint.
+        if (nextSessionId !== undefined && nextSessionId !== sessionId) {
           throw new SessionHostError("INVALID_AGENT_EVENT", "checkpoint belongs to a different session");
         }
         await this.#commitEvent(cloned, options, eventsObserved);

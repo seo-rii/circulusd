@@ -1080,26 +1080,29 @@ describe("SessionHost durable event driving", () => {
     expect(invalidNext.aborts).toEqual(["turn-invalid-next-checkpoint"]);
   });
 
-  it("compares emitted checkpoints to the admitted session even if the engine mutates its input", async () => {
-    const engine = new SequenceEngine([
-      { type: "checkpoint", checkpoint: { sessionId: "other" } },
-    ]);
-    const start = engine.startTurn.bind(engine);
-    engine.startTurn = (context) => {
-      Object.assign(context.checkpoint as object, { sessionId: "other" });
-      return start(context);
-    };
-    const host = new SessionHost({
-      loader: new FakeLoader(), verifier: new FakeVerifier(), bindings: bindings("session"),
-    });
-    const commit = vi.fn(async () => undefined);
-    await expect(host.resumeTurn(engine, {
-      turnId: "turn-1", authority: new Uint8Array([1]), checkpoint: { sessionId: "original" },
-      settlement: {}, committer: { commit }, ephemeralSink: new RecordingSink(), maximumEvents: 2,
-    })).rejects.toMatchObject({ code: "INVALID_AGENT_EVENT" });
-    expect(commit).not.toHaveBeenCalled();
-    expect(engine.aborts).toEqual(["turn-1"]);
-  });
+  it.each([{ sessionId: "original" }, {}])(
+    "rejects an engine switching to a session outside the admission slot %j",
+    async (checkpoint) => {
+      const engine = new SequenceEngine([
+        { type: "checkpoint", checkpoint: { sessionId: "other" } },
+      ]);
+      const start = engine.startTurn.bind(engine);
+      engine.startTurn = (context) => {
+        Object.assign(context.checkpoint as object, { sessionId: "other" });
+        return start(context);
+      };
+      const host = new SessionHost({
+        loader: new FakeLoader(), verifier: new FakeVerifier(), bindings: bindings("session"),
+      });
+      const commit = vi.fn(async () => undefined);
+      await expect(host.resumeTurn(engine, {
+        turnId: "turn-1", authority: new Uint8Array([1]), checkpoint,
+        settlement: {}, committer: { commit }, ephemeralSink: new RecordingSink(), maximumEvents: 2,
+      })).rejects.toMatchObject({ code: "INVALID_AGENT_EVENT" });
+      expect(commit).not.toHaveBeenCalled();
+      expect(engine.aborts).toEqual(["turn-1"]);
+    },
+  );
 
   it("uses the iterator protocol without awaiting an engine stream's then property", async () => {
     const engine = new SequenceEngine([
