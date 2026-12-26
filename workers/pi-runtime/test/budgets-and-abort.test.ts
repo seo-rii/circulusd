@@ -89,10 +89,62 @@ describe("bounded output, event, and wallclock enforcement", () => {
     expect(outcome).toBe("rejected");
   });
 
+  it("shares one startup promise even when an extension factory observes startup", async () => {
+    const core = scriptedCore(() => ({ kind: "checkpoint_only", state: null }));
+    const engine = new LowLevelPiAgentEngine(identity("session_reentrant_startup"), core.factory);
+    let observed: Promise<void> | undefined;
+    engine.registerExtension({
+      manifest: { id: "observer", priority: 0, tools: [], patchableFields: {} },
+      create() {
+        observed = engine.initialize();
+        void observed.catch(() => undefined);
+        return {};
+      },
+    });
+    const pending = engine.initialize();
+    await pending;
+    expect(observed).toBe(pending);
+  });
+
+  it.each(["initialize", "beforeAgentStart"] as const)(
+    "stops the startup pipeline if %s finishes after its deadline",
+    async (hook) => {
+      const clock = new ManualClock();
+      const entered = Promise.withResolvers<AbortSignal>();
+      const release = Promise.withResolvers<void>();
+      const later = vi.fn(async () => undefined);
+      const core = scriptedCore(() => ({ kind: "checkpoint_only", state: null }));
+      const engine = new LowLevelPiAgentEngine(identity("session_late_startup"), core.factory, { clock });
+      engine.registerExtension({
+        manifest: { id: "slow", priority: 0, tools: [], patchableFields: {} },
+        create: () => ({
+          async [hook]({ signal }: { signal: AbortSignal }) {
+            entered.resolve(signal);
+            await release.promise;
+          },
+        }),
+      });
+      engine.registerExtension({
+        manifest: { id: "later", priority: 1, tools: [], patchableFields: {} },
+        create: () => ({ [hook]: later }),
+      });
+      const pending = engine.initialize();
+      const signal = await entered.promise;
+      clock.expire();
+      await expect(pending).rejects.toMatchObject({ code: "INITIALIZATION_FAILED" });
+      release.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(later).not.toHaveBeenCalled();
+      expect(signal.aborted).toBe(true);
+      expect(engine.initialize()).toBe(pending);
+    },
+  );
+
   it("does not lose an abort while a lazy extension initialization is pending", async () => {
     const clock = new ManualClock();
     const entered = Promise.withResolvers<void>();
-    const never = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const beforeAgentStart = vi.fn(async () => undefined);
     const core: AgentCore = {
       advance: vi.fn(async () => ({ kind: "checkpoint_only", state: null })),
       abortTurn: vi.fn(async () => undefined),
@@ -106,8 +158,9 @@ describe("bounded output, event, and wallclock enforcement", () => {
       create: () => ({
         async initialize() {
           entered.resolve();
-          await never.promise;
+          await release.promise;
         },
+        beforeAgentStart,
       }),
     });
     let outcome = "pending";
@@ -125,9 +178,11 @@ describe("bounded output, event, and wallclock enforcement", () => {
       pending.then(() => true),
       new Promise<boolean>((resolve) => globalThis.setTimeout(() => resolve(false), 100)),
     ]);
-    clock.expire();
+    release.resolve();
+    await expect(engine.initialize()).rejects.toMatchObject({ code: "INITIALIZATION_FAILED" });
     await pending;
 
+    expect(beforeAgentStart).not.toHaveBeenCalled();
     expect(settledBeforeDeadline).toBe(true);
     expect(outcome).toBe("TURN_ABORTED");
     expect(core.advance).not.toHaveBeenCalled();
@@ -143,13 +198,22 @@ describe("bounded output, event, and wallclock enforcement", () => {
       identity("session_abort_checkpoint_validation"),
       () => core,
     );
+    const initialize = vi.fn(async () => undefined);
+    engine.registerExtension({
+      manifest: { id: "startup", priority: 0, tools: [], patchableFields: {} },
+      create: () => ({ initialize }),
+    });
     const checkpoint = await genesis(engine);
 
     const pending = engine.step({ authority: authority(), checkpoint });
-    await engine.abortTurn(checkpoint.turnId);
+    await Promise.all([
+      engine.abortTurn(checkpoint.turnId),
+      ...Array.from({ length: 70 }, (_, index) => engine.abortTurn(`unrelated_${index}`)),
+    ]);
     const result = await pending;
 
     expect(result).toMatchObject({ kind: "turn_error", error: { code: "TURN_ABORTED" } });
+    expect(initialize).not.toHaveBeenCalled();
     expect(core.advance).not.toHaveBeenCalled();
     expect(core.abortTurn).toHaveBeenCalledWith(checkpoint.turnId);
   });
@@ -313,6 +377,22 @@ describe("bounded output, event, and wallclock enforcement", () => {
     const result = await pending;
     expect(result).toMatchObject({ kind: "turn_error", error: { code: "TURN_ABORTED" } });
     expect(core.abortTurn).toHaveBeenCalledWith("turn_01");
+  });
+
+  it("preserves the abort outcome when the core interrupt accessor throws", async () => {
+    const entered = Promise.withResolvers<void>();
+    const engine = new LowLevelPiAgentEngine(identity("session_abort_accessor"), () => ({
+      async advance() {
+        entered.resolve();
+        return new Promise<never>(() => {});
+      },
+      get abortTurn(): never { throw new Error("unavailable"); },
+    }));
+    const checkpoint = await genesis(engine);
+    const pending = engine.step({ authority: authority(), checkpoint });
+    await entered.promise;
+    await expect(engine.abortTurn(checkpoint.turnId)).resolves.toBeUndefined();
+    await expect(pending).resolves.toMatchObject({ kind: "turn_error", error: { code: "TURN_ABORTED" } });
   });
 
   it("reports real Pi/workerd qualification as unavailable instead of promoting unit doubles", () => {
