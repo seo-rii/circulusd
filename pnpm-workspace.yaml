@@ -5,3 +5,7 @@ packages:
   - harness/frontend
 
 minimumReleaseAge: 1440
+
+# esbuild includes these directory names in the pinned workerd fixture.
+# Match the Linux build on Windows, where pnpm otherwise shortens them at 60.
+virtualStoreDirMaxLength: 120

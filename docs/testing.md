@@ -231,7 +231,10 @@ Two other generated files have their own commands:
 - `pnpm generate:workerd-fixture` bundles
   `internal/conformance/workerd/fixture/pi-worker.entry.ts` into
   `pi-worker.mjs` in the same directory with esbuild. The workerd conformance
-  harness embeds the bundle.
+  harness embeds the bundle. Its module comments contain pnpm store paths.
+  The workspace pins `virtualStoreDirMaxLength` to 120 so Windows and Linux
+  build the same bytes. If an existing install used shorter paths, run
+  `pnpm install --frozen-lockfile` again before checking the fixture.
 - `pnpm --filter @circulusd/state-app types:worker` regenerates
   `workers/state-app/worker-configuration.d.ts` from `wrangler.jsonc`.
 
