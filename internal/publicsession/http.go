@@ -429,12 +429,12 @@ func acceptsEventStream(fields []string) bool {
 	for _, field := range fields {
 		for field != "" {
 			var element string
-			element, field = cutAcceptRange(field)
-			mediaType, parameters, err := mime.ParseMediaType(strings.TrimSpace(element))
+			element, field = cutAcceptPart(field, ',')
+			mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(element))
 			if err != nil || mediaType != "text/event-stream" {
 				continue
 			}
-			if quality, ok := parameters["q"]; !ok || positiveQuality(quality) {
+			if acceptsWeight(element) {
 				return true
 			}
 		}
@@ -442,9 +442,31 @@ func acceptsEventStream(fields []string) bool {
 	return false
 }
 
-// A quoted media parameter can contain commas and escaped quotes. Only a
-// comma outside a quoted string begins another media range.
-func cutAcceptRange(field string) (string, string) {
+// Inspect the wire spelling of the weight. ParseMediaType accepts quoted
+// strings, repeated values and MIME continuations that are not HTTP weights.
+func acceptsWeight(element string) bool {
+	_, params, _ := strings.Cut(element, ";")
+	seen := false
+	for params != "" {
+		var param string
+		param, params = cutAcceptPart(params, ';')
+		name, value, _ := strings.Cut(param, "=")
+		name = strings.ToLower(strings.TrimSpace(name))
+		if strings.HasPrefix(name, "q*") {
+			return false
+		}
+		if name == "q" {
+			if seen || !positiveQuality(strings.TrimSpace(value)) {
+				return false
+			}
+			seen = true
+		}
+	}
+	return true
+}
+
+// Commas and semicolons inside quoted parameter values are data.
+func cutAcceptPart(field string, delimiter byte) (string, string) {
 	quoted := false
 	for i := 0; i < len(field); i++ {
 		switch field[i] {
@@ -454,7 +476,7 @@ func cutAcceptRange(field string) (string, string) {
 			}
 		case '"':
 			quoted = !quoted
-		case ',':
+		case delimiter:
 			if !quoted {
 				return field[:i], field[i+1:]
 			}
