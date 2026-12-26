@@ -300,13 +300,25 @@ async function withinDeadline<T>(
   }
 }
 
-/** Key of the turn-admission guard. A checkpoint names its session; a turn is
- * admitted once per (sessionId, turnId) across every engine of this host, so a
- * second engine object (a new stub for the same isolate, or a reloaded
- * composition) cannot drive the same turn concurrently. */
-function turnAdmissionKey(checkpoint: object, turnId: string): string {
-  const sessionId = Object.getOwnPropertyDescriptor(checkpoint, "sessionId")?.value;
-  return `${typeof sessionId === "string" ? sessionId : ""}\u0000${turnId}`;
+/** Check the cloned record. Opaque adapters may omit identity fields, but
+ * an explicit identity must agree with the drive on both sides of the engine. */
+function checkpointSessionId(
+  checkpoint: unknown,
+  turnId: string,
+  code: SessionHostErrorCode,
+): string | undefined {
+  if (
+    typeof checkpoint !== "object" || checkpoint === null ||
+    Array.isArray(checkpoint) || ArrayBuffer.isView(checkpoint)
+  ) {
+    throw new SessionHostError(code, "checkpoint must be a record");
+  }
+  const turn = Object.getOwnPropertyDescriptor(checkpoint, "turnId");
+  if (turn !== undefined && turn.value !== turnId) {
+    throw new SessionHostError(code, "checkpoint belongs to a different turn");
+  }
+  const session = Object.getOwnPropertyDescriptor(checkpoint, "sessionId");
+  return session === undefined ? undefined : validatedIdentifier(session.value, "checkpoint.sessionId", code);
 }
 
 function validatedExactKeys(
@@ -612,18 +624,28 @@ export class SessionHost {
     }
     this.#loader = config.loader;
     this.#verifier = config.verifier;
-    const bindingRecord = validatedExactKeys(
-      config.bindings,
+    const bindings = config.bindings;
+    validatedExactKeys(
+      bindings,
       ["STATE", "WORKSPACE", "MODEL", "MCP", "EXECUTOR", "ARTIFACTS", "EVENTS"],
       "bindings",
       "INVALID_RUNTIME",
     );
-    for (const [name, binding] of Object.entries(bindingRecord)) {
+    // Keep the original stubs even if the caller reuses its binding map.
+    this.#bindings = {
+      STATE: bindings.STATE,
+      WORKSPACE: bindings.WORKSPACE,
+      MODEL: bindings.MODEL,
+      MCP: bindings.MCP,
+      EXECUTOR: bindings.EXECUTOR,
+      ARTIFACTS: bindings.ARTIFACTS,
+      EVENTS: bindings.EVENTS,
+    };
+    for (const [name, binding] of Object.entries(this.#bindings)) {
       if (binding === null || binding === undefined) {
         throw new SessionHostError("INVALID_RUNTIME", `binding ${name} is unavailable`);
       }
     }
-    this.#bindings = config.bindings;
     this.#limits = limits;
     if (config.checkpointBlobs !== undefined && typeof config.checkpointBlobs.readBlob !== "function") {
       throw new SessionHostError("INVALID_RUNTIME", "checkpoint blob reader is invalid");
@@ -937,15 +959,7 @@ export class SessionHost {
       limits: { cpuMs, subRequests },
       mainModule,
       modules: modules.map((module) => ({ ...module, bytes: new Uint8Array(module.bytes) })),
-      env: {
-        STATE: this.#bindings.STATE,
-        WORKSPACE: this.#bindings.WORKSPACE,
-        MODEL: this.#bindings.MODEL,
-        MCP: this.#bindings.MCP,
-        EXECUTOR: this.#bindings.EXECUTOR,
-        ARTIFACTS: this.#bindings.ARTIFACTS,
-        EVENTS: this.#bindings.EVENTS,
-      },
+      env: { ...this.#bindings },
       globalOutbound: null,
     }));
     return { workerId, worker };
@@ -959,24 +973,11 @@ export class SessionHost {
       "INVALID_TURN",
       ["checkpointChainDigest"],
     );
-    const validated = this.#validatedTurnOptions(options);
-    const checkpoint = this.#cloneTurnValue(options.checkpoint, "checkpoint");
-    if (typeof checkpoint !== "object" || checkpoint === null || Array.isArray(checkpoint)) {
-      throw new SessionHostError("INVALID_TURN", "checkpoint must be an object");
-    }
     return this.#beginDriving(
       engine,
-      validated,
-      turnAdmissionKey(checkpoint, validated.turnId),
-      async () =>
-        engine.startTurn({
-          turnId: validated.turnId,
-          executionId: validated.executionId,
-          authority: validated.authority,
-          checkpoint: Object.hasOwn(checkpoint, "payloadSize") || validated.checkpointChainDigest !== undefined
-            ? await this.#hydrateCheckpoint(checkpoint, validated)
-            : checkpoint,
-        }),
+      this.#validatedTurnOptions(options),
+      options.checkpoint,
+      (context) => engine.startTurn(context),
     );
   }
 
@@ -997,45 +998,47 @@ export class SessionHost {
       ["checkpointChainDigest"],
     );
     const validated = this.#validatedTurnOptions(options);
-    const checkpoint = this.#cloneTurnValue(options.checkpoint, "checkpoint");
-    if (typeof checkpoint !== "object" || checkpoint === null || Array.isArray(checkpoint)) {
-      throw new SessionHostError("INVALID_TURN", "checkpoint must be an object");
-    }
     const settlement = this.#cloneTurnValue(options.settlement, "settlement");
     return this.#beginDriving(
       engine,
       validated,
-      turnAdmissionKey(checkpoint, validated.turnId),
-      async () =>
-        engine.resumeTurn({
-          turnId: validated.turnId,
-          executionId: validated.executionId,
-          authority: validated.authority,
-          checkpoint: Object.hasOwn(checkpoint, "payloadSize") || validated.checkpointChainDigest !== undefined
-            ? await this.#hydrateCheckpoint(checkpoint, validated)
-            : checkpoint,
-          settlement,
-        }),
+      options.checkpoint,
+      (context) => engine.resumeTurn({ ...context, settlement }),
     );
   }
 
   async #beginDriving(
     engine: AgentEngine,
     options: ValidatedDriveTurnOptions,
-    admissionKey: string,
-    begin: () => AsyncIterable<AgentEvent> | Promise<AsyncIterable<AgentEvent>>,
+    current: unknown,
+    begin: (context: StartTurnContext) => AsyncIterable<AgentEvent>,
   ): Promise<DriveTurnResult> {
+    const checkpoint = this.#cloneTurnValue(current, "checkpoint");
+    const hydrate = options.checkpointChainDigest !== undefined ||
+      (typeof checkpoint === "object" && checkpoint !== null && Object.hasOwn(checkpoint, "payloadSize"));
+    const sessionId = checkpointSessionId(
+      checkpoint, options.turnId, hydrate ? "CHECKPOINT_UNAVAILABLE" : "INVALID_TURN",
+    );
+    // Admission is per session and turn across all engine objects on this host.
+    const admissionKey = `${sessionId ?? ""}\u0000${options.turnId}`;
     const abortTurn = engine.abortTurn.bind(engine);
     if (this.#activeTurns.has(admissionKey)) {
       throw new SessionHostError("INVALID_TURN", "turn already has an admitted execution");
     }
     this.#activeTurns.add(admissionKey);
     try {
+      const context = {
+        turnId: options.turnId,
+        executionId: options.executionId,
+        authority: options.authority,
+        checkpoint: hydrate ? await this.#hydrateCheckpoint(checkpoint, options) : checkpoint,
+      };
+      let events: AsyncIterable<AgentEvent>;
       try {
-        const events = await begin();
-        return await this.#driveEvents(abortTurn, events, options);
+        // The interface returns an AsyncIterable synchronously. Awaiting it
+        // would let an unrelated thenable stall admission before the first pull.
+        events = begin(context);
       } catch (error) {
-        if (error instanceof SessionHostError) throw error;
         // Session state remains the durable failure authority when an isolate
         // cannot acknowledge the best-effort execution interrupt.
         await this.#abortBestEffort(abortTurn, options);
@@ -1043,6 +1046,7 @@ export class SessionHost {
           cause: error,
         });
       }
+      return await this.#driveEvents(abortTurn, events, options, sessionId);
     } finally {
       this.#activeTurns.delete(admissionKey);
     }
@@ -1270,9 +1274,9 @@ export class SessionHost {
     abortTurn: (turnId: string, executionId?: string) => Promise<void>,
     events: AsyncIterable<AgentEvent>,
     options: ValidatedDriveTurnOptions,
+    sessionId: string | undefined,
   ): Promise<DriveTurnResult> {
     let iterator: AsyncIterator<AgentEvent> | undefined;
-    let iteratorClosed = false;
     let eventsObserved = 0;
     // A delivery that failed disables the sink for the rest of the drive. A
     // delivery that outlives its deadline only pauses it: later deltas are
@@ -1283,6 +1287,13 @@ export class SessionHost {
     try {
       iterator = events[Symbol.asyncIterator]();
       while (true) {
+        // A pull can start a whole new step after a checkpoint-only commit.
+        if (eventsObserved >= options.maximumEvents) {
+          throw new SessionHostError(
+            "EVENT_BUDGET_EXCEEDED",
+            `AgentEngine exhausted ${options.maximumEvents} events without a terminal boundary`,
+          );
+        }
         const pending = iterator;
         const next = await withinDeadline(
           () => pending.next(),
@@ -1301,12 +1312,6 @@ export class SessionHost {
           );
         }
         eventsObserved += 1;
-        if (eventsObserved > options.maximumEvents) {
-          throw new SessionHostError(
-            "EVENT_BUDGET_EXCEEDED",
-            `AgentEngine exceeded ${options.maximumEvents} events`,
-          );
-        }
         const event = next.value;
         if (typeof event !== "object" || event === null || Array.isArray(event)) {
           throw new SessionHostError("INVALID_AGENT_EVENT", "AgentEngine emitted a non-object event");
@@ -1340,18 +1345,6 @@ export class SessionHost {
             throw new SessionHostError("INVALID_AGENT_EVENT", "AgentEngine emitted an unknown event");
         }
         validatedExactKeys(event, fields, "AgentEvent", "INVALID_AGENT_EVENT");
-        const checkpointValue = Object.getOwnPropertyDescriptor(event, "checkpoint")?.value;
-        if (
-          typeDescriptor.value !== "assistant_delta" &&
-          (typeof checkpointValue !== "object" ||
-            checkpointValue === null ||
-            Array.isArray(checkpointValue))
-        ) {
-          throw new SessionHostError(
-            "INVALID_AGENT_EVENT",
-            "durable AgentEvent.checkpoint must be an object",
-          );
-        }
         let cloned: AgentEvent;
         try {
           cloned = validatedStructuredClone(
@@ -1397,6 +1390,10 @@ export class SessionHost {
           }
           continue;
         }
+        const nextSessionId = checkpointSessionId(cloned.checkpoint, options.turnId, "INVALID_AGENT_EVENT");
+        if (sessionId !== undefined && nextSessionId !== undefined && nextSessionId !== sessionId) {
+          throw new SessionHostError("INVALID_AGENT_EVENT", "checkpoint belongs to a different session");
+        }
         await this.#commitEvent(cloned, options, eventsObserved);
         if (
           cloned.type === "model_request" ||
@@ -1404,16 +1401,6 @@ export class SessionHost {
           cloned.type === "turn_complete" ||
           cloned.type === "turn_error"
         ) {
-          iteratorClosed = true;
-          try {
-            const returnIterator = iterator.return;
-            if (typeof returnIterator === "function") {
-              void Promise.resolve(returnIterator.call(iterator)).catch(() => undefined);
-            }
-          } catch {
-            // The terminal durable commit is already authoritative. Iterator
-            // cleanup cannot convert it back into a failed drive.
-          }
           return {
             boundary: cloned as DriveTurnResult["boundary"],
             eventsObserved,
@@ -1425,22 +1412,23 @@ export class SessionHost {
       // abortTurn is an execution interrupt. Session state remains the durable
       // abort/failure authority even if the isolate cannot respond.
       await this.#abortBestEffort(abortTurn, options);
-      if (!iteratorClosed && iterator !== undefined) {
-        try {
-          const returnIterator = iterator.return;
-          if (typeof returnIterator === "function") {
-            void Promise.resolve(returnIterator.call(iterator)).catch(() => undefined);
-          }
-        } catch {
-          // Cleanup is best-effort and cannot block or replace the failure.
-        }
-      }
       if (error instanceof SessionHostError) {
         throw error;
       }
       throw new SessionHostError("INVALID_AGENT_EVENT", "AgentEngine event handling failed", {
         cause: error,
       });
+    } finally {
+      if (iterator !== undefined) {
+        try {
+          const returnIterator = iterator.return;
+          if (typeof returnIterator === "function") {
+            void Promise.resolve(returnIterator.call(iterator)).catch(() => undefined);
+          }
+        } catch {
+          // Cleanup cannot block or replace either a committed result or a failure.
+        }
+      }
     }
   }
 }

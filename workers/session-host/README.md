@@ -11,7 +11,8 @@ implementation is `src/index.ts`.
   - a `WorkerLoader`, the dynamic Worker loader;
   - a `RuntimeVerifier`;
   - exactly seven broker bindings: `STATE`, `WORKSPACE`, `MODEL`, `MCP`,
-    `EXECUTOR`, `ARTIFACTS` and `EVENTS`.
+    `EXECUTOR`, `ARTIFACTS` and `EVENTS`. The host retains the validated
+    stubs even if the caller later reassigns fields in its binding map.
 
   Optional `limits` bound module counts and sizes, authority, event and
   checkpoint payload sizes, and how long the host waits for the engine's next
@@ -29,7 +30,11 @@ implementation is `src/index.ts`.
   a `DurableEventCommitter`, and ephemeral events go to an
   `EphemeralEventSink`. A turn is admitted once per session and turn ID (the
   checkpoint's `sessionId` and `turnId`) across all engines of the host, so a
-  second engine object cannot drive the same turn concurrently.
+  second engine object cannot drive the same turn concurrently. The host
+  checks explicit turn and session identities before committing a checkpoint.
+  Each pull counts toward `maximumEvents`, including dropped deltas. If the
+  last allowed event is a checkpoint or delta, the host stops with
+  `EVENT_BUDGET_EXCEEDED` before another pull can start a new step.
   A delivery that outlives `maximumEphemeralDeliveryMs` pauses
   the sink: later deltas are dropped rather than queued, and delivery resumes
   once the late delivery settles. A failed delivery stops the sink for the

@@ -202,6 +202,19 @@ describe("LowLevelPiAgentEngine SessionHost adapter", () => {
     });
   });
 
+  it("does not start another engine step after the last allowed checkpoint", async () => {
+    const advance = vi.fn(async () => ({ kind: "checkpoint_only" as const, state: null }));
+    const engine = new LowLevelPiAgentEngine(identity("session_pull_budget"), () => ({ advance }));
+    const checkpoint = await genesis(engine);
+    const commit = vi.fn(async () => undefined);
+    await expect(makeHost().startTurn(new LowLevelPiSessionHostAdapter(engine), {
+      turnId: checkpoint.turnId, authority: authorityBytes(), checkpoint,
+      maximumEvents: 1, ephemeralSink: { emit: async () => undefined }, committer: { commit },
+    })).rejects.toMatchObject({ code: "EVENT_BUDGET_EXCEEDED" });
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(advance).toHaveBeenCalledTimes(1);
+  });
+
   it("does not execute past a checkpoint-only boundary before its commit is acknowledged", async () => {
     let advances = 0;
     const factory: AgentCoreFactory = () => ({
