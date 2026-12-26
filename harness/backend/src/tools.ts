@@ -94,6 +94,9 @@ export async function executeTool(
   args: Readonly<Record<string, unknown>>,
   context: ToolContext,
 ): Promise<ToolExecution> {
+  if (context.signal.aborted) {
+    return { text: "tool execution cancelled before dispatch", isError: true };
+  }
   const tool = findTool(tools, name);
   if (tool === undefined) {
     return { text: `unknown tool: ${name}`, isError: true };

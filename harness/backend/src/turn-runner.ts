@@ -72,19 +72,19 @@ export function summarizeCheckpoint(checkpoint: AgentCheckpoint): CheckpointSumm
 export async function runTurn(session: Session, turn: TurnRecord, runtime: TurnRuntime): Promise<void> {
   const { turnId } = turn;
   const signal = turn.controller.signal;
-  const engine = new LowLevelPiAgentEngine(runtime.identity(session.id), runtime.factory);
-  // The engine insists on a plain Uint8Array (a Node Buffer is rejected).
-  const authority = createOpaqueTurnAuthority(getRandomValues(new Uint8Array(32)));
-  const onAbort = (): void => {
-    engine.abortTurn(turnId).catch(() => undefined);
-  };
-  signal.addEventListener("abort", onAbort, { once: true });
-
+  let onAbort: (() => void) | undefined;
   let checkpoint: AgentCheckpoint | null = null;
   let settlement: EngineSettlement | undefined;
   let steps = 0;
   const budget = { toolCalls: 0 };
   try {
+    const engine = new LowLevelPiAgentEngine(runtime.identity(session.id), runtime.factory);
+    // The engine insists on a plain Uint8Array (a Node Buffer is rejected).
+    const authority = createOpaqueTurnAuthority(getRandomValues(new Uint8Array(32)));
+    onAbort = () => {
+      engine.abortTurn(turnId).catch(() => undefined);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
     checkpoint = await engine.createGenesisCheckpoint({
       turnId,
       input: { prompt: turn.prompt, timestamp: Date.now() },
@@ -113,6 +113,8 @@ export async function runTurn(session: Session, turn: TurnRecord, runtime: TurnR
       });
       checkpoint = step.checkpoint;
       settlement = undefined;
+      // Cancellation may have raced the engine's final checkpoint write.
+      signal.throwIfAborted();
 
       switch (step.kind) {
         case "checkpoint":
@@ -173,6 +175,40 @@ export async function runTurn(session: Session, turn: TurnRecord, runtime: TurnR
       steps,
     );
   } finally {
+    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/** A provider can keep streaming or even hang after receiving an abort signal.
+ * Stop waiting for its answer and close its callbacks before releasing the turn. */
+async function completeModel(
+  session: Session,
+  turn: TurnRecord,
+  provider: ModelProvider,
+  context: Context,
+  requestDigest: string,
+): Promise<AssistantMessage> {
+  const signal = turn.controller.signal;
+  signal.throwIfAborted();
+  const cancelled = Promise.withResolvers<never>();
+  const onAbort = (): void => cancelled.reject(signal.reason);
+  let streaming = true;
+  const emit = (type: string, text: string): void => {
+    if (streaming && !signal.aborted) session.emit(type, turn.turnId, { requestDigest, text });
+  };
+  try {
+    const completion = provider.complete({
+      context,
+      signal,
+      onDelta: (text) => emit("model.delta", text),
+      onThinking: (text) => emit("model.thinking", text),
+    });
+    // The provider may have emitted a delta synchronously and triggered abort.
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    return await Promise.race([cancelled.promise, completion]);
+  } finally {
+    streaming = false;
     signal.removeEventListener("abort", onAbort);
   }
 }
@@ -214,16 +250,8 @@ async function dispatchEffect(
       historyInjected: injected,
     });
     try {
-      const message = await runtime.provider.complete({
-        context,
-        signal,
-        onDelta: (text) => {
-          session.emit("model.delta", turnId, { requestDigest: request.requestDigest, text });
-        },
-        onThinking: (text) => {
-          session.emit("model.thinking", turnId, { requestDigest: request.requestDigest, text });
-        },
-      });
+      const message = await completeModel(session, turn, runtime.provider, context, request.requestDigest);
+      signal.throwIfAborted();
       const result = encodePiAgentCoreModelSettlement(message);
       session.commit("model.settled", turnId, {
         ...base,
