@@ -163,7 +163,13 @@ func (runner *Runner) Run(ctx context.Context, lease Lease, run func(context.Con
 	if runner == nil || runner.running == nil || ctx == nil || run == nil || lease.TurnID.Kind() != identity.Turn || lease.ExpiresAt.IsZero() {
 		return ErrInvalidRequest
 	}
-	if !runner.clock.Now().Before(lease.ExpiresAt) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Take the only wall-clock sample at admission. A clock correction
+	// before the renewal goroutine starts must not extend this lease.
+	start, wallStart := runner.clock.Monotonic(), runner.clock.Now()
+	if !wallStart.Before(lease.ExpiresAt) {
 		return fmt.Errorf("%w: %w", ErrLeaseLost, broker.ErrLeaseExpired)
 	}
 	nonce, err := newNonce()
@@ -187,11 +193,17 @@ func (runner *Runner) Run(ctx context.Context, lease Lease, run func(context.Con
 		close(turn.done)
 	}()
 
+	if cause := context.Cause(turnCtx); cause != nil {
+		return cause
+	}
+	if runner.clock.Monotonic()-start >= lease.ExpiresAt.Sub(wallStart) {
+		return fmt.Errorf("%w: %w", ErrLeaseLost, broker.ErrLeaseExpired)
+	}
 	keepCtx, stopKeeping := context.WithCancel(turnCtx)
 	kept := make(chan struct{})
 	go func() {
 		defer close(kept)
-		runner.keep(keepCtx, lease, nonce, cancel)
+		runner.keep(keepCtx, lease, nonce, cancel, wallStart, start)
 	}()
 	runErr := run(turnCtx)
 	stopKeeping()
@@ -240,14 +252,26 @@ type renewalResult struct {
 // the turn. Every renewal then moves that local expiry by exactly as much as
 // the owner moved its own, so a later step of the host wall clock neither
 // delays a renewal past the owner's expiry nor ends a live lease early.
-func (runner *Runner) keep(ctx context.Context, lease Lease, nonce string, lost context.CancelCauseFunc) {
-	wallStart, start := runner.clock.Now(), runner.clock.Monotonic()
+func (runner *Runner) keep(ctx context.Context, lease Lease, nonce string, lost context.CancelCauseFunc, wallStart time.Time, start time.Duration) {
 	ownerExpiresAt := lease.ExpiresAt
-	// expiry is the lease expiry as a reading of the monotonic clock.
-	expiry := start + ownerExpiresAt.Sub(wallStart)
+	// Measure all offsets from admission, including time spent scheduling keep.
+	expiry := ownerExpiresAt.Sub(wallStart)
+	elapsed := func() time.Duration { return runner.clock.Monotonic() - start }
 	var wallClockDeadline time.Time
-	expiryTimer := runner.clock.NewTimer(expiry - start)
-	renew := runner.clock.NewTimer(runner.renewDelayFor(expiry - start))
+	expire := func() {
+		reason := broker.ErrLeaseExpired
+		if !wallClockDeadline.IsZero() && !ownerExpiresAt.Before(wallClockDeadline) {
+			reason = ErrWallClockExceeded
+		}
+		lost(fmt.Errorf("%w: %w", ErrLeaseLost, reason))
+	}
+	remaining := expiry - elapsed()
+	if remaining <= 0 {
+		expire()
+		return
+	}
+	expiryTimer := runner.clock.NewTimer(remaining)
+	renew := runner.clock.NewTimer(runner.renewDelayFor(remaining))
 	results := make(chan renewalResult, 1)
 	inFlight := false
 	// The renewal call in flight, bounded by its own timeout.
@@ -278,14 +302,18 @@ func (runner *Runner) keep(ctx context.Context, lease Lease, nonce string, lost 
 		case <-ctx.Done():
 			return
 		case <-expiryTimer.C():
-			reason := broker.ErrLeaseExpired
-			if !wallClockDeadline.IsZero() && !ownerExpiresAt.Before(wallClockDeadline) {
-				reason = ErrWallClockExceeded
-			}
-			lost(fmt.Errorf("%w: %w", ErrLeaseLost, reason))
+			expire()
 			return
 		case <-renewC:
 			renew = nil
+			if ctx.Err() != nil {
+				return
+			}
+			now := elapsed()
+			if now >= expiry {
+				expire()
+				return
+			}
 			if pending == nil {
 				sequence++
 				pending = &stateappbroker.RenewTurnLeaseCommand{
@@ -293,7 +321,7 @@ func (runner *Runner) keep(ctx context.Context, lease Lease, nonce string, lost 
 					OperationKey: "turn-lease-renew:" + nonce + ":" + strconv.FormatUint(sequence, 10),
 					// The wall clock as read at the start of the turn plus the
 					// time since: consistent with the lease placement above.
-					Now: wallStart.Add(runner.clock.Monotonic() - start).Truncate(time.Millisecond),
+					Now: wallStart.Add(now).Truncate(time.Millisecond),
 				}
 			}
 			command := *pending
@@ -316,7 +344,13 @@ func (runner *Runner) keep(ctx context.Context, lease Lease, nonce string, lost 
 			if ctx.Err() != nil {
 				return
 			}
-			now := runner.clock.Monotonic()
+			now := elapsed()
+			// select may deliver a reply before an already due expiry timer.
+			// A late acknowledgement cannot restore continuous ownership.
+			if now >= expiry {
+				expire()
+				return
+			}
 			if result.err != nil {
 				if !callTimedOut && !retryableRenewal(result.err) {
 					lost(fmt.Errorf("%w: %w", ErrLeaseLost, result.err))
@@ -331,22 +365,20 @@ func (runner *Runner) keep(ctx context.Context, lease Lease, nonce string, lost 
 			}
 			pending = nil
 			renewal := result.renewal
-			if renewal.TurnID != lease.TurnID || renewal.Generations != lease.Generations || renewal.LeaseExpiresAt.After(renewal.WallClockDeadline) {
+			if !renewal.Durable || renewal.EventSequence == 0 || renewal.TurnID != lease.TurnID ||
+				renewal.Generations != lease.Generations || renewal.LeaseExpiresAt.IsZero() ||
+				renewal.LeaseExpiresAt.After(renewal.WallClockDeadline) || renewal.WallClockDeadline.Before(ownerExpiresAt) ||
+				(!wallClockDeadline.IsZero() && !renewal.WallClockDeadline.Equal(wallClockDeadline)) {
 				lost(fmt.Errorf("%w: %w", ErrLeaseLost, broker.ErrFenceMismatch))
 				return
 			}
 			wallClockDeadline = renewal.WallClockDeadline
 			// The owner never shortens a lease; an older receipt cannot either.
-			if extension := renewal.LeaseExpiresAt.Sub(ownerExpiresAt); extension > 0 {
+			if renewal.LeaseExpiresAt.After(ownerExpiresAt) {
 				ownerExpiresAt = renewal.LeaseExpiresAt
-				expiry += extension
+				expiry = ownerExpiresAt.Sub(wallStart)
 				expiryTimer.Stop()
 				expiryTimer = runner.clock.NewTimer(expiry - now)
-			}
-			if expiry <= now {
-				// The receipt leaves no live lease to execute under.
-				lost(fmt.Errorf("%w: %w", ErrLeaseLost, broker.ErrFenceMismatch))
-				return
 			}
 			// A lease at its wall-clock deadline cannot be extended; the expiry
 			// timer ends the turn there.
