@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { build } from "esbuild";
+import { bundleWorker } from "./bundle-worker.ts";
 import { digestBytes, digestStructuredValue, encodeCanonicalCbor, type AgentCheckpoint, type Digest, type NormalizedValue } from "@circulusd/protocol-types";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -22,10 +22,7 @@ import { CONFIGURATION, environment, request, REVISION, SCOPE } from "./genesis-
 
 let bundledCore: Uint8Array;
 beforeAll(async () => {
-  const result = await build({ entryPoints: [new URL("../src/execution-entrypoint.ts", import.meta.url).pathname],
-    bundle: true, platform: "browser", format: "esm", target: "es2022", write: false,
-    external: ["cloudflare:sockets"], logLevel: "silent" });
-  bundledCore = result.outputFiles[0]!.contents;
+  bundledCore = await bundleWorker("execution");
 });
 async function runtime(): Promise<PiExecutionRuntimeDefinition> {
   const entry = new TextEncoder().encode(PI_EXECUTION_ENTRY_SOURCE), core = new Uint8Array(bundledCore);

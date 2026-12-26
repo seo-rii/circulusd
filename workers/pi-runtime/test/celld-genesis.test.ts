@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { build } from "esbuild";
+import { bundleWorker } from "./bundle-worker.ts";
 import { digestBytes } from "@circulusd/protocol-types";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -12,9 +12,7 @@ import { CONFIGURATION, REVISION, SCOPE, request, assertColdFirstBoundary } from
 
 let coreBundle: Uint8Array;
 beforeAll(async () => {
-  const built = await build({ entryPoints: [new URL("../src/genesis-entrypoint.ts", import.meta.url).pathname],
-    bundle: true, platform: "browser", format: "esm", target: "es2022", write: false, external: ["cloudflare:sockets"], logLevel: "silent" });
-  coreBundle = built.outputFiles[0]!.contents;
+  coreBundle = await bundleWorker("genesis");
 });
 
 async function runtime(): Promise<PiGenesisRuntimeDefinition> {

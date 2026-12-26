@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { build } from "esbuild";
+import { bundleWorker } from "./bundle-worker.ts";
 import {
   parseAgentCheckpoint, type AgentCheckpoint, type EffectIntent, type NormalizedValue,
 } from "@circulusd/protocol-types";
@@ -24,7 +24,7 @@ beforeAll(async () => {
   // Actual-Pi cases execute the pinned bundled core; explicit bounded-core
   // fixtures exercise delta/checkpoint paths. The primitive RPC transport is
   // local, and these tests create no celld/native qualification.
-  const built = await build({ stdin: { resolveDir: new URL("../src/", import.meta.url).pathname,
+  const built = await bundleWorker({
     contents: `import { PiExecutionEndpoint } from "./execution-endpoint.ts";
 import { LowLevelPiAgentEngine, createPiAgentCoreFactory } from "./index.ts";
 import { LowLevelPiSessionHostAdapter } from "./session-host-adapter.ts";
@@ -54,9 +54,8 @@ export function createCheckpointFixture(binding) {
     return {kind:"tool_requests", state:{phase:"waiting-tool"}, requests:[{service:"external-tool",
       operation:"lookup", replayPolicy:"safe", payload:{}}]};
   }}))};
-}` }, bundle: true, platform: "browser", format: "esm", target: "es2022", write: false,
-    external: ["cloudflare:sockets"], logLevel: "silent" });
-  remote = await import(/* @vite-ignore */ `data:text/javascript;base64,${Buffer.from(built.outputFiles[0]!.contents).toString("base64")}`) as BundledExecution;
+}` });
+  remote = await import(/* @vite-ignore */ `data:text/javascript;base64,${Buffer.from(built).toString("base64")}`) as BundledExecution;
 });
 
 const binding: PiExecutionBinding = { scope: { ...SCOPE }, runtimeRevisionDigest: REVISION,
