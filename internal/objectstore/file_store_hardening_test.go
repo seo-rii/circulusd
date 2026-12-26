@@ -279,9 +279,68 @@ func TestFileStoreAcceptsPrefixKeyAfterLongerKeysAreDeleted(t *testing.T) {
 	}
 }
 
+// A shorter key must not prune the directories of a writer under another
+// FileStore instance. Siblings only share ancestors and can still proceed.
+func TestFileStorePrefixLocksAcrossInstances(t *testing.T) {
+	t.Parallel()
+	first := newTestFileStore(t)
+	defer first.Close()
+	second, err := NewFileStore(first.root.Name(), FileStoreOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err = first.withKeyLock(ctx, BucketCelldState, "p/q/r", func() error {
+		for _, key := range []string{"p", "p/q", "p/q/r/s"} {
+			wait, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+			_, err := second.PutIfAbsent(wait, BucketCelldState, key, []byte("blocked"))
+			stop()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("PutIfAbsent(%q) while p/q/r is locked = %v, want deadline exceeded", key, err)
+			}
+		}
+		_, err := second.PutIfAbsent(ctx, BucketCelldState, "p/q/s", []byte("sibling"))
+		return err
+	})
+	if err != nil {
+		t.Fatalf("sibling write blocked: %v", err)
+	}
+	if _, err := second.PutIfAbsent(ctx, BucketCelldState, "p/q/r/s", []byte("unblocked")); err != nil {
+		t.Fatalf("write after lock release: %v", err)
+	}
+}
+
+func TestFileStoreCollidingPrefixAndKeyUseOneExclusiveLock(t *testing.T) {
+	t.Parallel()
+	store := newTestFileStore(t)
+	defer store.Close()
+	const key = "p/134"
+	if keyStripe(BucketCelldState, "p") != keyStripe(BucketCelldState, key) {
+		t.Fatal("test requires the key and its prefix to share a stripe")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := store.withKeyLock(ctx, BucketCelldState, key, func() error {
+		// A sibling needs the colliding stripe shared. It would proceed if
+		// the prefix's shared lock had overridden the key's exclusive lock.
+		wait, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer stop()
+		_, err := store.PutIfAbsent(wait, BucketCelldState, "p/a", []byte("blocked"))
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("sibling write with colliding stripe held = %v, want deadline exceeded", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("failed to acquire colliding stripe once: %v", err)
+	}
+}
+
 // TestFileStoreConcurrentPrefixAndLongerCreatesKeepOneLayout races creates of
-// a key and of a longer key under a directory that deletes left empty. The two
-// take different lock stripes; exactly one may be stored each round.
+// a key and of a longer key under a directory that deletes left empty. Exactly
+// one may be stored each round.
 func TestFileStoreConcurrentPrefixAndLongerCreatesKeepOneLayout(t *testing.T) {
 	t.Parallel()
 	store := newTestFileStore(t)

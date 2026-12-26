@@ -37,10 +37,10 @@ var errKeyPathConflict = fmt.Errorf("%w: key and a stored key are path prefixes 
 // renamed or replaced by a symlink, and it refuses any component symlink that
 // would escape the root — neither guarantee holds for a captured path string.
 // Conditional mutations share 256 stable lock files across all instances using
-// this root. A hash collision only serializes unrelated keys; lock inodes are
-// never removed while another process may still hold them. Stop all instances
-// using the former per-key lock scheme before upgrading a shared store. Legacy
-// lock files are preserved and may be removed only while the store is offline.
+// this root. Writers share locks on path prefixes and exclusively lock the
+// key itself. A hash collision only serializes unrelated keys. Stop instances
+// using the former leaf-only or per-key locks before upgrading a shared store.
+// Lock files may be removed only while the store is offline.
 type FileStore struct {
 	root               *os.Root
 	maximumObjectBytes int64
@@ -249,21 +249,49 @@ func (store *FileStore) objectRelPath(bucket Bucket, key string) (string, error)
 	return string(bucket) + "/" + key, nil
 }
 
+type lockMode uint8
+
+const (
+	lockUnused lockMode = iota
+	lockShared
+	lockExclusive
+)
+
+func keyStripe(bucket Bucket, key string) byte {
+	digest := sha256.Sum256([]byte(string(bucket) + "\x00" + key))
+	return digest[0]
+}
+
 func (store *FileStore) withKeyLock(ctx context.Context, bucket Bucket, key string, operation func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	lockDigest := sha256.Sum256([]byte(string(bucket) + "\x00" + key))
-	lockPath := lockDirectory + "/stripe-" + hex.EncodeToString(lockDigest[:1]) + ".lock"
-	file, err := store.root.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return fmt.Errorf("open object lock: %w", err)
+	// A writer of "p" may prune an empty subtree before publishing. Hold
+	// "p" shared throughout a write to "p/q", including its directory sync.
+	// Deduplicate before locking (exclusive wins on a collision) and acquire
+	// in stripe order so two paths cannot wait on each other in reverse order.
+	var stripes [256]lockMode
+	for i := range key {
+		if key[i] == '/' {
+			stripes[keyStripe(bucket, key[:i])] = lockShared
+		}
 	}
-	defer file.Close()
-	if err := acquireExclusiveLock(ctx, file); err != nil {
-		return err
+	stripes[keyStripe(bucket, key)] = lockExclusive
+	for index, mode := range stripes {
+		if mode == lockUnused {
+			continue
+		}
+		lockPath := fmt.Sprintf("%s/stripe-%02x.lock", lockDirectory, index)
+		file, err := store.root.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return fmt.Errorf("open object lock: %w", err)
+		}
+		defer file.Close()
+		if err := acquireLock(ctx, file, mode); err != nil {
+			return err
+		}
+		defer releaseLock(file)
 	}
-	defer releaseExclusiveLock(file)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -275,18 +303,6 @@ func (store *FileStore) withKeyLock(ctx context.Context, bucket Bucket, key stri
 // yields ErrUnsafePath). It walks one component at a time so a component symlink is
 // observed as a symlink rather than silently traversed.
 func (store *FileStore) ensureParentDirectories(relativeParent string) error {
-	// A conditional create of a shorter key removes empty directories under
-	// another lock stripe, so a component seen a moment ago can vanish or turn
-	// into an object. Walking again either recreates it or reports the conflict.
-	for attempt := 0; ; attempt++ {
-		err := store.ensureParentDirectoriesOnce(relativeParent)
-		if err == nil || attempt == 2 || (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)) {
-			return err
-		}
-	}
-}
-
-func (store *FileStore) ensureParentDirectoriesOnce(relativeParent string) error {
 	current := ""
 	for _, component := range strings.Split(relativeParent, "/") {
 		if component == "." || component == "" {
@@ -468,21 +484,11 @@ func (store *FileStore) validateExistingParents(relativeParent string) error {
 
 func (store *FileStore) writeAtomic(objectPath string, data []byte) error {
 	parent := path.Dir(objectPath)
-	var file *os.File
-	var temporary string
-	for attempt := 0; ; attempt++ {
-		if err := store.ensureParentDirectories(parent); err != nil {
-			return err
-		}
-		var err error
-		file, temporary, err = store.createTemporary(parent)
-		if err == nil {
-			break
-		}
-		// The parent can likewise vanish between the two steps.
-		if attempt == 2 || (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)) {
-			return err
-		}
+	// PutIfAbsent created the parents or CompareAndSwap found an existing
+	// object. The prefix locks keep all parents in place through publication.
+	file, temporary, err := store.createTemporary(parent)
+	if err != nil {
+		return err
 	}
 	removeTemporary := true
 	defer func() {
@@ -506,11 +512,6 @@ func (store *FileStore) writeAtomic(objectPath string, data []byte) error {
 		return fmt.Errorf("close object temporary: %w", err)
 	}
 	if err := store.root.Rename(temporary, objectPath); err != nil {
-		// A create of a longer key takes another lock stripe and can make the
-		// target a directory after the caller inspected it.
-		if information, statErr := store.root.Lstat(objectPath); statErr == nil && information.IsDir() {
-			return errKeyPathConflict
-		}
 		return fmt.Errorf("publish object: %w", err)
 	}
 	removeTemporary = false

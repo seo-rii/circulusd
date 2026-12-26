@@ -11,18 +11,19 @@ import (
 	"time"
 )
 
-// acquireExclusiveLock takes an exclusive advisory lock on file while honoring
-// the caller's context. flock(2) blocks on a conflicting lock unless LOCK_NB is
-// set, so a blocking LOCK_EX would ignore ctx for the entire wait — a request
-// deadline could not interrupt a contended key. Instead poll with a
-// non-blocking flock and wait for the lock or ctx between attempts.
-func acquireExclusiveLock(ctx context.Context, file *os.File) error {
+// Poll non-blocking flock so a request deadline can interrupt a wait for
+// either a shared prefix lock or an exclusive key lock.
+func acquireLock(ctx context.Context, file *os.File, mode lockMode) error {
 	const pollInterval = 2 * time.Millisecond
+	operation := syscall.LOCK_EX
+	if mode == lockShared {
+		operation = syscall.LOCK_SH
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := syscall.Flock(int(file.Fd()), operation|syscall.LOCK_NB)
 		if err == nil {
 			return nil
 		}
@@ -37,7 +38,6 @@ func acquireExclusiveLock(ctx context.Context, file *os.File) error {
 	}
 }
 
-// releaseExclusiveLock drops the advisory lock taken by acquireExclusiveLock.
-func releaseExclusiveLock(file *os.File) {
+func releaseLock(file *os.File) {
 	_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 }
