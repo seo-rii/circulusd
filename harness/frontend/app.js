@@ -12,6 +12,8 @@ const ui = {
   prompt: $("prompt"),
   send: $("send"),
   abort: $("abort"),
+  turnStatus: $("turn-status"),
+  retryTurn: $("retry-turn"),
   newSession: $("new-session"),
   sessionStatus: $("session-status"),
   retrySession: $("retry-session"),
@@ -43,7 +45,7 @@ const MAX_LOG_ROWS = 300;
 const EVENT_SOURCE_CLOSED = 2;
 // Waits before reopening a stream the browser gave up on; the last one repeats.
 const STREAM_REOPEN_DELAYS_MS = [1_000, 2_000, 5_000, 10_000];
-const SESSION_SWITCH_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MS = 30_000;
 const THINKING_PREVIEW_CHARS = 160;
 
 const state = {
@@ -53,6 +55,7 @@ const state = {
   source: null,
   activeTurnId: null,
   pendingSubmission: null, // owner of the in-flight turn POST for this view
+  retrySubmission: null, // most recent unconfirmed POST, including its original key
   bubbles: new Map(), // turnId -> assistant bubble record
   userBubbles: new Map(), // turnId -> user bubble element
   pendingUserBubble: null, // optimistic user bubble waiting for its turn.accepted
@@ -60,6 +63,7 @@ const state = {
   eventCount: 0,
   ephemeralCount: 0,
   lastEventId: 0,
+  historyThrough: 0, // events already committed when this session was loaded
 };
 
 async function readJson(response) {
@@ -89,8 +93,23 @@ async function fetchResponse(path, init = {}) {
   return response;
 }
 
-async function api(path, init) {
-  return readJson(await fetchResponse(path, init));
+// Bound both the request and the response body. A stalled POST must not
+// lock the composer, nor a stalled probe prevent a closed stream reopening.
+async function withDeadline(request) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await request(controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("응답 대기 시간이 초과되었습니다.");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function api(path, init) {
+  return withDeadline(async (signal) => readJson(await fetchResponse(path, { ...init, signal })));
 }
 
 function describePython(python) {
@@ -234,10 +253,22 @@ function canSubmit() {
     state.activeTurnId === null && state.pendingSubmission === null;
 }
 
+function updateComposer() {
+  const disabled = !canSubmit();
+  ui.send.disabled = disabled;
+  ui.retryTurn.disabled = disabled;
+}
+
 function setActiveTurn(turnId) {
   state.activeTurnId = turnId;
   ui.abort.disabled = turnId === null;
-  ui.send.disabled = !canSubmit();
+  updateComposer();
+}
+
+function showRetry(submission, message = "") {
+  state.retrySubmission = submission;
+  ui.turnStatus.textContent = message;
+  ui.retryTurn.hidden = submission === null;
 }
 
 function logEvent(event, id) {
@@ -291,19 +322,24 @@ function handleEvent(event, id) {
       }
       break;
     case "turn.accepted": {
-      // The bubble drawn optimistically on submit is adopted here; otherwise
-      // (replayed history after a reload) it is created from the event.
+      // History from the initial GET predates any submission in this view,
+      // even when a previous turn used exactly the same prompt.
+      const historical = id <= state.historyThrough;
       if (!state.userBubbles.has(turnId)) {
-        const pending = state.pendingUserBubble;
-        if (pending !== null && pending.textContent === data.prompt) {
+        // The event can arrive after the POST failed or timed out. Keep
+        // the original user bubble and withdraw the retry in that case.
+        const pending = state.pendingUserBubble ?? state.retrySubmission?.bubble;
+        if (!historical && pending && pending.textContent === data.prompt) {
           state.pendingUserBubble = null;
+          pending.classList.remove("unconfirmed");
+          showRetry(null);
           state.userBubbles.set(turnId, pending);
         } else {
           state.userBubbles.set(turnId, addUserBubble(data.prompt));
         }
       }
       ensureAssistantBubble(turnId);
-      setActiveTurn(turnId);
+      if (!historical) setActiveTurn(turnId);
       break;
     }
     case "model.started": {
@@ -404,7 +440,7 @@ function handleEvent(event, id) {
         ? joinText(bubble.priorText, data.message.text)
         : bubble.body.textContent;
       bubble.meta.textContent = `completed · ${data.steps} engine steps · checkpoint #${data.checkpoint?.sequence} ${shortDigest(data.checkpoint?.payloadDigest)}`;
-      setActiveTurn(null);
+      if (state.activeTurnId === turnId) setActiveTurn(null);
       scrollMessages();
       break;
     }
@@ -417,7 +453,7 @@ function handleEvent(event, id) {
       bubble.element.classList.add("error");
       bubble.body.textContent = `${event.type === "turn.aborted" ? "중단됨" : "실패"}: ${data.error?.code ?? ""} ${data.error?.message ?? ""}`.trim();
       bubble.meta.textContent = `${data.steps} engine steps`;
-      setActiveTurn(null);
+      if (state.activeTurnId === turnId) setActiveTurn(null);
       scrollMessages();
       break;
     }
@@ -457,7 +493,7 @@ function openEvents(sessionId, attempt = 0) {
       if (event.type === "stream.open") opened = true;
       // EventSource retains the last durable cursor for events without id:.
       // The payload identifies ephemeral events without changing that cursor.
-      if (event.id !== null && (!Number.isSafeInteger(event.id) || event.id < 1)) return;
+      if (event.id !== null && (!Number.isSafeInteger(event.id) || event.id <= state.lastEventId)) return;
       handleEvent(event, event.id);
     });
   }
@@ -483,7 +519,7 @@ function openEvents(sessionId, attempt = 0) {
     if (probing || state.source !== source) return;
     probing = true;
     // A successful probe needs only the status, not the full transcript.
-    fetchResponse(`/v1/sessions/${sessionId}`)
+    withDeadline((signal) => fetchResponse(`/v1/sessions/${sessionId}`, { signal }))
       .then(reopenIfClosed)
       .catch((error) => {
         if (state.source !== source || !isCurrentView(sessionId, viewEpoch)) return;
@@ -501,11 +537,12 @@ function isCurrentView(sessionId, viewEpoch) {
   return state.sessionId === sessionId && state.viewEpoch === viewEpoch;
 }
 
-function resetView() {
+function resetView(session) {
   state.bubbles.clear();
   state.userBubbles.clear();
   state.pendingSubmission = null;
   state.pendingUserBubble = null;
+  showRetry(null);
   state.finishedTurns.clear();
   pendingPaint.clear();
   ui.messages.innerHTML = "";
@@ -513,9 +550,14 @@ function resetView() {
   state.eventCount = 0;
   state.ephemeralCount = 0;
   state.lastEventId = 0;
+  state.historyThrough = Number.isSafeInteger(session.lastEventId) ? session.lastEventId : 0;
   ui.eventCount.textContent = "0";
   ui.lastId.textContent = "0";
-  setActiveTurn(null);
+  setActiveTurn(validId(session.activeTurnId) ? session.activeTurnId : null);
+}
+
+function validId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value);
 }
 
 function sessionMissing(error) {
@@ -537,7 +579,7 @@ function showSessionRequest(request, message = "") {
   ui.sessionStatus.className = failed ? "session-error" : "muted";
   ui.currentSession.hidden = !failed || !state.sessionId || isSessionSelected();
   if (!ui.currentSession.hidden) ui.currentSession.href = `#${state.sessionId}`;
-  ui.send.disabled = !canSubmit();
+  updateComposer();
 }
 
 // The latest navigation owns its response. Keep the displayed session's
@@ -546,17 +588,13 @@ async function switchSession(wanted) {
   const request = { wanted, hash: location.hash, pending: true };
   const current = () => state.sessionRequest === request && location.hash === request.hash;
   showSessionRequest(request, wanted ? "세션을 불러오는 중…" : "새 세션을 만드는 중…");
-  // Keep the deadline active while api() reads the response body too.
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), SESSION_SWITCH_TIMEOUT_MS);
-  const { signal } = controller;
   let session;
   try {
     session = wanted
-      ? await api(`/v1/sessions/${encodeURIComponent(wanted)}`, { signal })
-      : await api("/v1/sessions", { method: "POST", body: "{}", signal });
+      ? await api(`/v1/sessions/${encodeURIComponent(wanted)}`)
+      : await api("/v1/sessions", { method: "POST", body: "{}" });
     if (!current()) return;
-    if (typeof session?.sessionId !== "string" || !/^[A-Za-z0-9_-]+$/.test(session.sessionId) ||
+    if (!validId(session?.sessionId) ||
         (wanted && session.sessionId !== wanted) || typeof session.runtimeRevisionDigest !== "string") {
       throw new Error("올바른 세션 정보가 없습니다.");
     }
@@ -565,16 +603,13 @@ async function switchSession(wanted) {
     if (wanted && sessionMissing(error)) return newSession();
     request.pending = false;
     const action = wanted ? "세션을 불러오지 못했습니다." : "새 세션을 만들지 못했습니다.";
-    const reason = signal.aborted ? "응답 대기 시간이 초과되었습니다." : error.message;
-    showSessionRequest(request, `${action} ${reason}`);
+    showSessionRequest(request, `${action} ${error.message}`);
     return;
-  } finally {
-    clearTimeout(timer);
   }
 
   state.viewEpoch += 1;
   state.sessionId = session.sessionId;
-  resetView();
+  resetView(session);
   ui.sessionId.textContent = session.sessionId;
   ui.revision.textContent = session.runtimeRevisionDigest;
   ui.revision.title = session.runtimeRevisionDigest;
@@ -594,24 +629,37 @@ function resumeOrCreate() {
 async function submitPrompt() {
   const prompt = ui.prompt.value.trim();
   if (prompt === "" || !canSubmit()) return;
+  // Typing the same prompt again also retries the unconfirmed request.
+  const submission = state.retrySubmission?.prompt === prompt
+    ? state.retrySubmission
+    : { prompt, key: crypto.randomUUID(), bubble: addUserBubble(prompt) };
+  ui.prompt.value = "";
+  return postTurn(submission);
+}
+
+async function postTurn(submission) {
   const sessionId = state.sessionId;
   const viewEpoch = state.viewEpoch;
-  const submission = {};
+  const { prompt, key, bubble } = submission;
   state.pendingSubmission = submission;
-  ui.prompt.value = "";
-  ui.send.disabled = true;
-  // Drawn once here; turn.accepted adopts this element instead of adding a second one.
-  const userBubble = addUserBubble(prompt);
-  state.pendingUserBubble = userBubble;
+  state.pendingUserBubble = bubble;
+  bubble.classList.remove("unconfirmed");
+  showRetry(null);
+  updateComposer();
   try {
     const accepted = await api(`/v1/sessions/${sessionId}/turns`, {
       method: "POST",
-      headers: { "idempotency-key": crypto.randomUUID() },
+      headers: { "idempotency-key": key },
       body: JSON.stringify({ messages: [{ role: "user", content: prompt }] }),
     });
     if (!isCurrentView(sessionId, viewEpoch)) return;
-    if (state.pendingUserBubble === userBubble) {
-      state.userBubbles.set(accepted.turnId, userBubble);
+    if (!validId(accepted?.turnId) ||
+        (accepted.status !== undefined && accepted.status !== "accepted") ||
+        (accepted.sessionId !== undefined && accepted.sessionId !== sessionId)) {
+      throw new Error("올바른 턴 정보가 없습니다.");
+    }
+    if (state.pendingUserBubble === bubble) {
+      state.userBubbles.set(accepted.turnId, bubble);
       state.pendingUserBubble = null;
     }
     ensureAssistantBubble(accepted.turnId);
@@ -620,18 +668,17 @@ async function submitPrompt() {
     if (!state.finishedTurns.has(accepted.turnId)) setActiveTurn(accepted.turnId);
   } catch (error) {
     if (!isCurrentView(sessionId, viewEpoch)) return;
-    if (state.pendingUserBubble === userBubble) state.pendingUserBubble = null;
-    const element = document.createElement("div");
-    element.className = "bubble assistant error";
-    element.textContent = `turn 제출 실패: ${error.message}`;
-    ui.messages.append(element);
+    // SSE acceptance is authoritative even if the HTTP response was lost.
+    if (state.pendingUserBubble === bubble) {
+      state.pendingUserBubble = null;
+      bubble.classList.add("unconfirmed");
+      showRetry(submission, `전송을 확인하지 못했습니다. ${error.message}`);
+    }
     if (sessionMissing(error)) await replaceMissingSession();
   } finally {
     if (isCurrentView(sessionId, viewEpoch) && state.pendingSubmission === submission) {
       state.pendingSubmission = null;
-      // SSE may have already accepted or completed this turn while the POST
-      // was pending. Preserve its current state when releasing the POST lock.
-      setActiveTurn(state.activeTurnId);
+      updateComposer();
     }
   }
 }
@@ -660,6 +707,9 @@ ui.prompt.addEventListener("keydown", (event) => {
   }
 });
 ui.abort.addEventListener("click", () => void abortTurn());
+ui.retryTurn.addEventListener("click", () => {
+  if (state.retrySubmission && canSubmit()) void postTurn(state.retrySubmission);
+});
 // Browser back/forward (or a pasted #session) switches sessions.
 window.addEventListener("hashchange", () => {
   if (state.sessionRequest?.hash === location.hash) return;

@@ -3,6 +3,9 @@ import { test } from "node:test";
 
 import { frontend } from "./support/frontend.mjs";
 
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const retry = (app) => app.ui.retryTurn.listeners.get("click")();
+
 function event(app, type, turnId, data, id) {
   app.streams.at(-1).emit({ id, type, sessionId: app.state.sessionId, turnId, at: Date.now(), data }, String(id));
 }
@@ -70,12 +73,140 @@ test("a failed POST after SSE acceptance preserves the active turn and Abort con
   event(app, "turn.accepted", "turn_first", { prompt: "first prompt" }, 1);
   app.respond(request, { error: { message: "response failed" } }, 500);
   await submission;
+  assert.equal(app.ui.retryTurn.hidden, true);
+  assert.equal(app.ui.turnStatus.textContent, "");
+  assert.doesNotMatch(app.ui.messages.textContent, /response failed/);
   assert.equal(app.state.userBubbles.get("turn_first"), bubble);
   assert.equal(app.state.activeTurnId, "turn_first");
   assert.equal(app.ui.abort.disabled, false);
   assert.equal(app.ui.send.disabled, true);
   event(app, "turn.completed", "turn_first", { message: { text: "done" }, steps: 1 }, 2);
   assert.equal(app.ui.send.disabled, false);
+});
+
+test("a stalled acceptance body releases Send and allows a same-key retry without losing the next draft", async () => {
+  const app = frontend();
+  await app.create("A");
+  const submission = app.submit("hello");
+  const first = app.requests.shift();
+  const bubble = app.state.pendingUserBubble;
+  const { signal } = first.init;
+  first.resolve({
+    ok: true,
+    status: 202,
+    text: () => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+  });
+  await settle();
+  app.ui.prompt.value = "my next draft";
+  assert.deepEqual(app.timers.map(({ delay }) => delay), [30_000]);
+  app.timers.shift().run();
+  await submission;
+  assert.equal(signal.aborted, true);
+  assert.equal(app.requests.length, 0, "never replay automatically");
+  assert.equal(app.ui.send.disabled, false);
+  assert.equal(app.ui.retryTurn.hidden, false);
+  assert.match(app.ui.turnStatus.textContent, /시간/);
+
+  retry(app);
+  retry(app);
+  assert.equal(app.requests.length, 1);
+  const replay = app.requests.shift();
+  assert.equal(replay.url, first.url);
+  assert.ok(first.init.headers["idempotency-key"]);
+  assert.equal(replay.init.headers["idempotency-key"], first.init.headers["idempotency-key"]);
+  assert.equal(replay.init.body, first.init.body);
+  assert.equal(app.ui.send.disabled, true);
+  event(app, "turn.accepted", "turn_A", { prompt: "hello" }, 1);
+  event(app, "turn.completed", "turn_A", { message: { text: "ok" } }, 2);
+  app.respond(replay, { sessionId: "A", turnId: "turn_A", replayed: true }, 202);
+  await settle();
+  assert.equal(app.ui.prompt.value, "my next draft");
+  assert.equal(app.state.userBubbles.get("turn_A"), bubble);
+  assert.equal(app.ui.messages.children.length, 2);
+  assert.equal(app.ui.retryTurn.hidden, true);
+  assert.equal(app.ui.send.disabled, false);
+  assert.equal(app.timers.length, 0);
+});
+
+test("late SSE acceptance withdraws the retry and adopts the unconfirmed bubble", async () => {
+  const app = frontend();
+  await app.create("A");
+  const submission = app.submit("hello");
+  const bubble = app.state.pendingUserBubble;
+  app.requests.shift().reject(new TypeError("offline"));
+  await submission;
+  assert.equal(app.ui.retryTurn.hidden, false);
+  event(app, "turn.accepted", "turn_A", { prompt: "hello" }, 1);
+  assert.equal(app.state.userBubbles.get("turn_A"), bubble);
+  assert.equal(app.ui.messages.children.length, 2);
+  assert.equal(app.ui.turnStatus.textContent, "");
+  assert.equal(app.ui.retryTurn.hidden, true);
+  event(app, "turn.completed", "turn_A", {}, 2);
+  retry(app);
+  assert.equal(app.requests.length, 0);
+});
+
+test("a replay of a previous identical prompt cannot adopt the current submission", async () => {
+  const app = frontend();
+  app.location.hash = "#saved";
+  const navigation = app.resumeOrCreate();
+  app.respond(app.requests.shift(), {
+    sessionId: "saved", runtimeRevisionDigest: "sha256:r", lastEventId: 2, activeTurnId: null,
+  });
+  await navigation;
+  const submission = app.submit("same");
+  const bubble = app.state.pendingUserBubble;
+  event(app, "turn.accepted", "old", { prompt: "same" }, 1);
+  assert.notEqual(app.state.userBubbles.get("old"), bubble);
+  assert.equal(app.ui.abort.disabled, true);
+  event(app, "turn.completed", "old", {}, 2);
+  app.requests.shift().reject(new Error("offline"));
+  await submission;
+  assert.equal(app.ui.retryTurn.hidden, false);
+  event(app, "turn.accepted", "current", { prompt: "same" }, 3);
+  assert.equal(app.state.userBubbles.get("current"), bubble);
+  assert.equal(app.ui.retryTurn.hidden, true);
+});
+
+test("bad acceptances never lock the composer or rotate the key for an identical retry", async () => {
+  const app = frontend();
+  await app.create("A");
+  const keys = new Set();
+  for (const body of [null, {}, { turnId: "../bad" }, { sessionId: "B", turnId: "turn_B" }, { status: "failed", turnId: "A" }]) {
+    const submission = app.submit("hello");
+    const request = app.requests.shift();
+    keys.add(request.init.headers["idempotency-key"]);
+    app.respond(request, body, 202);
+    await submission;
+    assert.equal(app.state.activeTurnId, null);
+    assert.equal(app.ui.send.disabled, false);
+    assert.equal(app.ui.retryTurn.hidden, false);
+  }
+  assert.equal(keys.size, 1);
+  assert.equal(app.ui.messages.children.length, 1);
+  const next = app.submit("different");
+  const request = app.requests.shift();
+  assert.equal(keys.has(request.init.headers["idempotency-key"]), false);
+  app.respond(request, { turnId: "turn_new" }, 202);
+  await next;
+  assert.equal(app.state.activeTurnId, "turn_new");
+});
+
+test("a retry cannot cross session navigation or be revived in another view", async () => {
+  const app = frontend();
+  await app.create("A");
+  const submission = app.submit();
+  app.requests.shift().reject(new Error("offline"));
+  await submission;
+  app.navigate("#B");
+  const lookup = app.requests.shift();
+  assert.equal(app.ui.retryTurn.disabled, true);
+  retry(app);
+  app.respond(lookup, { sessionId: "B", runtimeRevisionDigest: "sha256:B" });
+  await settle();
+  assert.equal(app.ui.retryTurn.hidden, true);
+  retry(app);
+  assert.equal(app.requests.length, 0);
 });
 
 test("a rejected pending submission releases the composer for a normal retry", async () => {

@@ -30,6 +30,8 @@ CIRCULUSD_TEST_MODEL=mock CIRCULUSD_TEST_SANDBOX=off corepack pnpm harness:start
 
 [로컬 채팅](http://127.0.0.1:8090/)에 `12*(3+4)`를 입력하면 계산기 도구가 `84`를 반환합니다. 이 예제는 Python을 끄고 내장 mock 모델을 사용합니다. Python을 쓰려면 `CIRCULUSD_TEST_SANDBOX=off`를 빼고 다시 시작하세요.
 
+메시지 전송을 30초 안에 확인하지 못하면 **마지막 메시지 다시 보내기**를 누르세요. 다음 메시지로 작성 중인 내용은 그대로 두고, 같은 프롬프트와 `Idempotency-Key`를 다시 보냅니다. 서버가 해당 턴을 보관하는 동안에는 이미 접수된 턴을 다시 실행하지 않습니다. 이 버튼은 현재 화면에서 가장 최근에 전송을 확인하지 못한 메시지에만 표시되며, 접수 이벤트가 도착하거나 다른 메시지를 보내거나 세션을 바꾸면 사라집니다.
+
 설치된 로컬 Ollama 모델로 실행하려면 `CIRCULUSD_TEST_MODEL=ollama:qwen3:8b corepack pnpm harness:start`를 사용하세요. 환경 변수 예시는 [`.env.example`](.env.example)에 있습니다. `harness/.env`를 두면 `harness:dev`와 `harness:start`가 읽습니다.
 
 ```bash

@@ -63,3 +63,62 @@ test("a pending reopen does not replace the stream of a newer session", async ()
   assert.equal(app.state.source, current);
   assert.equal(app.streams.at(-1).url, "/v1/sessions/B/events");
 });
+
+test("a hung session probe cannot strand a closed stream", async () => {
+  const app = frontend();
+  app.select("A");
+  const source = app.state.source;
+  source.readyState = CLOSED;
+  source.onerror();
+  source.onerror();
+  assert.equal(app.requests.length, 1);
+  const probe = app.requests.shift();
+  const { signal } = probe.init;
+  signal.addEventListener("abort", () => probe.reject(signal.reason));
+  assert.deepEqual(app.timers.map(({ delay }) => delay), [30_000]);
+  app.timers.shift().run();
+  await settle();
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(app.timers.map(({ delay }) => delay), [1_000]);
+  app.timers.shift().run();
+  assert.equal(source.closed, true);
+  assert.equal(app.streams.length, 2);
+});
+
+test("replayed event IDs and a prior terminal event cannot unlock a newly accepted turn", async () => {
+  const app = frontend();
+  await app.create("A");
+  const accepted = { type: "turn.accepted", id: 1, turnId: "old", data: { prompt: "old" } };
+  app.state.source.emit(accepted);
+  app.state.source.emit({ type: "turn.completed", id: 2, turnId: "old", data: {} });
+  const submission = app.submit("next");
+  app.respond(app.requests.shift(), { turnId: "new" }, 202);
+  await submission;
+  app.state.source.emit(accepted);
+  app.state.source.emit({ type: "turn.completed", id: 2, turnId: "old", data: {} });
+  assert.equal(app.state.eventCount, 2);
+  app.state.source.emit({ type: "turn.failed", id: 3, turnId: "other", data: {} });
+  assert.equal(app.state.activeTurnId, "new");
+  assert.equal(app.ui.send.disabled, true);
+  assert.equal(app.ui.abort.disabled, false);
+});
+
+test("the session snapshot owns Abort throughout historical replay", async () => {
+  const app = frontend();
+  app.location.hash = "#saved";
+  const navigation = app.resumeOrCreate();
+  app.respond(app.requests.shift(), {
+    sessionId: "saved", runtimeRevisionDigest: "sha256:r", lastEventId: 3, activeTurnId: "live",
+  });
+  await navigation;
+  assert.equal(app.ui.send.disabled, true);
+  assert.equal(app.ui.abort.disabled, false);
+  app.state.source.emit({ type: "turn.accepted", id: 1, turnId: "old", data: { prompt: "old" } });
+  assert.equal(app.state.activeTurnId, "live");
+  app.state.source.emit({ type: "turn.completed", id: 2, turnId: "old", data: {} });
+  assert.equal(app.state.activeTurnId, "live");
+  app.state.source.emit({ type: "turn.accepted", id: 3, turnId: "live", data: { prompt: "next" } });
+  app.state.source.emit({ type: "turn.completed", id: 4, turnId: "live", data: {} });
+  assert.equal(app.ui.send.disabled, false);
+  assert.equal(app.ui.abort.disabled, true);
+});

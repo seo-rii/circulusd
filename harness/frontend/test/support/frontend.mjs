@@ -63,12 +63,17 @@ export function frontend() {
     },
     fetch(url, init) {
       // Keep startup suspended so each test selects its own initial session.
-      if (url === "/v1/capabilities") return capabilities.promise;
+      if (url === "/v1/capabilities") {
+        init.signal.addEventListener("abort", () => capabilities.reject(init.signal.reason));
+        return capabilities.promise;
+      }
       return new Promise((resolve, reject) => requests.push({ url, init, resolve, reject }));
     },
   };
   const source = readFileSync(new URL("../../app.js", import.meta.url), "utf8");
   runInNewContext(source + "\nwindow.testApp = { state, ui, newSession, submitPrompt, abortTurn, resumeOrCreate, openEvents, handleEvent, describePython };", context);
+  // The startup fetch stays suspended in tests that drive the session directly.
+  const capabilitiesTimer = timers.shift();
   const app = context.window.testApp;
   function respond(request, body, status = 200) {
     request.resolve(new Response(status === 204 ? null : JSON.stringify(body), { status }));
@@ -90,5 +95,5 @@ export function frontend() {
     location.hash = hash;
     listeners.get("hashchange")();
   }
-  return { ...app, requests, streams, timers, location, capabilities, navigate, respond, select, create, submit };
+  return { ...app, requests, streams, timers, location, capabilities, capabilitiesTimer, navigate, respond, select, create, submit };
 }
