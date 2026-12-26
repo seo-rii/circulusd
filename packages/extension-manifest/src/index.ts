@@ -10,6 +10,9 @@ import { API as TypeScriptAPI } from "typescript/unstable/sync";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
+// Keep a leading BOM visible to JSON.parse, matching the Go registry's
+// rejection of non-JSON bytes before a schema. Module decoding is separate.
+const schemaDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const ZERO_DIGEST = `sha256:${"0".repeat(64)}` as Digest;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const EXTENSION_ID_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?\/[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;
@@ -203,31 +206,17 @@ function exactRecord(
   return record;
 }
 
-function boundedString(
-  value: unknown,
-  path: string,
-  maxBytes: number,
-  options: { readonly allowEmpty?: boolean; readonly allowControls?: boolean; readonly requireNfc?: boolean } = {},
-): string {
-  if (typeof value !== "string" || (value.length === 0 && options.allowEmpty !== true)) {
-    fail(path, options.allowEmpty === true ? "must be a string" : "must be a non-empty string");
+function boundedString(value: unknown, path: string, maxBytes: number): string {
+  if (typeof value !== "string" || value.length === 0) {
+    fail(path, "must be a non-empty string");
   }
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = value.charCodeAt(index + 1);
-      if (next < 0xdc00 || next > 0xdfff) {
-        fail(path, "must contain only Unicode scalar values");
-      }
-      index += 1;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      fail(path, "must contain only Unicode scalar values");
-    }
+  if (!value.isWellFormed()) {
+    fail(path, "must contain only Unicode scalar values");
   }
-  if (options.requireNfc !== false && !isCanonicalText(value)) {
+  if (!isCanonicalText(value)) {
     fail(path, "must be NFC-normalized");
   }
-  if (options.allowControls !== true && /\p{Cc}/u.test(value)) {
+  if (/\p{Cc}/u.test(value)) {
     fail(path, "must not contain control characters");
   }
   if (textEncoder.encode(value).byteLength > maxBytes) {
@@ -285,7 +274,7 @@ function boundedArray(value: unknown, path: string, maximum: number): readonly u
   }
   for (let index = 0; index < value.length; index += 1) {
     const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-    if (descriptor === undefined || !("value" in descriptor)) {
+    if (!descriptor?.enumerable || !("value" in descriptor)) {
       fail(`${path}[${index}]`, "must be a dense data element");
     }
   }
@@ -293,7 +282,7 @@ function boundedArray(value: unknown, path: string, maximum: number): readonly u
     if (typeof key === "symbol") {
       fail(path, "symbol properties are not allowed");
     }
-    if (typeof key === "string" && key !== "length" && !/^(?:0|[1-9]\d*)$/.test(key)) {
+    if (key !== "length" && (!/^(?:0|[1-9]\d*)$/.test(key) || Number(key) >= value.length)) {
       fail(`${path}.${key}`, "array properties are not allowed");
     }
   }
@@ -682,6 +671,29 @@ function normalizeManifest(value: unknown): NormalizedExtensionManifest {
   };
 }
 
+function snapshotBytes(raw: unknown, path: string): Uint8Array {
+  if (typeof raw === "string") {
+    // TextEncoder silently replaces lone surrogates with U+FFFD. File text
+    // may be empty or non-NFC, but encoding it must not change its contents.
+    if (!raw.isWellFormed()) fail(path, "must contain only Unicode scalar values");
+    if (raw.length > MAX_FILE_BYTES) fail(path, `must not exceed ${MAX_FILE_BYTES} bytes`);
+    return textEncoder.encode(raw);
+  }
+  if (!(raw instanceof Uint8Array) || !ArrayBuffer.isView(raw) || Object.getPrototypeOf(raw) !== Uint8Array.prototype) {
+    fail(path, "must be a string or exact Uint8Array");
+  }
+  // Inspect and copy the view itself. An own byteLength getter or iterator
+  // must not participate in measuring or reading a bundle file.
+  if (Reflect.get(Uint8Array.prototype, "byteLength", raw) > MAX_FILE_BYTES) {
+    fail(path, `must not exceed ${MAX_FILE_BYTES} bytes`);
+  }
+  try {
+    return new Uint8Array(raw);
+  } catch {
+    fail(path, "must be a readable Uint8Array");
+  }
+}
+
 function snapshotFiles(value: ExtensionBundleFiles): readonly SnapshotFile[] {
   const record = plainRecord(value, "$files");
   const paths = Object.keys(record).sort();
@@ -690,26 +702,14 @@ function snapshotFiles(value: ExtensionBundleFiles): readonly SnapshotFile[] {
   }
   let totalBytes = 0;
   return paths.map((rawPath) => {
-    const path = manifestPath(rawPath, `$files[${JSON.stringify(rawPath)}]`);
+    const location = `$files[${JSON.stringify(rawPath)}]`;
+    const path = manifestPath(rawPath, location);
     if (path.endsWith(".node")) {
-      fail(`$files[${JSON.stringify(rawPath)}]`, "native addons are forbidden");
+      fail(location, "native addons are forbidden");
     }
-    const raw = record[rawPath];
-    let bytes: Uint8Array;
-    if (typeof raw === "string") {
-      boundedString(raw, `$files[${JSON.stringify(rawPath)}]`, MAX_FILE_BYTES, {
-        allowEmpty: true,
-        allowControls: true,
-        requireNfc: false,
-      });
-      bytes = textEncoder.encode(raw);
-    } else if (raw instanceof Uint8Array && Object.getPrototypeOf(raw) === Uint8Array.prototype) {
-      bytes = Uint8Array.from(raw);
-    } else {
-      fail(`$files[${JSON.stringify(rawPath)}]`, "must be a string or exact Uint8Array");
-    }
+    const bytes = snapshotBytes(record[rawPath], location);
     if (bytes.byteLength > MAX_FILE_BYTES) {
-      fail(`$files[${JSON.stringify(rawPath)}]`, `must not exceed ${MAX_FILE_BYTES} bytes`);
+      fail(location, `must not exceed ${MAX_FILE_BYTES} bytes`);
     }
     totalBytes += bytes.byteLength;
     if (totalBytes > MAX_BUNDLE_BYTES) {
@@ -1146,7 +1146,7 @@ function prepareExtension(value: unknown, bundleFiles: ExtensionBundleFiles): Pr
       }
       let parsed: unknown;
       try {
-        parsed = JSON.parse(textDecoder.decode(file.bytes)) as unknown;
+        parsed = JSON.parse(schemaDecoder.decode(file.bytes)) as unknown;
       } catch {
         fail(`$files[${JSON.stringify(path)}]`, "must contain valid UTF-8 JSON");
       }

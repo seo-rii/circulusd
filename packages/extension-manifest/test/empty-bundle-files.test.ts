@@ -91,10 +91,36 @@ describe("empty bundle file representations", () => {
     })).rejects.toThrow(/must not exceed 1048576/);
   });
 
-  it("keeps rejecting isolated Unicode surrogates in string contents", async () => {
+  it.each(["\udc00", "\ud800", "text\udbff", "\ud800a"])("rejects an isolated Unicode surrogate in %j", async (text) => {
     await expect(compile({
       "index.mjs": "export const answer = 42;",
-      "invalid.txt": "\udc00",
+      "invalid.txt": text,
     })).rejects.toThrow(/Unicode scalar values/);
+  });
+
+  it("reads a byte view's actual slice, without invoking user-defined iteration or length", async () => {
+    const view = new Uint8Array([0, 1, 2, 3]).subarray(1, 3);
+    Object.defineProperties(view, {
+      [Symbol.iterator]: { get() { throw new Error("unexpected iterator access"); } },
+      byteLength: { get() { throw new Error("unexpected byteLength access"); } },
+    });
+    const digest = (asset: Uint8Array) => computeExtensionContentDigest(manifest(), {
+      "index.mjs": "", "config.json": "{}", "asset.bin": asset,
+    });
+    expect(await digest(view)).toBe(await digest(new Uint8Array([1, 2])));
+  });
+
+  it("reports the file path for a detached byte view", async () => {
+    const asset = new Uint8Array([1, 2]);
+    structuredClone(asset, { transfer: [asset.buffer] });
+    await expect(compile({ "index.mjs": "", "asset.bin": asset }))
+      .rejects.toMatchObject({ name: "ExtensionManifestError", path: '$files["asset.bin"]' });
+  });
+
+  it("checks the byte limit before reading a supplied iterator", async () => {
+    const asset = new Uint8Array(1_048_577);
+    Object.defineProperty(asset, Symbol.iterator, { value: () => [1][Symbol.iterator]() });
+    await expect(compile({ "index.mjs": "", "large.bin": asset }))
+      .rejects.toThrow(/large\.bin.*must not exceed 1048576/);
   });
 });

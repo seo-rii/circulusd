@@ -43,6 +43,11 @@ describe("extension JSON configuration codec", () => {
     expect(normalizeExtensionJson({ "e\u0301": "e\u0301" })).toEqual({ "\u00e9": "\u00e9" });
   });
 
+  it("rejects a decimal property that is not an array index", () => {
+    const values = Object.defineProperty([1], "4294967295", { value: 2, enumerable: true });
+    expect(() => normalizeExtensionJson(values)).toThrow(/extra properties/);
+  });
+
   it("bounds nested JSON and rejects normalized key collisions and accessors", () => {
     const collision = { "é": 1, "é": 2 };
     expect(() => normalizeExtensionJson(collision)).toThrow(/duplicate normalized/i);
