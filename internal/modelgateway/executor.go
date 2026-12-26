@@ -38,13 +38,10 @@ func (gateway *Gateway) ExecuteDispatch(ctx context.Context, authority OpaqueAut
 
 	commitCommand := command
 	commitCommand.Request = cloneModelRequest(command.Request)
-	commitEffect := effect
-	commitEffect.Request = cloneModelRequest(effect.Request)
-	commitEffect.Response = cloneResponse(effect.Response)
 	permit, err := gateway.dispatches.CommitAndClaimDispatch(ctx, DispatchCommitRequest{
 		ExpectedRevision: effect.Revision - 1,
 		CurrentScope:     currentScope,
-		Effect:           commitEffect,
+		Effect:           cloneEffect(effect),
 		Command:          commitCommand,
 	})
 	if err != nil {
@@ -80,6 +77,10 @@ func (gateway *Gateway) validateDispatchTransition(transition Transition) (Effec
 		!slices.Equal(command.Request.Messages, effect.Request.Messages) || command.Attempt != effect.Attempt {
 		return Effect{}, DispatchCommand{}, ErrInvalidRequest
 	}
+	// Both values must describe the same snapshot even if the caller reuses
+	// its message slice during an authority or dispatch callback.
+	effect.Request = cloneModelRequest(effect.Request)
+	command.Request = effect.Request
 	return effect, command, nil
 }
 
@@ -116,13 +117,10 @@ func (gateway *Gateway) executeProviderDispatch(
 			closeErr := gateway.closeProviderStream(context.WithoutCancel(ctx), providerResult.Stream)
 			return DispatchExecution{Permit: permit, Effect: effect}, errors.Join(applyErr, closeErr)
 		}
-		acceptedEffect := accepted.Effect
-		acceptedEffect.Request = cloneModelRequest(accepted.Effect.Request)
-		acceptedEffect.Response = cloneResponse(accepted.Effect.Response)
 		if commitErr := recordAccepted(context.WithoutCancel(ctx), ProviderAcceptedCommitRequest{
 			ExpectedRevision: effect.Revision,
 			Permit:           permit,
-			Effect:           acceptedEffect,
+			Effect:           cloneEffect(accepted.Effect),
 		}); commitErr != nil {
 			closeErr := gateway.closeProviderStream(context.WithoutCancel(ctx), providerResult.Stream)
 			return DispatchExecution{Permit: permit, Effect: accepted.Effect}, errors.Join(
@@ -131,7 +129,7 @@ func (gateway *Gateway) executeProviderDispatch(
 		}
 		executionEffect = accepted.Effect
 	}
-	if dispatchErr == nil && providerResult.Stream != nil && providerRequestID != "" {
+	if dispatchErr == nil && !isNilInterface(providerResult.Stream) && providerRequestID != "" {
 		return DispatchExecution{
 			Permit: permit,
 			Effect: executionEffect,
@@ -179,6 +177,7 @@ func (gateway *Gateway) ExecuteCancel(ctx context.Context, authority OpaqueAutho
 		command.ProviderRequestID != effect.ProviderRequestID || command.Attempt != effect.Attempt {
 		return CancellationExecution{}, ErrInvalidRequest
 	}
+	effect = cloneEffect(effect)
 	currentScope, err := gateway.authority.ValidateAdmission(ctx, append(OpaqueAuthority(nil), authority...), AdmissionAuthorityRequest{
 		EffectID: effect.Scope.EffectID, InvocationID: effect.Scope.InvocationID, RequestDigest: effect.RequestDigest, Permission: "model.cancel",
 	})
@@ -190,11 +189,8 @@ func (gateway *Gateway) ExecuteCancel(ctx context.Context, authority OpaqueAutho
 		return CancellationExecution{}, ErrAuthorityMismatch
 	}
 	commitCommand := command
-	commitEffect := effect
-	commitEffect.Request = cloneModelRequest(effect.Request)
-	commitEffect.Response = cloneResponse(effect.Response)
 	permit, err := gateway.dispatches.CommitAndClaimCancellation(ctx, CancellationCommitRequest{
-		ExpectedRevision: effect.Revision - 1, CurrentScope: currentScope, Effect: commitEffect, Command: commitCommand,
+		ExpectedRevision: effect.Revision - 1, CurrentScope: currentScope, Effect: cloneEffect(effect), Command: commitCommand,
 	})
 	if err != nil {
 		return CancellationExecution{}, err
@@ -247,6 +243,7 @@ func (gateway *Gateway) ResumeProviderRequest(ctx context.Context, authority Opa
 	default:
 		return nil, ErrInvalidTransition
 	}
+	effect = cloneEffect(effect)
 	currentScope, err := gateway.authority.ValidateAdmission(ctx, append(OpaqueAuthority(nil), authority...), AdmissionAuthorityRequest{
 		EffectID: effect.Scope.EffectID, InvocationID: effect.Scope.InvocationID, RequestDigest: effect.RequestDigest, Permission: "model.resume",
 	})
@@ -257,10 +254,7 @@ func (gateway *Gateway) ResumeProviderRequest(ctx context.Context, authority Opa
 		currentScope.Generations.Placement == 0 || currentScope.Generations.Policy == 0 {
 		return nil, ErrAuthorityMismatch
 	}
-	commitEffect := effect
-	commitEffect.Request = cloneModelRequest(effect.Request)
-	commitEffect.Response = cloneResponse(effect.Response)
-	permit, err := gateway.dispatches.CommitAndClaimResume(ctx, ResumeCommitRequest{CurrentScope: currentScope, Effect: commitEffect})
+	permit, err := gateway.dispatches.CommitAndClaimResume(ctx, ResumeCommitRequest{CurrentScope: currentScope, Effect: effect})
 	if err != nil {
 		return nil, err
 	}
@@ -273,12 +267,16 @@ func (gateway *Gateway) ResumeProviderRequest(ctx context.Context, authority Opa
 		ProviderRequestID: effect.ProviderRequestID, Attempt: effect.Attempt, Permit: permit,
 	})
 	if err != nil {
+		resumeErr := fmt.Errorf("%w: provider resume failed", ErrProviderUnavailable)
 		if contextErr := ctx.Err(); contextErr != nil {
-			return nil, contextErr
+			resumeErr = contextErr
 		}
-		return nil, fmt.Errorf("%w: provider resume failed", ErrProviderUnavailable)
+		if closeErr := gateway.closeProviderStream(context.WithoutCancel(ctx), stream); closeErr != nil {
+			return nil, errors.Join(resumeErr, closeErr)
+		}
+		return nil, resumeErr
 	}
-	if stream == nil {
+	if isNilInterface(stream) {
 		return nil, ErrDurableRetrievalUnavailable
 	}
 	return &normalizedProviderStream{gateway: gateway, stream: stream, recovery: permit}, nil
@@ -357,7 +355,7 @@ func (gateway *Gateway) closeProviderStream(ctx context.Context, stream Provider
 	if ctx == nil {
 		return ErrInvalidRequest
 	}
-	if stream == nil {
+	if isNilInterface(stream) {
 		return nil
 	}
 	cleanupContext, cancelCleanup := context.WithTimeout(ctx, gateway.streamCloseTimeout)

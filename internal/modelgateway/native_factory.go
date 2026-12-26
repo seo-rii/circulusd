@@ -99,7 +99,7 @@ func NewNativeFactory(config NativeFactoryConfig) (*NativeFactory, error) {
 	if retention == 0 {
 		retention = defaultNativeSettledRetention
 	}
-	if !nativeNil(config.TokenCounter) {
+	if !isNilInterface(config.TokenCounter) {
 		return nil, ErrProviderUnavailable
 	}
 	descriptor, err := dependency.RequireAtomicDomain(nativeModelGroups(), config.Storage)
@@ -128,7 +128,7 @@ func NewNativeFactory(config NativeFactoryConfig) (*NativeFactory, error) {
 	providers := make(map[string]Provider, len(config.Providers))
 	reasons := make(map[string]string, len(config.Providers))
 	for id, config := range config.Providers {
-		if !nativeNil(config.Port) {
+		if !isNilInterface(config.Port) {
 			return nil, ErrProviderUnavailable
 		}
 		provider, err := NewUnavailableProvider(config.UnavailableReason)
@@ -165,18 +165,6 @@ func NewNativeFactory(config NativeFactoryConfig) (*NativeFactory, error) {
 	}
 	factory.policyDigest = sha256.Sum256(encoded)
 	return factory, nil
-}
-
-func nativeNil(value any) bool {
-	if value == nil {
-		return true
-	}
-	v := reflect.ValueOf(value)
-	switch v.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-		return v.IsNil()
-	}
-	return false
 }
 
 func (factory *NativeFactory) Candidates() NativeCandidates {
