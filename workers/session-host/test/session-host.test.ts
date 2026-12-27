@@ -165,6 +165,17 @@ describe("SessionHost Worker Loader boundary", () => {
     ).toThrowError(SessionHostError);
   });
 
+  it("keeps the broker stubs validated at construction across runtime verification", async () => {
+    const loader = new FakeLoader();
+    const scoped = { ...bindings("original") };
+    const original = scoped.STATE;
+    const host = new SessionHost({ loader, verifier: new FakeVerifier(), bindings: scoped });
+    const loading = host.load(await revision());
+    scoped.STATE = bindings("other").STATE;
+    const { workerId } = await loading;
+    expect(loader.definitions.get(workerId)?.env.STATE).toBe(original);
+  });
+
   it("verifies and loads a content-addressed worker with only stable scoped bindings", async () => {
     const loader = new FakeLoader();
     const verifier = new FakeVerifier();
@@ -1022,7 +1033,11 @@ describe("SessionHost durable event driving", () => {
     }
   });
 
-  it("requires record-shaped current and emitted checkpoints", async () => {
+  it.each([
+    { name: "array", value: [] },
+    { name: "byte view", value: new Uint8Array([1]) },
+    { name: "different turn", value: { turnId: "another" } },
+  ])("rejects an invalid current or emitted checkpoint ($name)", async ({ value }) => {
     const host = new SessionHost({
       loader: new FakeLoader(),
       verifier: new FakeVerifier(),
@@ -1035,7 +1050,7 @@ describe("SessionHost durable event driving", () => {
       host.startTurn(invalidCurrent, {
         turnId: "turn-invalid-current-checkpoint",
         authority: new Uint8Array([1]),
-        checkpoint: [],
+        checkpoint: value,
         committer: { commit: async () => undefined },
         ephemeralSink: new RecordingSink(),
         maximumEvents: 1,
@@ -1045,7 +1060,7 @@ describe("SessionHost durable event driving", () => {
 
     let commits = 0;
     const invalidNext = new SequenceEngine([
-      { type: "turn_complete", checkpoint: [], result: {} },
+      { type: "turn_complete", checkpoint: value, result: {} },
     ]);
     await expect(
       host.startTurn(invalidNext, {
@@ -1063,6 +1078,51 @@ describe("SessionHost durable event driving", () => {
     ).rejects.toMatchObject({ code: "INVALID_AGENT_EVENT" });
     expect(commits).toBe(0);
     expect(invalidNext.aborts).toEqual(["turn-invalid-next-checkpoint"]);
+  });
+
+  it.each([{ sessionId: "original" }, {}])(
+    "rejects an engine switching to a session outside the admission slot %j",
+    async (checkpoint) => {
+      const engine = new SequenceEngine([
+        { type: "checkpoint", checkpoint: { sessionId: "other" } },
+      ]);
+      const start = engine.startTurn.bind(engine);
+      engine.startTurn = (context) => {
+        Object.assign(context.checkpoint as object, { sessionId: "other" });
+        return start(context);
+      };
+      const host = new SessionHost({
+        loader: new FakeLoader(), verifier: new FakeVerifier(), bindings: bindings("session"),
+      });
+      const commit = vi.fn(async () => undefined);
+      await expect(host.resumeTurn(engine, {
+        turnId: "turn-1", authority: new Uint8Array([1]), checkpoint,
+        settlement: {}, committer: { commit }, ephemeralSink: new RecordingSink(), maximumEvents: 2,
+      })).rejects.toMatchObject({ code: "INVALID_AGENT_EVENT" });
+      expect(commit).not.toHaveBeenCalled();
+      expect(engine.aborts).toEqual(["turn-1"]);
+    },
+  );
+
+  it("uses the iterator protocol without awaiting an engine stream's then property", async () => {
+    const engine = new SequenceEngine([
+      { type: "turn_complete", checkpoint: { sequence: 1 }, result: {} },
+    ]);
+    const start = engine.startTurn.bind(engine);
+    engine.startTurn = (context) => new Proxy(start(context), {
+      get(target, key) {
+        if (key === "then") throw new Error("not a promise");
+        return Reflect.get(target, key);
+      },
+    });
+    const host = new SessionHost({
+      loader: new FakeLoader(), verifier: new FakeVerifier(), bindings: bindings("stream"),
+    });
+    await expect(host.startTurn(engine, {
+      turnId: "turn-1", authority: new Uint8Array([1]), checkpoint: {},
+      committer: { commit: async () => undefined }, ephemeralSink: new RecordingSink(), maximumEvents: 1,
+    })).resolves.toMatchObject({ eventsObserved: 1 });
+    expect(engine.aborts).toEqual([]);
   });
 
   it("does not pull the next event until the current durable commit completes", async () => {
@@ -1584,6 +1644,7 @@ describe("SessionHost durable event driving", () => {
     options.maximumEvents = 2;
     release.resolve();
     await expect(driving).rejects.toMatchObject({ code: "EVENT_BUDGET_EXCEEDED" });
+    expect(engine.pulls).toBe(1);
     expect(engine.aborts).toEqual(["turn-event-budget-snapshot"]);
   });
 
@@ -1768,6 +1829,7 @@ describe("SessionHost durable event driving", () => {
         maximumEvents: 2,
       }),
     ).rejects.toMatchObject({ code: "EVENT_BUDGET_EXCEEDED" });
+    expect(engine.pulls).toBe(2);
     expect(engine.aborts).toEqual(["turn-budget"]);
     expect(engine.returns).toBe(1);
   });

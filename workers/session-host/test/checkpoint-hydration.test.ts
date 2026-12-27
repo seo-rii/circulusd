@@ -371,7 +371,12 @@ describe("SessionHost externalized checkpoint consumer", () => {
     await expect(makeHost().startTurn(engine, {
       ...options(stored.genesis), checkpointChainDigest: digest("f"),
     })).rejects.toMatchObject({ code: "CHECKPOINT_UNAVAILABLE" });
+    await expect(makeHost().resumeTurn(engine, {
+      ...options(stored.genesis), turnId: "other-turn", settlement: {},
+      checkpointChainDigest: snapshot.checkpointChainDigest,
+    })).rejects.toMatchObject({ code: "CHECKPOINT_UNAVAILABLE" });
     expect(engine.startTurn).not.toHaveBeenCalled();
+    expect(engine.resumeTurn).not.toHaveBeenCalled();
     expect(engine.abortTurn).not.toHaveBeenCalled();
     const adapter = new LowLevelPiSessionHostAdapter(new LowLevelPiAgentEngine(engineIdentity, core));
     await expect(makeHost().startTurn(adapter, {
