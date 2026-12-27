@@ -13,6 +13,9 @@ test("mock calculator preserves unary signs, grouped operands and negative power
     ["(-3) + (+4)", "(-3) + (+4)", 1],
     ["문제 1: 12*(3+4) 계산해줘", "12*(3+4)", 84],
     ["2. **-2^2**", "-2^2", -4],
+    ["calculate 2+3 (please)", "2+3", 5],
+    ["2+3 - explain", "2+3", 5],
+    ["**-(2+3)** (풀이도 부탁해)", "-(2+3)", -5],
   ] as const) {
     const plan = planToolCall(prompt);
     assert.deepEqual(plan, { name: "calculator", arguments: { expression } }, prompt);

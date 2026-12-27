@@ -168,7 +168,10 @@ export function planToolCall(prompt: string): PlannedToolCall | null {
   // Skip standalone numbers such as a question number before the calculation.
   // A period outside a decimal separates sentences or numbered questions.
   for (const [span] of prompt.matchAll(/(?:[\d\s+\-*/%^()]|\.(?=\d))+/g)) {
-    const expression = span.trim().replace(/^\*{1,2}|\*{1,2}$/g, "").trim();
+    // End at the last operand, before prose such as " (please)" or " - explain".
+    const operandEnd = /^.*[\d)]/s.exec(span);
+    if (operandEnd === null) continue;
+    const expression = operandEnd[0].trimStart().replace(/^\*{1,2}/, "").trimStart();
     if (/\d/.test(expression) && /[\d)]\s*[+\-*/%^]\s*[\d(+-]/.test(expression)) {
       return { name: "calculator", arguments: { expression } };
     }
