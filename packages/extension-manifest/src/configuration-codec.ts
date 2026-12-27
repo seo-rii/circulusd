@@ -43,7 +43,9 @@ export function normalizeExtensionJson(value: unknown): JsonValue {
       if (Object.getPrototypeOf(current) !== Array.prototype) throw new Error("extension JSON arrays must be plain");
       if (current.length > 10_000) throw new Error("extension JSON exceeds its item limit");
       for (const key of Reflect.ownKeys(current)) {
-        if (key !== "length" && (typeof key !== "string" || !/^(?:0|[1-9]\d*)$/.test(key))) throw new Error("extension JSON arrays cannot have extra properties");
+        if (key !== "length" && (typeof key !== "string" || !/^(?:0|[1-9]\d*)$/.test(key) || Number(key) >= current.length)) {
+          throw new Error("extension JSON arrays cannot have extra properties");
+        }
       }
       return Array.from({ length: current.length }, (_, index) => {
         const descriptor = Object.getOwnPropertyDescriptor(current, String(index));

@@ -210,6 +210,14 @@ describe("extension manifest compiler", () => {
     );
   });
 
+  it("rejects hidden array entries and decimal properties outside the array index range", async () => {
+    const hidden = Object.defineProperty(["afterTurn"], "0", { enumerable: false });
+    const extra = Object.defineProperty([], "4294967295", { value: "afterTurn", enumerable: true });
+    for (const hooks of [hidden, extra]) {
+      await expect(computeExtensionContentDigest(manifest({ hooks }), files())).rejects.toThrow(/\$manifest\.hooks/);
+    }
+  });
+
   it("rejects malformed native package comparator ranges", async () => {
     const raw = manifest();
     const execution = (raw.permissions as Record<string, unknown>).execution as Record<
@@ -415,11 +423,12 @@ describe("extension manifest compiler", () => {
 
   it.each([
     ["invalid JSON", "{"],
+    ["a UTF-8 BOM before JSON", "\ufeff{}"],
     ["non-object root", "[]"],
     ["oversized schema", `{"description":"${"x".repeat(262_145)}"}`],
   ])("rejects %s schemas", async (_name, schema) => {
     await expect(
-      compileExtensionManifest(
+      computeExtensionContentDigest(
         manifest(),
         files({ "schemas/config.schema.json": schema }),
       ),
