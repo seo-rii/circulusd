@@ -113,6 +113,54 @@ async function acquireLease(
 }
 
 describe("workspace write lease ordering", () => {
+  it.each(["canceled", "timed_out", "admission_expired"] as const)(
+    "preserves the projection fence after a %s reacquisition waiter",
+    async (status) => {
+      const initial = createWorkspaceState({
+        workspaceId: "workspace-1", tenantId: "tenant-1", initialRootDigest: digest("0"),
+      });
+      const first = await acquireLease(initial, "retry", 0, 10);
+      // At 1010 the first lease has expired. Another owner gets the workspace.
+      const owner = await acquireLease(first.state, "owner", 1, 1010);
+      const queued = await applyWorkspaceCommand(owner.state, {
+        ...acquire("retry", 2, 1011, status === "timed_out" ? 1013 : 10_000),
+        requestedLeaseId: "lease-retry-2",
+        projectionGeneration: 2,
+        authority: authority("retry", digest("a"), {
+          dispatchAttempt: 2, turnLeaseExpiresAt: status === "admission_expired" ? 1013 : 20_000,
+        }),
+      });
+      expect(queued.outcome.kind).toBe("write_lease_queued");
+      let state = queued.state;
+      if (status === "canceled") {
+        state = (await applyWorkspaceCommand(state, {
+          kind: "cancel_write_lease_request", now: 1012, expectedEventSequence: state.eventSequence,
+          invocationId: "retry", requestDigest: digest("a"),
+          authority: authority("retry", digest("a"), { dispatchAttempt: 2 }),
+        })).state;
+      }
+      // A competing writer reaps the waiter without granting it a lease.
+      const reaped = await applyWorkspaceCommand(state, {
+        ...acquire("other", state.eventSequence, 1013), waitPolicy: "fail",
+      });
+      expect(reaped.state.leaseHistory.find((record) => record.invocationId === "retry"))
+        .toMatchObject({ status, latestLeaseGeneration: 1, latestProjectionGeneration: 2 });
+
+      const retry = {
+        ...acquire("retry", reaped.state.eventSequence, 2010),
+        requestedLeaseId: "lease-retry-3",
+        authority: authority("retry", digest("a"), { dispatchAttempt: 3 }),
+      };
+      await expect(applyWorkspaceCommand(reaped.state, retry))
+        .rejects.toMatchObject({ code: "STALE_GENERATION" });
+      // Projection 2 was only queued, so it is still usable.
+      await expect(applyWorkspaceCommand(reaped.state, { ...retry, projectionGeneration: 2 }))
+        .resolves.toMatchObject({ outcome: { kind: "write_lease_acquired", lease: {
+          leaseGeneration: 3, projectionGeneration: 2,
+        } } });
+    },
+  );
+
   it("rejects an idempotency key reused with different lease admission bounds", async () => {
     const initial = createWorkspaceState({
       workspaceId: "workspace-idempotency",

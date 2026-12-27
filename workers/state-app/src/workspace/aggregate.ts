@@ -3353,16 +3353,18 @@ async function applyCommandToHotState(
           "terminal lease admission requires exactly the next dispatch attempt",
         );
       }
-      if (
-        history !== undefined &&
-        history.latestLeaseGeneration !== null &&
-        (history.status === "expired" || history.status === "released") &&
-        command.projectionGeneration <= history.latestProjectionGeneration
-      ) {
-        workspaceError(
-          "STALE_GENERATION",
-          "lease reacquisition requires a newly materialized projection generation",
-        );
+      if (history !== undefined && history.latestLeaseGeneration !== null) {
+        // A failed wait replaces the prior lease's history with the newer
+        // projection it requested. That projection was never granted and can
+        // be retried, but a rollback could reuse an already consumed one.
+        const previous = history.latestProjectionGeneration;
+        const granted = history.status === "expired" || history.status === "released";
+        if (command.projectionGeneration < previous || (granted && command.projectionGeneration === previous)) {
+          workspaceError(
+            "STALE_GENERATION",
+            "lease reacquisition requires a newly materialized projection generation",
+          );
+        }
       }
       if (
         next.knownLeaseIds.includes(command.requestedLeaseId) ||
