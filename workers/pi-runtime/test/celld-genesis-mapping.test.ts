@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { createPrivateKey, createPublicKey, sign } from "node:crypto";
-import { build } from "esbuild";
+import { bundleWorker } from "./bundle-worker.ts";
 import {
   digestBytes, digestStructuredValue, encodeCanonicalCbor, encodeHex,
   type AgentCheckpoint, type Digest,
@@ -35,10 +35,7 @@ const publicKey = Uint8Array.from(createPublicKey(privateKey).export({ format: "
 let coreBundle: Uint8Array;
 
 beforeAll(async () => {
-  const built = await build({ entryPoints: [new URL("../src/genesis-entrypoint.ts", import.meta.url).pathname],
-    bundle: true, platform: "browser", format: "esm", target: "es2022", write: false,
-    external: ["cloudflare:sockets"], logLevel: "silent" });
-  coreBundle = Uint8Array.from(built.outputFiles[0]!.contents);
+  coreBundle = await bundleWorker("genesis");
 });
 
 async function runtime(revision: Digest = REVISION): Promise<PiGenesisRuntimeDefinition> {

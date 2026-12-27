@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import type { Context } from "@earendil-works/pi-ai";
-import { build } from "esbuild";
+import { bundleWorker } from "./bundle-worker.ts";
 import {
   decodeCanonicalCbor, digestBytes, digestStructuredValue, encodeCanonicalCbor, parsePortableConversationMessages,
   type AgentCheckpoint, type Digest, type EffectIntent, type NormalizedValue,
@@ -26,10 +26,7 @@ import { CONFIGURATION, environment, REVISION, SCOPE } from "./genesis-fixtures.
 let definition: PiExecutionRuntimeDefinition;
 let verifier: SignedPiExecutionRuntimeVerifier;
 beforeAll(async () => {
-  const bundled = await build({ entryPoints: [new URL("../src/execution-entrypoint.ts", import.meta.url).pathname],
-    bundle: true, platform: "browser", format: "esm", target: "es2022", write: false,
-    external: ["cloudflare:sockets"], logLevel: "silent" });
-  const entry = new TextEncoder().encode(PI_EXECUTION_ENTRY_SOURCE), core = bundled.outputFiles[0]!.contents;
+  const entry = new TextEncoder().encode(PI_EXECUTION_ENTRY_SOURCE), core = await bundleWorker("execution");
   definition = { runtimeRevisionDigest: REVISION, adapterAbiVersion: 2, checkpointSchemaVersion: 2,
     mainModule: PI_EXECUTION_ENTRY_MODULE, compatibilityDate: "2026-08-25", compatibilityFlags: [],
     configuration: structuredClone(CONFIGURATION), modules: [

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { Buffer } from "node:buffer";
-import { build } from "esbuild";
+import { bundleWorker } from "./bundle-worker.ts";
 import { digestBytes, encodeHex, type AgentCheckpoint } from "@circulusd/protocol-types";
 import fixture from "../../../packages/protocol-types/fixtures/engine-genesis-v1alpha1.json";
 import { createCelldPiGenesisWorker, type CelldPiGenesisWorkerConfig } from "../src/genesis-worker.ts";
@@ -110,9 +110,7 @@ describe("authenticated actual Pi genesis worker", () => {
   it("connects HTTP through retained CelldPiGenesisSource and the actual bundled Pi entrypoint to identical Go golden bytes", async () => {
     const wire = decodeGenesisWire(fromHex(fixture.requestCBORHex), MAXIMUM_REQUEST_BYTES) as { body: PiGenesisRequest };
     const semantic = wire.body;
-    const built = await build({ entryPoints: [new URL("../src/genesis-entrypoint.ts", import.meta.url).pathname],
-      bundle: true, platform: "browser", format: "esm", target: "es2022", write: false, external: ["cloudflare:sockets"], logLevel: "silent" });
-    const core = Uint8Array.from(built.outputFiles[0]!.contents), main = new TextEncoder().encode(PI_GENESIS_ENTRY_SOURCE);
+    const core = await bundleWorker("genesis"), main = new TextEncoder().encode(PI_GENESIS_ENTRY_SOURCE);
     const runtime: PiGenesisRuntimeDefinition = { runtimeRevisionDigest: semantic.runtime.runtimeRevisionDigest, adapterAbiVersion: 2,
       checkpointSchemaVersion: 2, compatibilityDate: "2026-08-01", compatibilityFlags: ["js_rpc"], mainModule: PI_GENESIS_ENTRY_MODULE,
       modules: [{ specifier: PI_GENESIS_ENTRY_MODULE, bytes: main, digest: await digestBytes(main) },
