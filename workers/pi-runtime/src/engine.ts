@@ -1,5 +1,6 @@
 import {
   ProtocolValidationError,
+  assertCheckpointPayloadDigest,
   digestBytes,
   digestStructuredValue,
   encodeCanonicalCbor,
@@ -56,7 +57,6 @@ const CHECKPOINT_DIGEST_DOMAIN = "circulusd.session.agent-checkpoint";
 const EFFECT_REQUEST_DIGEST_DOMAIN = "circulusd.session.effect-request";
 const TOOL_BATCH_DIGEST_DOMAIN = "circulusd.session.tool-batch";
 const DIGEST_SCHEMA_VERSION = 1;
-const MAX_PENDING_ABORT_TURNS = 64;
 // The longest engine-owned BoundaryFault code. Nonterminal checkpoints must
 // leave room to record a fault while retaining their committed core state.
 const TERMINAL_HEADROOM_CODE = "EXTENSION_OUTPUT_INVALID";
@@ -575,8 +575,10 @@ export class LowLevelPiAgentEngine {
   readonly #coreFactoryContext: AgentCoreFactoryContext;
   readonly #hooks: HookDispatcher;
   #initialization: Promise<void> | null = null;
+  #cancelInitialization: (() => void) | null = null;
   #activeStep: ActiveStep | null = null;
-  readonly #pendingAbortTurnIds = new Set<string>();
+  #validatingTurnId: string | null = null;
+  #abortPending = false;
   #stepClaimed = false;
   #poisoned = false;
 
@@ -633,20 +635,26 @@ export class LowLevelPiAgentEngine {
 
   initialize(): Promise<void> {
     if (this.#initialization === null) {
-      const timeout = Promise.withResolvers<void>();
+      this.#hooks.seal();
+      const controller = new AbortController();
+      const stopped = Promise.withResolvers<never>();
+      const stop = (message: string) => {
+        stopped.reject(new PiRuntimeError("INITIALIZATION_FAILED", message));
+        controller.abort();
+      };
+      this.#cancelInitialization = () => stop("extension initialization was interrupted");
       const timeoutHandle = this.#clock.setTimeout(
-        () =>
-          timeout.reject(
-            new PiRuntimeError(
-              "INITIALIZATION_FAILED",
-              `extension initialization exceeded ${this.#budgets.maxWallClockMs}ms`,
-            ),
-          ),
+        () => stop(`extension initialization exceeded ${this.#budgets.maxWallClockMs}ms`),
         this.#budgets.maxWallClockMs,
       );
-      this.#initialization = Promise.race([this.#hooks.initialize(), timeout.promise]).finally(
-        () => this.#clock.clearTimeout(timeoutHandle),
-      );
+      // Publish the shared promise before calling any extension factory.
+      this.#initialization = Promise.race([
+        Promise.resolve().then(() => this.#hooks.initialize(controller.signal)),
+        stopped.promise,
+      ]).finally(() => {
+        this.#cancelInitialization = null;
+        this.#clock.clearTimeout(timeoutHandle);
+      });
     }
     return this.#initialization;
   }
@@ -739,7 +747,11 @@ export class LowLevelPiAgentEngine {
     }
     let checkpoint: AgentCheckpoint;
     try {
-      checkpoint = await validateAgentCheckpoint(contextRecord.checkpoint);
+      // Bind interrupts to the parsed snapshot before the first asynchronous
+      // digest check. Other turns cannot displace a matching pending abort.
+      checkpoint = parseAgentCheckpoint(contextRecord.checkpoint);
+      this.#validatingTurnId = checkpoint.turnId;
+      await assertCheckpointPayloadDigest(checkpoint);
     } catch (error) {
       if (error instanceof ProtocolValidationError) {
         throw new PiRuntimeError("INVALID_CHECKPOINT", `checkpoint is invalid: ${error.message}`, {
@@ -887,13 +899,13 @@ export class LowLevelPiAgentEngine {
     }, this.#budgets.maxWallClockMs);
     try {
       if (settlementFault !== null) throw settlementFault;
-      if (this.#pendingAbortTurnIds.delete(checkpoint.turnId)) {
+      if (this.#abortPending) {
         controller.abort(
           new BoundaryFault("TURN_ABORTED", `turn ${checkpoint.turnId} was aborted`),
         );
         void this.#interruptActiveStep(activeStep);
       }
-      this.#pendingAbortTurnIds.clear();
+      this.#throwIfAborted(controller.signal);
       await Promise.race([this.initialize(), abortSignal.promise]);
       this.#throwIfAborted(controller.signal);
       const execution = this.#execute(
@@ -976,7 +988,8 @@ export class LowLevelPiAgentEngine {
     }
     } finally {
       this.#stepClaimed = false;
-      this.#pendingAbortTurnIds.clear();
+      this.#validatingTurnId = null;
+      this.#abortPending = false;
     }
   }
 
@@ -984,15 +997,7 @@ export class LowLevelPiAgentEngine {
     boundedIdentifier(turnId, "turnId", "INVALID_CONTEXT");
     const activeStep = this.#activeStep;
     if (activeStep === null) {
-      if (this.#stepClaimed) {
-        if (
-          this.#pendingAbortTurnIds.size >= MAX_PENDING_ABORT_TURNS &&
-          !this.#pendingAbortTurnIds.has(turnId)
-        ) {
-          this.#pendingAbortTurnIds.clear();
-        }
-        this.#pendingAbortTurnIds.add(turnId);
-      }
+      if (this.#validatingTurnId === turnId) this.#abortPending = true;
       return;
     }
     if (activeStep.turnId !== turnId) return;
@@ -1028,34 +1033,18 @@ export class LowLevelPiAgentEngine {
 
   #interruptActiveStep(activeStep: ActiveStep): Promise<void> {
     if (activeStep.interruptPromise !== null) return activeStep.interruptPromise;
-    const finished = Promise.withResolvers<void>();
-    activeStep.interruptPromise = finished.promise;
-    if (activeStep.core.abortTurn === undefined) {
-      finished.resolve();
-      return finished.promise;
-    }
     const timeout = Promise.withResolvers<void>();
     const timeoutHandle = this.#clock.setTimeout(
       () => timeout.resolve(),
       this.#budgets.maxWallClockMs,
     );
-    let interrupt: Promise<unknown>;
-    try {
-      interrupt = Promise.resolve(activeStep.core.abortTurn(activeStep.turnId));
-    } catch {
-      interrupt = Promise.resolve();
-    }
-    void Promise.race([timeout.promise, interrupt]).then(
-      () => {
-        this.#clock.clearTimeout(timeoutHandle);
-        finished.resolve();
-      },
-      () => {
-        this.#clock.clearTimeout(timeoutHandle);
-        finished.resolve();
-      },
-    );
-    return finished.promise;
+    // Access and invoke the optional hook inside the same best-effort guard.
+    const interrupt = Promise.resolve().then(() => activeStep.core.abortTurn?.(activeStep.turnId));
+    activeStep.interruptPromise = Promise.race([timeout.promise, interrupt])
+      .catch(() => undefined)
+      .finally(() => this.#clock.clearTimeout(timeoutHandle));
+    this.#cancelInitialization?.();
+    return activeStep.interruptPromise;
   }
 
   async #execute(

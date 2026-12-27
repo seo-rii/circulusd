@@ -53,6 +53,11 @@ definition as needed. Constructor registrations and calls to
 before initialization or the first step. Hooks run in ascending priority,
 then extension ID order.
 
+Both `initialize` and `beforeAgentStart` receive a shared `signal` for startup.
+Use it to cancel pending work if initialization times out or the first step is
+interrupted during startup. The engine skips remaining startup hooks, even if
+an earlier hook finishes later. A failed initialization requires a new engine.
+
 The example uses circulusd's lifecycle hooks. To run a Pi coding-agent plugin
 that registers text tools with `pi.registerTool(...)`, use the [local harness
 adapter](../../harness/README.md#pi-tool-plugins). Plugins that subscribe through

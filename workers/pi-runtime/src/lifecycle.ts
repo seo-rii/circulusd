@@ -199,7 +199,7 @@ export class HookDispatcher {
     this.#sealed = true;
   }
 
-  async initialize(): Promise<void> {
+  async initialize(signal: AbortSignal = new AbortController().signal): Promise<void> {
     this.seal();
     if (this.#initialized) return;
     if (this.#initializing) {
@@ -232,21 +232,26 @@ export class HookDispatcher {
           toolOwners.set(tool, registration.manifest.id);
         }
       }
-      const active = ordered.map((registration) => ({
-        manifest: registration.manifest,
-        instance: registration.create(),
-        registrationIndex: registration.registrationIndex,
-      }));
-      const controller = new AbortController();
+      const active = ordered.map((registration) => {
+        throwIfAborted(signal);
+        return {
+          manifest: registration.manifest,
+          instance: registration.create(),
+          registrationIndex: registration.registrationIndex,
+        };
+      });
       for (const extension of active) {
+        throwIfAborted(signal);
         const result = await extension.instance.initialize?.(
-          frozenProtocolClone({
+          frozenSignalContext({
             sessionId: this.#identity.sessionId,
             runtimeRevisionDigest: this.#identity.runtimeRevisionDigest,
             extensionId: extension.manifest.id,
             configuration: extension.manifest.configuration ?? null,
+            signal,
           }),
         );
+        throwIfAborted(signal);
         if (result !== undefined) {
           throw new PiRuntimeError(
             "INITIALIZATION_FAILED",
@@ -255,13 +260,15 @@ export class HookDispatcher {
         }
       }
       for (const extension of active) {
+        throwIfAborted(signal);
         const result = await extension.instance.beforeAgentStart?.(
           frozenSignalContext({
             sessionId: this.#identity.sessionId,
             runtimeRevisionDigest: this.#identity.runtimeRevisionDigest,
-            signal: controller.signal,
+            signal,
           }),
         );
+        throwIfAborted(signal);
         if (result !== undefined) {
           throw new PiRuntimeError(
             "INITIALIZATION_FAILED",

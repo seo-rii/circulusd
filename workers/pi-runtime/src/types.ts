@@ -181,6 +181,7 @@ export interface ExtensionContext {
   readonly runtimeRevisionDigest: Digest;
   readonly extensionId: string;
   readonly configuration: NormalizedValue;
+  readonly signal: AbortSignal;
 }
 
 export interface AgentStartEvent {

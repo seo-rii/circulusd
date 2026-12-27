@@ -4716,7 +4716,7 @@ var HookDispatcher = class {
   seal() {
     this.#sealed = true;
   }
-  async initialize() {
+  async initialize(signal = new AbortController().signal) {
     this.seal();
     if (this.#initialized) return;
     if (this.#initializing) {
@@ -4743,21 +4743,26 @@ var HookDispatcher = class {
           toolOwners.set(tool, registration.manifest.id);
         }
       }
-      const active = ordered.map((registration) => ({
-        manifest: registration.manifest,
-        instance: registration.create(),
-        registrationIndex: registration.registrationIndex
-      }));
-      const controller = new AbortController();
+      const active = ordered.map((registration) => {
+        throwIfAborted(signal);
+        return {
+          manifest: registration.manifest,
+          instance: registration.create(),
+          registrationIndex: registration.registrationIndex
+        };
+      });
       for (const extension of active) {
+        throwIfAborted(signal);
         const result = await extension.instance.initialize?.(
-          frozenProtocolClone({
+          frozenSignalContext({
             sessionId: this.#identity.sessionId,
             runtimeRevisionDigest: this.#identity.runtimeRevisionDigest,
             extensionId: extension.manifest.id,
-            configuration: extension.manifest.configuration ?? null
+            configuration: extension.manifest.configuration ?? null,
+            signal
           })
         );
+        throwIfAborted(signal);
         if (result !== void 0) {
           throw new PiRuntimeError(
             "INITIALIZATION_FAILED",
@@ -4766,13 +4771,15 @@ var HookDispatcher = class {
         }
       }
       for (const extension of active) {
+        throwIfAborted(signal);
         const result = await extension.instance.beforeAgentStart?.(
           frozenSignalContext({
             sessionId: this.#identity.sessionId,
             runtimeRevisionDigest: this.#identity.runtimeRevisionDigest,
-            signal: controller.signal
+            signal
           })
         );
+        throwIfAborted(signal);
         if (result !== void 0) {
           throw new PiRuntimeError(
             "INITIALIZATION_FAILED",
@@ -4974,7 +4981,6 @@ var CHECKPOINT_DIGEST_DOMAIN = "circulusd.session.agent-checkpoint";
 var EFFECT_REQUEST_DIGEST_DOMAIN = "circulusd.session.effect-request";
 var TOOL_BATCH_DIGEST_DOMAIN = "circulusd.session.tool-batch";
 var DIGEST_SCHEMA_VERSION = 1;
-var MAX_PENDING_ABORT_TURNS = 64;
 var TERMINAL_HEADROOM_CODE = "EXTENSION_OUTPUT_INVALID";
 var MAX_FAULT_MESSAGE_BYTES = 1024;
 var DEFAULT_ENGINE_BUDGETS = Object.freeze({
@@ -5400,8 +5406,10 @@ var LowLevelPiAgentEngine = class {
   #coreFactoryContext;
   #hooks;
   #initialization = null;
+  #cancelInitialization = null;
   #activeStep = null;
-  #pendingAbortTurnIds = /* @__PURE__ */ new Set();
+  #validatingTurnId = null;
+  #abortPending = false;
   #stepClaimed = false;
   #poisoned = false;
   constructor(identity, coreFactory, options = {}) {
@@ -5447,19 +5455,25 @@ var LowLevelPiAgentEngine = class {
   }
   initialize() {
     if (this.#initialization === null) {
-      const timeout = Promise.withResolvers();
+      this.#hooks.seal();
+      const controller = new AbortController();
+      const stopped = Promise.withResolvers();
+      const stop = (message) => {
+        stopped.reject(new PiRuntimeError("INITIALIZATION_FAILED", message));
+        controller.abort();
+      };
+      this.#cancelInitialization = () => stop("extension initialization was interrupted");
       const timeoutHandle = this.#clock.setTimeout(
-        () => timeout.reject(
-          new PiRuntimeError(
-            "INITIALIZATION_FAILED",
-            `extension initialization exceeded ${this.#budgets.maxWallClockMs}ms`
-          )
-        ),
+        () => stop(`extension initialization exceeded ${this.#budgets.maxWallClockMs}ms`),
         this.#budgets.maxWallClockMs
       );
-      this.#initialization = Promise.race([this.#hooks.initialize(), timeout.promise]).finally(
-        () => this.#clock.clearTimeout(timeoutHandle)
-      );
+      this.#initialization = Promise.race([
+        Promise.resolve().then(() => this.#hooks.initialize(controller.signal)),
+        stopped.promise
+      ]).finally(() => {
+        this.#cancelInitialization = null;
+        this.#clock.clearTimeout(timeoutHandle);
+      });
     }
     return this.#initialization;
   }
@@ -5544,7 +5558,9 @@ var LowLevelPiAgentEngine = class {
       }
       let checkpoint;
       try {
-        checkpoint = await validateAgentCheckpoint(contextRecord.checkpoint);
+        checkpoint = parseAgentCheckpoint(contextRecord.checkpoint);
+        this.#validatingTurnId = checkpoint.turnId;
+        await assertCheckpointPayloadDigest(checkpoint);
       } catch (error) {
         if (error instanceof ProtocolValidationError) {
           throw new PiRuntimeError("INVALID_CHECKPOINT", `checkpoint is invalid: ${error.message}`, {
@@ -5669,13 +5685,13 @@ var LowLevelPiAgentEngine = class {
       }, this.#budgets.maxWallClockMs);
       try {
         if (settlementFault !== null) throw settlementFault;
-        if (this.#pendingAbortTurnIds.delete(checkpoint.turnId)) {
+        if (this.#abortPending) {
           controller.abort(
             new BoundaryFault("TURN_ABORTED", `turn ${checkpoint.turnId} was aborted`)
           );
           void this.#interruptActiveStep(activeStep);
         }
-        this.#pendingAbortTurnIds.clear();
+        this.#throwIfAborted(controller.signal);
         await Promise.race([this.initialize(), abortSignal.promise]);
         this.#throwIfAborted(controller.signal);
         const execution = this.#execute(
@@ -5749,19 +5765,15 @@ var LowLevelPiAgentEngine = class {
       }
     } finally {
       this.#stepClaimed = false;
-      this.#pendingAbortTurnIds.clear();
+      this.#validatingTurnId = null;
+      this.#abortPending = false;
     }
   }
   async abortTurn(turnId) {
     boundedIdentifier(turnId, "turnId", "INVALID_CONTEXT");
     const activeStep = this.#activeStep;
     if (activeStep === null) {
-      if (this.#stepClaimed) {
-        if (this.#pendingAbortTurnIds.size >= MAX_PENDING_ABORT_TURNS && !this.#pendingAbortTurnIds.has(turnId)) {
-          this.#pendingAbortTurnIds.clear();
-        }
-        this.#pendingAbortTurnIds.add(turnId);
-      }
+      if (this.#validatingTurnId === turnId) this.#abortPending = true;
       return;
     }
     if (activeStep.turnId !== turnId) return;
@@ -5792,34 +5804,15 @@ var LowLevelPiAgentEngine = class {
   }
   #interruptActiveStep(activeStep) {
     if (activeStep.interruptPromise !== null) return activeStep.interruptPromise;
-    const finished = Promise.withResolvers();
-    activeStep.interruptPromise = finished.promise;
-    if (activeStep.core.abortTurn === void 0) {
-      finished.resolve();
-      return finished.promise;
-    }
     const timeout = Promise.withResolvers();
     const timeoutHandle = this.#clock.setTimeout(
       () => timeout.resolve(),
       this.#budgets.maxWallClockMs
     );
-    let interrupt;
-    try {
-      interrupt = Promise.resolve(activeStep.core.abortTurn(activeStep.turnId));
-    } catch {
-      interrupt = Promise.resolve();
-    }
-    void Promise.race([timeout.promise, interrupt]).then(
-      () => {
-        this.#clock.clearTimeout(timeoutHandle);
-        finished.resolve();
-      },
-      () => {
-        this.#clock.clearTimeout(timeoutHandle);
-        finished.resolve();
-      }
-    );
-    return finished.promise;
+    const interrupt = Promise.resolve().then(() => activeStep.core.abortTurn?.(activeStep.turnId));
+    activeStep.interruptPromise = Promise.race([timeout.promise, interrupt]).catch(() => void 0).finally(() => this.#clock.clearTimeout(timeoutHandle));
+    this.#cancelInitialization?.();
+    return activeStep.interruptPromise;
   }
   async #execute(core, initial, settlement, turnId, checkpointSequence, signal, emitDelta) {
     let coreInput;
