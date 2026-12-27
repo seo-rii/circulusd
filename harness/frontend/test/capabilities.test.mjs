@@ -2,6 +2,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { frontend } from "./support/frontend.mjs";
 
+test("an unresponsive capabilities endpoint cannot stall a saved session lookup", async () => {
+  const app = frontend();
+  app.location.hash = "#saved";
+  app.capabilitiesTimer.run();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(app.ui.caps.textContent, /시간/);
+  const lookup = app.requests.shift();
+  assert.equal(lookup.url, "/v1/sessions/saved");
+  app.respond(lookup, { sessionId: "saved", runtimeRevisionDigest: "sha256:saved" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.state.sessionId, "saved");
+});
+
 test("the header names the python runtime the backend reports", () => {
   const app = frontend();
   assert.equal(app.describePython(undefined), "python: disabled");
