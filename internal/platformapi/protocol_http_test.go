@@ -16,6 +16,10 @@ func TestAuthoritativeHTTPSSEAcceptsAListThatNamesTheEventStream(t *testing.T) {
 		"parameter":          {"text/event-stream; charset=utf-8"},
 		"quality":            {"application/json;q=0.9, text/event-stream;q=0.5"},
 		"case":               {"Text/Event-Stream"},
+		"quoted semicolon":   {"text/event-stream; note=\"a;q=0\";Q=0.5"},
+		"quoted comma":       {"text/event-stream; note=\"a,b\";q=0.001"},
+		"escaped quote":      {"text/event-stream; note=\"x\\\",y\";q=1.000"},
+		"valid after quoted": {"application/json; note=\"x,y\", text/event-stream;q=1."},
 		"two fields":         {"application/json", "text/event-stream"},
 		"duplicate":          {"text/event-stream", "text/event-stream"},
 	} {

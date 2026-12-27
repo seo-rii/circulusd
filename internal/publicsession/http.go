@@ -13,7 +13,6 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/hancomac/circulusd/internal/identity"
 	"github.com/hancomac/circulusd/internal/strictjson"
@@ -212,89 +211,7 @@ func (handler *HTTPHandler) createTurn(response http.ResponseWriter, request *ht
 		)
 		return
 	}
-	if !utf8.Valid(document) {
-		writeHTTPError(
-			response, http.StatusBadRequest, "invalid_argument", "INVALID_REQUEST",
-			"the request is invalid", false,
-		)
-		return
-	}
-	inString := false
-	validStrings := true
-	for index := 0; index < len(document) && validStrings; index++ {
-		switch document[index] {
-		case '"':
-			inString = !inString
-		case '\\':
-			if !inString || index+1 >= len(document) {
-				continue
-			}
-			if document[index+1] != 'u' {
-				index++
-				continue
-			}
-			if index+5 >= len(document) {
-				validStrings = false
-				continue
-			}
-			unit := uint16(0)
-			for offset := 2; offset <= 5; offset++ {
-				character := document[index+offset]
-				unit <<= 4
-				switch {
-				case character >= '0' && character <= '9':
-					unit |= uint16(character - '0')
-				case character >= 'a' && character <= 'f':
-					unit |= uint16(character-'a') + 10
-				case character >= 'A' && character <= 'F':
-					unit |= uint16(character-'A') + 10
-				default:
-					validStrings = false
-				}
-			}
-			if !validStrings {
-				continue
-			}
-			switch {
-			case unit >= 0xd800 && unit <= 0xdbff:
-				if index+11 >= len(document) || document[index+6] != '\\' || document[index+7] != 'u' {
-					validStrings = false
-					continue
-				}
-				low := uint16(0)
-				for offset := 8; offset <= 11; offset++ {
-					character := document[index+offset]
-					low <<= 4
-					switch {
-					case character >= '0' && character <= '9':
-						low |= uint16(character - '0')
-					case character >= 'a' && character <= 'f':
-						low |= uint16(character-'a') + 10
-					case character >= 'A' && character <= 'F':
-						low |= uint16(character-'A') + 10
-					default:
-						validStrings = false
-					}
-				}
-				if low < 0xdc00 || low > 0xdfff {
-					validStrings = false
-					continue
-				}
-				index += 11
-			case unit >= 0xdc00 && unit <= 0xdfff:
-				validStrings = false
-			default:
-				index += 5
-			}
-		}
-	}
-	if !validStrings {
-		writeHTTPError(
-			response, http.StatusBadRequest, "invalid_argument", "INVALID_REQUEST",
-			"the request is invalid", false,
-		)
-		return
-	}
+	// strictjson also rejects malformed UTF-8 and unpaired surrogate escapes.
 	var body struct {
 		Messages []Message `json:"messages"`
 	}
@@ -510,21 +427,77 @@ func WriteServiceError(response http.ResponseWriter, err error) {
 // does not select the event stream.
 func acceptsEventStream(fields []string) bool {
 	for _, field := range fields {
-		for _, element := range strings.Split(field, ",") {
-			mediaType, parameters, err := mime.ParseMediaType(strings.TrimSpace(element))
+		for field != "" {
+			var element string
+			element, field = cutAcceptPart(field, ',')
+			mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(element))
 			if err != nil || mediaType != "text/event-stream" {
 				continue
 			}
-			quality, ok := parameters["q"]
-			if !ok {
-				return true
-			}
-			if value, err := strconv.ParseFloat(quality, 64); err == nil && value > 0 && value <= 1 {
+			if acceptsWeight(element) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// Inspect the wire spelling of the weight. ParseMediaType accepts quoted
+// strings, repeated values and MIME continuations that are not HTTP weights.
+func acceptsWeight(element string) bool {
+	_, params, _ := strings.Cut(element, ";")
+	seen := false
+	for params != "" {
+		var param string
+		param, params = cutAcceptPart(params, ';')
+		name, value, _ := strings.Cut(param, "=")
+		name = strings.ToLower(strings.TrimSpace(name))
+		if strings.HasPrefix(name, "q*") {
+			return false
+		}
+		if name == "q" {
+			if seen || !positiveQuality(strings.TrimSpace(value)) {
+				return false
+			}
+			seen = true
+		}
+	}
+	return true
+}
+
+// Commas and semicolons inside quoted parameter values are data.
+func cutAcceptPart(field string, delimiter byte) (string, string) {
+	quoted := false
+	for i := 0; i < len(field); i++ {
+		switch field[i] {
+		case '\\':
+			if quoted {
+				i++
+			}
+		case '"':
+			quoted = !quoted
+		case delimiter:
+			if !quoted {
+				return field[:i], field[i+1:]
+			}
+		}
+	}
+	return field, ""
+}
+
+// HTTP weights have at most three fractional digits and no sign or exponent.
+func positiveQuality(value string) bool {
+	whole, fraction, _ := strings.Cut(value, ".")
+	if len(fraction) > 3 {
+		return false
+	}
+	for _, digit := range fraction {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	zeroFraction := strings.Trim(fraction, "0") == ""
+	return whole == "1" && zeroFraction || whole == "0" && !zeroFraction
 }
 
 func writeHTTPError(
