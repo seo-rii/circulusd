@@ -759,6 +759,16 @@ func TestClientRejectsMismatchedResponseBindings(t *testing.T) {
 		{name: "body descriptor", mutate: func(response *v1.GetCapabilitiesResponse) { response.DescriptorDigest.Value[0] ^= 0xff }},
 		{name: "protocol version", mutate: func(response *v1.GetCapabilitiesResponse) { response.ProtocolVersion.Minor = 1 }},
 		{name: "zero sequence", mutate: func(response *v1.GetCapabilitiesResponse) { response.Meta.ServerSequence = 0 }},
+		{name: "duplicate capability", mutate: func(response *v1.GetCapabilitiesResponse) {
+			status := &v1.CapabilityStatus{Name: "state.celld", Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE}
+			response.Capabilities = []*v1.CapabilityStatus{status, status}
+		}},
+		{name: "contradictory capability", mutate: func(response *v1.GetCapabilitiesResponse) {
+			response.Capabilities = []*v1.CapabilityStatus{{
+				Name: "state.celld", Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE,
+				UnavailableReason: &v1.PublicError{},
+			}}
+		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

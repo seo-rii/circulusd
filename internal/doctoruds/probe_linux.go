@@ -315,75 +315,10 @@ func validCapabilitiesResponse(endpoint Endpoint, response *v1.GetCapabilitiesRe
 		return false
 	}
 
-	requiredRoleCapability := ""
-	if endpoint.Name != Platformd {
-		requiredRoleCapability = "daemon." + endpoint.Name
-	}
-	controlAvailable := false
-	roleAvailable := requiredRoleCapability == ""
-	seen := make(map[string]struct{}, len(response.GetCapabilities()))
-	for _, capability := range response.GetCapabilities() {
-		if capability == nil || capability.GetName() == "" || len(capability.GetName()) > 256 {
-			return false
-		}
-		for _, character := range capability.GetName() {
-			if (character < 'a' || character > 'z') && (character < '0' || character > '9') &&
-				character != '.' && character != '_' && character != ':' && character != '/' && character != '-' {
-				return false
-			}
-		}
-		if _, duplicate := seen[capability.GetName()]; duplicate {
-			return false
-		}
-		seen[capability.GetName()] = struct{}{}
-		available := capability.GetAvailability() == v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE
-		switch capability.GetAvailability() {
-		case v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE:
-			if capability.GetUnavailableReason() != nil {
-				return false
-			}
-		case v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_UNAVAILABLE,
-			v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_DEGRADED,
-			v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_FORBIDDEN:
-			reason := capability.GetUnavailableReason()
-			if reason == nil || reason.GetCode() <= v1.ErrorCode_ERROR_CODE_UNSPECIFIED ||
-				reason.GetCode() > v1.ErrorCode_ERROR_CODE_NEEDS_CONFIRMATION ||
-				reason.GetReason() == "" || reason.GetReason() != strings.TrimSpace(reason.GetReason()) ||
-				reason.GetMessage() == "" || !utf8.ValidString(reason.GetReason()) ||
-				!utf8.ValidString(reason.GetMessage()) || len(reason.GetReason()) > 256 ||
-				len(reason.GetMessage()) > 1024 || strings.IndexFunc(reason.GetReason(), unicode.IsControl) >= 0 ||
-				strings.IndexFunc(reason.GetMessage(), unicode.IsControl) >= 0 || len(reason.GetMetadata()) > 32 ||
-				reason.GetRequestId() != nil && len(reason.GetRequestId().GetValue()) != 16 {
-				return false
-			}
-			for key, value := range reason.GetMetadata() {
-				if key == "" || !utf8.ValidString(key) || !utf8.ValidString(value) || len(key) > 256 ||
-					len(value) > 1024 || strings.IndexFunc(key, unicode.IsControl) >= 0 ||
-					strings.IndexFunc(value, unicode.IsControl) >= 0 {
-					return false
-				}
-			}
-		default:
-			return false
-		}
-		if len(capability.GetAttributes()) > 32 {
-			return false
-		}
-		for key, value := range capability.GetAttributes() {
-			if key == "" || !utf8.ValidString(key) || !utf8.ValidString(value) || len(key) > 256 ||
-				len(value) > 1024 || strings.IndexFunc(key, unicode.IsControl) >= 0 ||
-				strings.IndexFunc(value, unicode.IsControl) >= 0 {
-				return false
-			}
-		}
-		switch capability.GetName() {
-		case "control.protocol":
-			controlAvailable = available
-		case requiredRoleCapability:
-			roleAvailable = available
-		}
-	}
-	return controlAvailable && roleAvailable
+	statuses, ok := controlrpc.IndexCapabilities(response.GetCapabilities())
+	const available = v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE
+	return ok && statuses["control.protocol"] == available &&
+		(endpoint.Name == Platformd || statuses["daemon."+endpoint.Name] == available)
 }
 
 func validDescriptor(digest *v1.Digest) bool {

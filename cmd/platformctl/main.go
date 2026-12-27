@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -106,6 +107,10 @@ type capabilityErrorOutput struct {
 	Metadata     map[string]string `json:"metadata,omitempty"`
 }
 
+func availabilityName(status v1.CapabilityAvailability) string {
+	return strings.ToLower(strings.TrimPrefix(status.String(), "CAPABILITY_AVAILABILITY_"))
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -143,6 +148,18 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 		socketPath := flags.String("socket", defaultPlatformdSocket, "canonical absolute control socket path; defaults to the selected server role's socket")
 		serverRole := flags.String("server-role", doctoruds.Platformd, "control server role to authenticate: platformd, agentd, or executord")
 		timeout := flags.Duration("timeout", defaultControlTimeout, "control request timeout")
+		var required []string
+		seen := make(map[string]bool)
+		flags.Func("require", "capability that must be available (repeatable)", func(name string) error {
+			if !controlrpc.ValidCapabilityName(name) {
+				return errors.New("invalid capability name")
+			}
+			if !seen[name] {
+				seen[name] = true
+				required = append(required, name)
+			}
+			return nil
+		})
 		var serverUID, socketGroup controlrpc.OptionalNumericID
 		flags.Var(&serverUID, "server-uid", "numeric UID that must own the control socket and serve it")
 		flags.Var(&socketGroup, "socket-group", "numeric GID the control socket may be shared with (mode 0660)")
@@ -228,88 +245,27 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 			ServerSequence: strconv.FormatUint(response.GetMeta().GetServerSequence(), 10),
 			Capabilities:   make([]capabilityOutput, 0, len(response.GetCapabilities())),
 		}
-		seenNames := make(map[string]struct{}, len(response.GetCapabilities()))
+		statuses, ok := controlrpc.IndexCapabilities(response.GetCapabilities())
+		if !ok {
+			fmt.Fprintln(dependencies.stderr, "platformctl: invalid capability response")
+			return 1
+		}
 		for _, capability := range response.GetCapabilities() {
-			if capability == nil {
-				fmt.Fprintln(dependencies.stderr, "platformctl: invalid capability response")
-				return 1
+			item := capabilityOutput{
+				Name:         capability.GetName(),
+				Availability: availabilityName(capability.GetAvailability()),
+				Attributes:   maps.Clone(capability.GetAttributes()),
 			}
-			validName := capability.GetName() != "" && len(capability.GetName()) <= 256
-			for _, character := range capability.GetName() {
-				if (character < 'a' || character > 'z') && (character < '0' || character > '9') &&
-					character != '.' && character != '_' && character != ':' && character != '/' && character != '-' {
-					validName = false
-				}
-			}
-			if !validName {
-				fmt.Fprintln(dependencies.stderr, "platformctl: invalid capability response")
-				return 1
-			}
-			if _, duplicate := seenNames[capability.GetName()]; duplicate {
-				fmt.Fprintln(dependencies.stderr, "platformctl: invalid capability response")
-				return 1
-			}
-			seenNames[capability.GetName()] = struct{}{}
-			item := capabilityOutput{Name: capability.GetName()}
-			switch capability.GetAvailability() {
-			case v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE:
-				if capability.GetUnavailableReason() != nil {
-					fmt.Fprintln(dependencies.stderr, "platformctl: invalid capability response")
-					return 1
-				}
-				item.Availability = "available"
-			case v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_UNAVAILABLE,
-				v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_DEGRADED,
-				v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_FORBIDDEN:
-				reason := capability.GetUnavailableReason()
-				if reason == nil || reason.GetCode() <= v1.ErrorCode_ERROR_CODE_UNSPECIFIED ||
-					reason.GetCode() > v1.ErrorCode_ERROR_CODE_NEEDS_CONFIRMATION ||
-					reason.GetReason() == "" || reason.GetReason() != strings.TrimSpace(reason.GetReason()) ||
-					reason.GetMessage() == "" || !utf8.ValidString(reason.GetReason()) || !utf8.ValidString(reason.GetMessage()) ||
-					len(reason.GetReason()) > 256 || len(reason.GetMessage()) > 1_024 ||
-					strings.IndexFunc(reason.GetReason(), unicode.IsControl) >= 0 || strings.IndexFunc(reason.GetMessage(), unicode.IsControl) >= 0 ||
-					len(reason.GetMetadata()) > 32 {
-					fmt.Fprintln(dependencies.stderr, "platformctl: invalid capability response")
-					return 1
-				}
-				item.Availability = strings.ToLower(strings.TrimPrefix(capability.GetAvailability().String(), "CAPABILITY_AVAILABILITY_"))
+			if reason := capability.GetUnavailableReason(); reason != nil {
 				item.UnavailableReason = &capabilityErrorOutput{
 					Code:      strings.ToLower(strings.TrimPrefix(reason.GetCode().String(), "ERROR_CODE_")),
 					Reason:    reason.GetReason(),
 					Message:   reason.GetMessage(),
 					Retryable: reason.GetRetryable(),
+					Metadata:  maps.Clone(reason.GetMetadata()),
 				}
 				if reason.GetRetryAfterMs() != 0 {
 					item.UnavailableReason.RetryAfterMS = strconv.FormatUint(reason.GetRetryAfterMs(), 10)
-				}
-				if len(reason.GetMetadata()) != 0 {
-					item.UnavailableReason.Metadata = make(map[string]string, len(reason.GetMetadata()))
-					for key, value := range reason.GetMetadata() {
-						if key == "" || !utf8.ValidString(key) || !utf8.ValidString(value) || len(key) > 256 || len(value) > 1_024 ||
-							strings.IndexFunc(key, unicode.IsControl) >= 0 || strings.IndexFunc(value, unicode.IsControl) >= 0 {
-							fmt.Fprintln(dependencies.stderr, "platformctl: invalid capability response")
-							return 1
-						}
-						item.UnavailableReason.Metadata[key] = value
-					}
-				}
-			default:
-				fmt.Fprintln(dependencies.stderr, "platformctl: invalid capability response")
-				return 1
-			}
-			if len(capability.GetAttributes()) > 32 {
-				fmt.Fprintln(dependencies.stderr, "platformctl: invalid capability response")
-				return 1
-			}
-			if len(capability.GetAttributes()) != 0 {
-				item.Attributes = make(map[string]string, len(capability.GetAttributes()))
-				for key, value := range capability.GetAttributes() {
-					if key == "" || !utf8.ValidString(key) || !utf8.ValidString(value) || len(key) > 256 || len(value) > 1_024 ||
-						strings.IndexFunc(key, unicode.IsControl) >= 0 || strings.IndexFunc(value, unicode.IsControl) >= 0 {
-						fmt.Fprintln(dependencies.stderr, "platformctl: invalid capability response")
-						return 1
-					}
-					item.Attributes[key] = value
 				}
 			}
 			document.Capabilities = append(document.Capabilities, item)
@@ -323,7 +279,20 @@ func execute(ctx context.Context, arguments []string, dependencies commandDepend
 			fmt.Fprintln(dependencies.stderr, "platformctl: write capability report")
 			return 1
 		}
-		return 0
+		exitCode := 0
+		for _, name := range required {
+			status, present := statuses[name]
+			if status == v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE {
+				continue
+			}
+			reason := "missing"
+			if present {
+				reason = availabilityName(status)
+			}
+			fmt.Fprintf(dependencies.stderr, "platformctl: required capability %s is %s\n", name, reason)
+			exitCode = 1
+		}
+		return exitCode
 	}
 	if arguments[0] != "doctor" {
 		if dependencies.stderr != nil {

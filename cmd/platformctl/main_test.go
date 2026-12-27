@@ -754,6 +754,11 @@ func TestCapabilitiesCommandRejectsInvalidInputBeforeDialing(t *testing.T) {
 		{"capabilities", "--socket", "/run/pi-platform/\xff.sock"},
 		{"capabilities", "unexpected"},
 		{"capabilities", "--unknown"},
+		{"capabilities", "--require", ""},
+		{"capabilities", "--require", "control.protocol,daemon.agentd"},
+		{"capabilities", "--require", "CONTROL"},
+		{"capabilities", "--require", strings.Repeat("x", 257)},
+		{"capabilities", "--require", "a\nb"},
 		{"capabilities", "--server-uid", "root"},
 		{"capabilities", "--server-uid", "-1"},
 		{"capabilities", "--server-uid", "4294967295"},
@@ -769,6 +774,57 @@ func TestCapabilitiesCommandRejectsInvalidInputBeforeDialing(t *testing.T) {
 	}
 	if called {
 		t.Fatal("invalid capabilities command dialed platformd")
+	}
+}
+
+func TestCapabilitiesCommandChecksRequirementsWithoutFilteringTheReport(t *testing.T) {
+	response := &v1.GetCapabilitiesResponse{
+		Meta:             &v1.RpcResponseMeta{ServerSequence: 1},
+		ProtocolVersion:  &v1.ProtocolVersion{Major: 1},
+		DescriptorDigest: &v1.Digest{Algorithm: v1.DigestAlgorithm_DIGEST_ALGORITHM_SHA256, Value: make([]byte, sha256.Size)},
+		Capabilities: []*v1.CapabilityStatus{
+			{Name: "daemon.agentd", Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE},
+			{Name: "control.protocol", Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_AVAILABLE},
+		},
+	}
+	for name, availability := range map[string]v1.CapabilityAvailability{
+		"tools": v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_UNAVAILABLE,
+		"state": v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_DEGRADED,
+		"model": v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_FORBIDDEN,
+	} {
+		response.Capabilities = append(response.Capabilities, &v1.CapabilityStatus{
+			Name: name, Availability: availability,
+			UnavailableReason: &v1.PublicError{
+				Code: v1.ErrorCode_ERROR_CODE_UNAVAILABLE, Reason: "NOT_READY", Message: "internal details",
+				RequestId: &v1.OpaqueId{Value: make([]byte, 16)},
+			},
+		})
+	}
+	run := func(want int, wantStderr string, flags ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := execute(context.Background(), append([]string{"capabilities"}, flags...), commandDependencies{
+			stdout: &stdout, stderr: &stderr,
+			getCapabilities: func(context.Context, controlrpc.ClientConfig) (*v1.GetCapabilitiesResponse, error) {
+				return response, nil
+			},
+		})
+		if code != want || stderr.String() != wantStderr || !json.Valid(stdout.Bytes()) {
+			t.Fatalf("flags %q: exit %d, stderr %q, stdout %q", flags, code, stderr.String(), stdout.String())
+		}
+		return stdout.String()
+	}
+	full := run(0, "")
+	if got := run(0, "", "--require=daemon.agentd", "--require", "control.protocol"); got != full {
+		t.Fatal("successful requirements changed the report")
+	}
+	want := "platformctl: required capability tools is unavailable\n" +
+		"platformctl: required capability state is degraded\n" +
+		"platformctl: required capability model is forbidden\n" +
+		"platformctl: required capability missing is missing\n"
+	if got := run(1, want, "--require", "tools", "--require", "state", "--require", "model",
+		"--require", "control.protocol", "--require", "tools", "--require", "missing"); got != full {
+		t.Fatal("unmet requirements changed the report")
 	}
 }
 
@@ -911,6 +967,17 @@ func TestCapabilitiesCommandFailsClosedOnContradictoryOrDuplicateStatus(t *testi
 		{
 			name:         "unspecified availability",
 			capabilities: []*v1.CapabilityStatus{{Name: "state.celld"}},
+		},
+		{
+			name: "malformed reason request ID",
+			capabilities: []*v1.CapabilityStatus{{
+				Name:         "state.celld",
+				Availability: v1.CapabilityAvailability_CAPABILITY_AVAILABILITY_UNAVAILABLE,
+				UnavailableReason: &v1.PublicError{
+					Code: v1.ErrorCode_ERROR_CODE_UNAVAILABLE, Reason: "NOT_READY", Message: "unavailable",
+					RequestId: &v1.OpaqueId{Value: []byte{1}},
+				},
+			}},
 		},
 		{
 			name: "invalid capability name",
