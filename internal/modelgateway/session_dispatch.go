@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"reflect"
 	"time"
 
 	"github.com/hancomac/circulusd/internal/broker"
@@ -52,15 +51,7 @@ func NewReferenceSessionDispatchStarter(
 	ledger effectledger.Ledger,
 	route broker.Digest,
 ) (*SessionDispatchStarter, error) {
-	ledgerIsNil := ledger == nil
-	if !ledgerIsNil {
-		value := reflect.ValueOf(ledger)
-		switch value.Kind() {
-		case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-			ledgerIsNil = value.IsNil()
-		}
-	}
-	if gateway == nil || ledgerIsNil || route == (broker.Digest{}) {
+	if gateway == nil || isNilInterface(ledger) || route == (broker.Digest{}) {
 		return nil, ErrInvalidConfiguration
 	}
 	required := requiredSessionDispatchLedgerLimits(gateway.bounds)

@@ -110,24 +110,8 @@ func newGateway(configuration Configuration, dependencies Dependencies, verified
 	if err != nil {
 		return nil, err
 	}
-	missingTrustedDependency := false
-	for _, dependency := range []any{dependencies.Authority, dependencies.TokenCounter, dependencies.Quota, dependencies.Dispatches} {
-		if dependency == nil {
-			missingTrustedDependency = true
-			break
-		}
-		dependencyValue := reflect.ValueOf(dependency)
-		switch dependencyValue.Kind() {
-		case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-			if dependencyValue.IsNil() {
-				missingTrustedDependency = true
-			}
-		}
-		if missingTrustedDependency {
-			break
-		}
-	}
-	if missingTrustedDependency || len(dependencies.Providers) == 0 {
+	if isNilInterface(dependencies.Authority) || isNilInterface(dependencies.TokenCounter) ||
+		isNilInterface(dependencies.Quota) || isNilInterface(dependencies.Dispatches) || len(dependencies.Providers) == 0 {
 		return nil, fmt.Errorf("%w: authority, token counter, quota admitter, dispatch coordinator, and provider registry are required", ErrInvalidConfiguration)
 	}
 	authorityDurability := dependencies.Authority.Durability()
@@ -180,15 +164,7 @@ func newGatewayConfiguration(configuration Configuration, providerRegistry map[s
 	}
 	providers := make(map[string]Provider, len(providerRegistry))
 	for providerID, provider := range providerRegistry {
-		providerIsNil := provider == nil
-		if !providerIsNil {
-			providerValue := reflect.ValueOf(provider)
-			switch providerValue.Kind() {
-			case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-				providerIsNil = providerValue.IsNil()
-			}
-		}
-		if !identifierPattern.MatchString(providerID) || uint64(len(providerID)) > bounds.MaxProviderIDBytes || providerIsNil {
+		if !identifierPattern.MatchString(providerID) || uint64(len(providerID)) > bounds.MaxProviderIDBytes || isNilInterface(provider) {
 			return nil, fmt.Errorf("%w: invalid provider registration %q", ErrInvalidConfiguration, providerID)
 		}
 		providers[providerID] = provider
@@ -234,6 +210,8 @@ func (gateway *Gateway) Admit(ctx context.Context, request AdmissionRequest) (Ef
 	if err != nil {
 		return Effect{}, err
 	}
+	// Keep the digested messages stable across authority, counting and quota callbacks.
+	request.Request = cloneModelRequest(request.Request)
 	request.Request.Reasoning = normalizedReasoning
 	requestDigest, err := ModelRequestDigest(request.Request)
 	if err != nil || requestDigest != request.RequestDigest {
@@ -308,7 +286,7 @@ func (gateway *Gateway) Admit(ctx context.Context, request AdmissionRequest) (Ef
 	}
 
 	return Effect{
-		Scope: scope, RequestDigest: request.RequestDigest, Request: cloneModelRequest(request.Request), ProviderID: grant.ProviderID,
+		Scope: scope, RequestDigest: request.RequestDigest, Request: request.Request, ProviderID: grant.ProviderID,
 		QuotaPermit: permit, ContextTokens: contextTokens, RequestedOutputTokens: request.Request.MaxOutputTokens,
 		MaxContextTokens: grant.MaxContextTokens, MaxTotalTokens: grant.MaxTotalTokens,
 		MaxPreDispatchRetries: grant.MaxPreDispatchRetries, DurableRequestRetrieval: availability.DurableRequestRetrieval,
@@ -321,6 +299,7 @@ func (gateway *Gateway) AuthorizeSettlement(ctx context.Context, effect Effect, 
 	if err != nil {
 		return Settlement{}, err
 	}
+	effect = authorized.effect
 	quotaRequest := QuotaSettlementRequest{
 		Permit: effect.QuotaPermit, Authorization: authorized.permit, Recovery: effect.RecoveryPermit, Outcome: effect.Outcome,
 		ProviderRequestID: effect.ProviderRequestID, Attempt: effect.Attempt,
@@ -368,6 +347,7 @@ func (gateway *Gateway) ResolveUncertain(ctx context.Context, effect Effect, aut
 	if err != nil {
 		return Settlement{}, err
 	}
+	effect = authorized.effect
 	resolutionScope, err := gateway.authority.ValidateAdmission(ctx, append(OpaqueAuthority(nil), authority...), AdmissionAuthorityRequest{
 		EffectID: effect.Scope.EffectID, InvocationID: effect.Scope.InvocationID,
 		RequestDigest: effect.RequestDigest, Permission: permission,
@@ -379,11 +359,8 @@ func (gateway *Gateway) ResolveUncertain(ctx context.Context, effect Effect, aut
 		resolutionScope.Generations.Placement == 0 || resolutionScope.Generations.Policy == 0 {
 		return Settlement{}, ErrAuthorityMismatch
 	}
-	commitEffect := effect
-	commitEffect.Request = cloneModelRequest(effect.Request)
-	commitEffect.Response = cloneResponse(effect.Response)
 	resolutionPermit, err := gateway.dispatches.CommitAndClaimUncertainResolution(ctx, UncertainResolutionCommitRequest{
-		CurrentScope: resolutionScope, Effect: commitEffect, TerminalDigest: authorized.terminalDigest, Decision: resolution,
+		CurrentScope: resolutionScope, Effect: cloneEffect(effect), TerminalDigest: authorized.terminalDigest, Decision: resolution,
 	})
 	if err != nil {
 		return Settlement{}, err
@@ -414,6 +391,7 @@ func (gateway *Gateway) ResolveUncertain(ctx context.Context, effect Effect, aut
 }
 
 type terminalAuthorization struct {
+	effect         Effect
 	currentScope   ValidatedAuthority
 	terminalDigest Digest
 	permit         SettlementPermit
@@ -434,6 +412,9 @@ func (gateway *Gateway) authorizeTerminal(ctx context.Context, effect Effect, au
 	default:
 		return terminalAuthorization{}, ErrSettlementNotReady
 	}
+	// Hash, commit and charge the same snapshot, even when validation or
+	// settlement callbacks reuse the original request or response storage.
+	effect = cloneEffect(effect)
 	terminalHasher := sha256.New()
 	writeTerminalBytes := func(value []byte) {
 		var size [8]byte
@@ -513,12 +494,9 @@ func (gateway *Gateway) authorizeTerminal(ctx context.Context, effect Effect, au
 		currentScope.Generations.Placement == 0 || currentScope.Generations.Policy == 0 {
 		return terminalAuthorization{}, ErrAuthorityMismatch
 	}
-	commitEffect := effect
-	commitEffect.Request = cloneModelRequest(effect.Request)
-	commitEffect.Response = cloneResponse(effect.Response)
 	settlementPermit, err := gateway.dispatches.CommitAndClaimSettlement(ctx, SettlementCommitRequest{
 		ExpectedRevision: effect.Revision - 1, CurrentScope: currentScope,
-		Effect: commitEffect, TerminalDigest: terminalDigest,
+		Effect: cloneEffect(effect), TerminalDigest: terminalDigest,
 	})
 	if err != nil {
 		return terminalAuthorization{}, err
@@ -531,7 +509,7 @@ func (gateway *Gateway) authorizeTerminal(ctx context.Context, effect Effect, au
 		settlementPermit.TerminalDigest != terminalDigest || settlementPermit.ReservationID != effect.QuotaPermit.ReservationID {
 		return terminalAuthorization{}, ErrDispatchNotDurable
 	}
-	return terminalAuthorization{currentScope: currentScope, terminalDigest: terminalDigest, permit: settlementPermit}, nil
+	return terminalAuthorization{effect: effect, currentScope: currentScope, terminalDigest: terminalDigest, permit: settlementPermit}, nil
 }
 
 func (gateway *Gateway) validQuotaSettlementReceipt(effect Effect, request QuotaSettlementRequest, receipt QuotaSettlementReceipt) bool {
@@ -549,7 +527,7 @@ func (gateway *Gateway) settlementResult(effect Effect, currentScope ValidatedAu
 		ProviderRequestID: effect.ProviderRequestID, Attempt: effect.Attempt,
 		PartialOutput:     effect.PartialOutput && effect.Outcome != OutcomeCompleted,
 		NeedsConfirmation: needsConfirmation,
-		FailureReason:     effect.FailureReason, Response: cloneResponse(effect.Response), QuotaReceipt: quotaReceipt,
+		FailureReason:     effect.FailureReason, Response: effect.Response, QuotaReceipt: quotaReceipt,
 	}
 }
 
@@ -853,6 +831,24 @@ func minimumTerminalEvents(effect Effect) uint32 {
 	default:
 		return 0
 	}
+}
+
+func isNilInterface(value any) bool {
+	if value == nil {
+		return true
+	}
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	}
+	return false
+}
+
+func cloneEffect(effect Effect) Effect {
+	effect.Request = cloneModelRequest(effect.Request)
+	effect.Response = cloneResponse(effect.Response)
+	return effect
 }
 
 func cloneModelRequest(request ModelRequest) ModelRequest {
